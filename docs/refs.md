@@ -9,7 +9,7 @@
     - The default entrypoint carries stable v1 only (since 2.0.0); `/unstable` is the full v1 surface and still speaks protocol version 1
     - Unstable v1 surface the adapter uses: `session/fork`, `cursor_update`, `PromptResponse.usage`, `configOptions` on the `session/new`, `session/load` and `session/resume` responses
     - The SDK refuses every request that precedes a successful `initialize` with `invalid_request`, `_acpStack/launch_env` included (`dist/v1/bindings.js` `agentInitializationGate`)
-    - The SDK client reports a `resource_not_found` answer to `session/close` and `session/delete` as success (`dist/core/jsonrpc.js` `treatSessionNotFoundAsSuccess`, applied to the outgoing request); the adapter still answers `resource_not_found` on the wire
+    - The SDK client reports a `resource_not_found` answer to `session/close` and `session/delete` as success (`dist/core/jsonrpc.js` `treatSessionNotFoundAsSuccess`, applied to the outgoing request); the adapter answers `{}` to `session/delete` on an unknown session itself
     - Migration guide: `node_modules/@agentclientprotocol/sdk/MIGRATION_STABLE_UNSTABLE.md`
     - Generated types: `node_modules/@agentclientprotocol/sdk/dist/v1/unstable/schema/types.gen.d.ts`
     - Authoritative method list: `dist/v1/methods.d.ts` `methods`, which `dist/v1/acp.d.ts` and `dist/v1/unstable/acp.d.ts` re-export

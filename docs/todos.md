@@ -30,7 +30,7 @@
     - The session directory follows Pi's own precedence: `PI_CODING_AGENT_SESSION_DIR` (one flat directory, tilde-expanded), else the `sessionDir` in `<agent-dir>/settings.json`, else `<agent-dir>/sessions/<encoded-cwd>/`, where `<agent-dir>` is `PI_CODING_AGENT_DIR` else `~/.pi/agent`. The child inherits the environment, so both sides agree on the directory. Pi's app-name override (`piConfig`, which renames the env vars and the `.pi` directory) is not honored.
     - The adapter's scanner never writes; the one file it creates is a fork (the Fork entry under Delivered), in Pi's own format. Pi's own reader repairs a missing trailing newline during a read; the adapter must not replicate that.
 - Pi behaviors the adapter accounts for
-    - Pi buffers a new session in memory and creates the file at the first user message (since 0.99.0; the first assistant message before), not at spawn; a session that never started a turn has no file, is absent from `session/list`, and cannot be resumed, forked, or deleted (`resource_not_found`). A first turn that started and was then cancelled or failed leaves a file.
+    - Pi buffers a new session in memory and creates the file at the first user message (since 0.99.0; the first assistant message before), not at spawn; a session that never started a turn has no file, is absent from `session/list`, and cannot be resumed or forked (`resource_not_found`); deleting it closes it and answers `{}`. A first turn that started and was then cancelled or failed leaves a file.
     - The session name is not a header field: it is the latest `session_info` entry, and an empty name clears it.
     - Pi does not check the process `cwd` against the header `cwd` on `--session` (it adopts the header cwd); the adapter enforces the equality before spawning and refuses a mismatch with `invalid_params`.
     - Pi's RPC mode has no id resolution; only an absolute path is ever passed. A bare id on the CLI can resolve as a "global" match and trigger Pi's interactive fork confirmation on stdin, which is why the path form is used.
@@ -245,7 +245,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
 - [x] `session/close` and `session/delete`
     - Close cancels the in-flight turn so the pending `session/prompt` resolves `cancelled` (a new `TurnHandler.abandon` path; `fail` stays the error path for subprocess death), sends `abort` best-effort, stops the child, and drops the session. Unknown id is `invalid_params`.
     - A `closing` flag refuses mid-teardown work with `invalid_request`. A close during the prompt ack window (preflight) swallows the transport rejection of that ack, since the turn already holds `cancelled`; a closing turn skips the title and usage round-trips.
-    - Delete locates the file first (`resource_not_found` before any side effect), closes the session if live, then unlinks.
+    - Delete locates the file first (a lookup error before any side effect), closes the session if live and locates the file again, then unlinks it. An unknown or fileless session answers `{}`, per ACP.
 - [x] Concurrent access to one session file characterized live against Pi 0.84.3 (a pi-acp child plus a `pi -p --session <file>` run); recorded under Known limits.
 - [x] Verified live: list (title, cwd, updatedAt, paging errors), close then resume with context continuity, load replay from both the live subprocess and disk (same tool call id as the live turn, `rawInput`/`rawOutput` present, `available_commands_update` after the response), delete, mid-turn close resolving `cancelled` in under 30 ms, never-flushed and other-cwd sessions.
 
@@ -262,7 +262,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
     - The copy is the whole tree (abandoned branches, summaries, labels, the `session_info` name included), so the fork inherits the parent's title until it is renamed.
     - The fork's file exists before its first turn, so unlike a `session/new` session it is immediately listable, resumable and deletable.
     - Forking into another `cwd` is supported and lands the file under that cwd's session directory; the parent's own cwd is never checked, since cross-project forking is the point of the method.
-    - A parent Pi never flushed (no turn ever started) has no file and is `resource_not_found`, the same reading `session/resume` and `session/delete` take.
+    - A parent Pi never flushed (no turn ever started) has no file and is `resource_not_found`, the same reading `session/resume` takes.
     - The fork is returned live and promptable (`{ sessionId, configOptions }`, commands announced after the response, as on `session/new`); history is not replayed, since replay is `session/load`'s contract.
     - `sessionCapabilities.fork` is advertised; the method is in the SDK's unstable v1 profile, which the adapter imports.
     - Without a `cursorId` the fork starts from the parent's last file entry.

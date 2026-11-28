@@ -798,22 +798,23 @@ describe('session/delete', () => {
     ).rejects.toMatchObject({ code: JSONRPC_INVALID_PARAMS })
   })
 
-  it('reports a missing file as resource_not_found and leaves a live session running', async () => {
+  it('closes a live session that has no file and answers {}', async () => {
     const { fake, server, client } = makeServer()
     await startSession(server, client)
 
-    await expect(server.deleteSession({ params: { sessionId: SESSION_ID } })).rejects.toMatchObject({
-      code: JSONRPC_RESOURCE_NOT_FOUND,
+    await expect(server.deleteSession({ params: { sessionId: SESSION_ID } })).resolves.toEqual({})
+    expect(fake.wasStopped()).toBe(true)
+    // Dropped: close is invalid_params on an unregistered session.
+    await expect(server.closeSession({ params: { sessionId: SESSION_ID } })).rejects.toMatchObject({
+      code: JSONRPC_INVALID_PARAMS,
     })
-    expect(fake.wasStopped()).toBe(false)
-    // Still registered: close would be invalid_params on a dropped session.
-    await expect(server.closeSession({ params: { sessionId: SESSION_ID } })).resolves.toEqual({})
   })
 
   it('surfaces an ambiguous id as an internal error naming the candidates', async () => {
     const first = writeSession(CWD, SESSION_ID)
     const second = writeSession(OTHER_CWD, SESSION_ID)
-    const { server } = makeServer()
+    const { fake, server, client } = makeServer()
+    await startSession(server, client)
     const app = server.register(acp.agent({ name: AGENT_NAME }))
 
     const error = await acp.client({ name: 'test-client' }).connectWith(app, async (context) => {
@@ -826,5 +827,7 @@ describe('session/delete', () => {
     expect(error).toMatchObject({ code: JSONRPC_INTERNAL_ERROR })
     expect((error as Error).message).toContain('matches 2 session files')
     expect(existsSync(first) && existsSync(second)).toBe(true)
+    expect(fake.wasStopped()).toBe(false)
+    await expect(server.closeSession({ params: { sessionId: SESSION_ID } })).resolves.toEqual({})
   })
 })

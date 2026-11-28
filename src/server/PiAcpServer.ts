@@ -319,7 +319,7 @@ export class PiAcpServer {
       (await findSessionFile({ dirs: this.options.sessionDirs, id: request.sessionId, cwd: request.cwd })) ??
       (await findSessionFile({ dirs: this.options.sessionDirs, id: request.sessionId }))
     // A parent that never flushed a turn has no file, so from the store it does
-    // not exist — the same reading `session/resume` and `session/delete` take.
+    // not exist — the same reading `session/resume` takes.
     if (parentPath === null) throw acp.RequestError.resourceNotFound(request.sessionId)
 
     const cursorId = request.cursorId ?? undefined
@@ -365,17 +365,16 @@ export class PiAcpServer {
 
   async deleteSession(context: { params: DeleteSessionRequest }): Promise<DeleteSessionResponse> {
     const sessionId = context.params.sessionId
-    // The file is located first: a delete that cannot find it must leave a live
-    // session running. No cwd, so this scans the whole store.
-    const sessionFile = await findSessionFile({ dirs: this.options.sessionDirs, id: sessionId })
-    if (sessionFile === null) throw acp.RequestError.resourceNotFound(sessionId)
-
+    // Looked up before the close so a lookup error leaves a live session running,
+    // and again after it so a file Pi flushes on exit is found.
+    let sessionFile = await findSessionFile({ dirs: this.options.sessionDirs, id: sessionId })
     const session = this.sessions.get(sessionId)
     if (session !== undefined) {
       this.sessions.delete(sessionId)
       await session.connection.close()
+      sessionFile = await findSessionFile({ dirs: this.options.sessionDirs, id: sessionId })
     }
-    await unlink(sessionFile)
+    if (sessionFile !== null) await unlink(sessionFile)
     return {}
   }
 

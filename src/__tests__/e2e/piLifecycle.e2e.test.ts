@@ -254,8 +254,7 @@ describeE2E('pi live session lifecycle', () => {
       await expect(
         agent.agent.request(acp.methods.agent.session.resume, { sessionId, cwd: agent.workspace, mcpServers: [] }),
       ).rejects.toMatchObject({ code: JSONRPC_RESOURCE_NOT_FOUND })
-      // The adapter answers resource_not_found, which the SDK client (2.x)
-      // reports as success for `session/delete` and `session/close`.
+      // Deleting an already-deleted session succeeds silently.
       await expect(agent.agent.request(acp.methods.agent.session.delete, { sessionId })).resolves.toEqual({})
     },
     E2E_TURN_TIMEOUT_MS,
