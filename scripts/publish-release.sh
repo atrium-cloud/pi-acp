@@ -17,6 +17,7 @@ readonly RUNTIME_PROFILE="sprite-v1"
 readonly OIDC_AUDIENCE="releases.atrium.cloud"
 readonly PUBLISH_BASE_URL="https://releases.atrium.cloud"
 readonly DIST_DIR="dist"
+readonly ALREADY_PUBLISHED_MESSAGE="this product version is already published"
 
 log() { printf 'publish-release: %s\n' "$*" >&2; }
 fail() { printf 'publish-release: error: %s\n' "$*" >&2; exit 1; }
@@ -71,10 +72,20 @@ body="$(
 log "initiating publication of $PRODUCT $version_tag"
 token="$(mint_token)"
 printf '::add-mask::%s\n' "$token"
+initiate_status=0
 response="$(
     printf 'url = "%s/v1/publishes"\nheader = "Authorization: Bearer %s"\n' "$PUBLISH_BASE_URL" "$token" \
         | request --request POST --header 'Content-Type: application/json' --data "$body"
-)" || fail "publish initiation was rejected: $response"
+)" || initiate_status=$?
+if [[ "$initiate_status" -ne 0 ]]; then
+    # A rerun after a committed publication is refused with this message; the release already exists.
+    if jq --exit-status --arg message "$ALREADY_PUBLISHED_MESSAGE" '.error.message? == $message' \
+        <<<"$response" >/dev/null 2>&1; then
+        log "$PRODUCT $version_tag is already published; nothing to do"
+        exit 0
+    fi
+    fail "publish initiation was rejected: $response"
+fi
 
 # Never echo the initiation response: its presigned upload URL is a bearer credential.
 publish_id="$(jq --exit-status --raw-output '.publish_id' <<<"$response")" \

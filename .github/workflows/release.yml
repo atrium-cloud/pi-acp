@@ -25,13 +25,13 @@ jobs:
       contents: write # create the release and upload its assets
       id-token: write # authenticate to the release hosting service
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: current
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
       - run: pnpm install --frozen-lockfile
       # Gate the release on a green tree so a bad tag never ships.
       - run: pnpm run typecheck
@@ -48,7 +48,7 @@ jobs:
       - name: Smoke the packaged executable
         run: ./dist/pi-acp --version
       - name: Create GitHub Release with the bundle
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           files: dist/pi-acp.zip
