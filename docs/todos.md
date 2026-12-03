@@ -76,6 +76,15 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - [ ] `terminal_update` / `terminal_output_chunk` and v2 diffs.
         - [ ] Unstable v2: `session/fork`, cursors, `session/set_title`, usage on the idle `state_update`.
         - [ ] A v2 live tier, docs, and `auto` as the `PI_ACP_PROTOCOL` default.
+    - Release gate
+        - v2 is served only when `PI_ACP_PROTOCOL` is `v2` or `auto`; the default is `v1`.
+        - The baseline phase advertises `capabilities.session` ahead of three things that capability requires: `session/resume`, prompts during active work, and `idempotencyKey` retries.
+        - User docs, the changelog and the `auto` default wait for the `session/resume` and active-work phases.
+    - v1 retirement
+        - The clock starts on the day the ACP v2 schema is released as stable.
+        - 60 days after that release, the removal of v1 code begins.
+        - [ ] Record the v2 stable release date and the resulting removal start date here.
+        - [ ] Announce the removal start date in the changelog of the first release after v2 turns stable.
     - Verified live against Pi 1.8.0 (2026-12-03)
         - A steered message acks `queued` and lands as its own user message at a turn boundary, in the order sent.
         - `abort` alone still inserts a queued steer; `clear_queue` before `abort` drops it.
