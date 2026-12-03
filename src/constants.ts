@@ -205,6 +205,16 @@ export const SHELL_EMPTY_OUTPUT_PLACEHOLDER = '(no output)'
 export const SHELL_FAILURE_EXIT_CODE = 1
 export const SHELL_SUCCESS_EXIT_CODE = 0
 
+// ── ACP v2 translation ───────────────────────────────────────────────────────
+//
+// The v2 agent sends the v1 shapes these layers produce through pure translations.
+// The Zed terminal `_meta` keys above have no v2 meaning, v2 location lines are
+// 1-based, and a v2 permission prompt carries a title of its own.
+
+export const ZED_TERMINAL_META_KEYS: readonly string[] = ['terminal_info', 'terminal_output_delta', 'terminal_output', 'terminal_exit']
+export const V2_FIRST_LINE = 1
+export const PERMISSION_TITLE_FALLBACK = 'Allow tool call'
+
 // ── Usage ─────────────────────────────────────────────────────────────────────
 //
 // `usage_update` is synthesized at turn end from `get_session_stats.contextUsage`

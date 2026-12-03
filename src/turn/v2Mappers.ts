@@ -1,0 +1,240 @@
+import type {
+  AvailableCommand,
+  AvailableCommandInput,
+  PermissionOption,
+  RequestPermissionRequest,
+  RequestPermissionResponse,
+  SessionConfigOption,
+  SessionConfigSelectGroup,
+  SessionConfigSelectOption,
+  SessionConfigSelectOptions,
+  SessionUpdate,
+  ToolCall,
+  ToolCallContent,
+  ToolCallLocation,
+  ToolCallUpdate,
+} from '@agentclientprotocol/sdk/unstable'
+import * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable'
+
+import { PERMISSION_TITLE_FALLBACK, V2_FIRST_LINE, ZED_TERMINAL_META_KEYS } from '../constants.js'
+
+// Every v2 object is built field by field, so no v1-only key (`tool_call`, `id`,
+// `group`) reaches the wire. v1 reads a null field as unset, while v2 reads it as
+// a clear, so a null is omitted unless v1 also defines it as a clear.
+
+/** The v2 form of a v1 update the session and turn layers emit. A kind without a
+ * v2 translation yet throws rather than passing through. */
+export function toV2Update(update: SessionUpdate): acpV2.SessionUpdate {
+  switch (update.sessionUpdate) {
+    case 'agent_message_chunk':
+      return { sessionUpdate: 'agent_message_chunk', ...toV2Chunk(update) }
+    case 'agent_thought_chunk':
+      return { sessionUpdate: 'agent_thought_chunk', ...toV2Chunk(update) }
+    case 'tool_call':
+    case 'tool_call_update':
+      return { sessionUpdate: 'tool_call_update', ...toV2ToolCall(update) }
+    case 'available_commands_update':
+      return {
+        sessionUpdate: 'available_commands_update',
+        availableCommands: toV2Commands(update.availableCommands),
+        ...present('_meta', update._meta),
+      }
+    case 'config_option_update':
+      return {
+        sessionUpdate: 'config_option_update',
+        configOptions: toV2ConfigOptions(update.configOptions),
+        ...present('_meta', update._meta),
+      }
+    case 'session_info_update':
+      // v1 also defines a null title or timestamp as a clear.
+      return {
+        sessionUpdate: 'session_info_update',
+        ...(update.title === undefined ? {} : { title: update.title }),
+        ...(update.updatedAt === undefined ? {} : { updatedAt: update.updatedAt }),
+        ...present('_meta', update._meta),
+      }
+    case 'usage_update':
+      return {
+        sessionUpdate: 'usage_update',
+        used: update.used,
+        size: update.size,
+        ...present('cost', update.cost),
+        ...present('_meta', update._meta),
+      }
+    case 'notice':
+      return {
+        sessionUpdate: 'notice',
+        severity: update.severity,
+        title: update.title,
+        ...present('description', update.description),
+        ...present('_meta', update._meta),
+      }
+    case 'user_message_chunk':
+    case 'cursor_update':
+    case 'plan':
+    case 'plan_update':
+    case 'plan_removed':
+    case 'current_mode_update':
+    case 'compaction_update':
+    case 'compaction_summary_chunk':
+    case 'prompt_suggestions_update':
+    case 'subagent_update':
+    case 'session_message':
+    case 'session_message_chunk':
+      throw mappingError(`no translation for session update "${update.sessionUpdate}"`)
+  }
+  const unhandled: never = update
+  return unhandled
+}
+
+export function toV2ConfigOptions(options: readonly SessionConfigOption[]): acpV2.SessionConfigOption[] {
+  return options.map(toV2ConfigOption)
+}
+
+export function toV2Commands(commands: readonly AvailableCommand[]): acpV2.AvailableCommand[] {
+  return commands.map(
+    (command): acpV2.AvailableCommand => ({
+      type: 'command',
+      name: command.name,
+      description: command.description,
+      ...present('input', command.input === null || command.input === undefined ? undefined : toV2CommandInput(command.input)),
+      ...present('_meta', command._meta),
+    }),
+  )
+}
+
+/** v2 moves the tool call under a `subject` and asks for prompt copy of its own. */
+export function toV2PermissionRequest(params: RequestPermissionRequest): acpV2.RequestPermissionRequest {
+  const title = params.toolCall.title
+  return {
+    sessionId: params.sessionId,
+    title: title === null || title === undefined || title === '' ? PERMISSION_TITLE_FALLBACK : title,
+    subject: { type: 'tool_call', toolCall: toV2ToolCall(params.toolCall) },
+    options: params.options.map(toV2PermissionOption),
+    ...present('_meta', params._meta),
+  }
+}
+
+/** Fails closed: anything but a well-formed selection is a denial. */
+export function toV1PermissionResponse(response: acpV2.RequestPermissionResponse): RequestPermissionResponse {
+  const outcome = response.outcome
+  return acpV2.RequestPermissionOutcome.isSelected(outcome)
+    ? { outcome: { outcome: 'selected', optionId: outcome.optionId } }
+    : { outcome: { outcome: 'cancelled' } }
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+function mappingError(detail: string): Error {
+  return new Error(`v2 mapping: ${detail}`)
+}
+
+/** The sink assigns message ids, so a chunk without one is a bug upstream. */
+function toV2Chunk(chunk: Extract<SessionUpdate, { sessionUpdate: 'agent_message_chunk' | 'agent_thought_chunk' }>): acpV2.ContentChunk {
+  const messageId = chunk.messageId
+  if (messageId === null || messageId === undefined || messageId === '') {
+    throw mappingError(`${chunk.sessionUpdate} has no messageId`)
+  }
+  return { messageId, content: chunk.content, ...present('_meta', chunk._meta) }
+}
+
+/** `{ [key]: value }`, or nothing for a value v1 left unset. */
+function present<K extends string, V>(key: K, value: V | null | undefined): { [P in K]?: V } {
+  return value === null || value === undefined ? {} : ({ [key]: value } as { [P in K]: V })
+}
+
+function toV2ToolCall(toolCall: ToolCall | ToolCallUpdate): acpV2.ToolCallUpdate {
+  return {
+    toolCallId: toolCall.toolCallId,
+    ...present('title', toolCall.title),
+    ...present('name', toolCall.name),
+    ...present('kind', toolCall.kind),
+    ...present('status', toolCall.status),
+    ...present('locations', toolCall.locations?.map(toV2Location)),
+    ...present('rawInput', toolCall.rawInput),
+    ...present('rawOutput', toolCall.rawOutput),
+    ...present('content', toolCall.content === null || toolCall.content === undefined ? undefined : toV2ToolContent(toolCall.content)),
+    ...present('_meta', toolCall._meta === null || toolCall._meta === undefined ? undefined : withoutZedTerminalMeta(toolCall._meta)),
+  }
+}
+
+/** Diffs and terminals have no v2 form yet and are left out. A v1 `[]` still
+ * replaces with nothing, while a list the filter empties is omitted, since a v2
+ * `[]` would clear what the client holds. */
+function toV2ToolContent(items: readonly ToolCallContent[]): acpV2.ToolCallContent[] | undefined {
+  const kept = items.flatMap(toV2ToolContentItem)
+  return items.length > 0 && kept.length === 0 ? undefined : kept
+}
+
+function toV2ToolContentItem(item: ToolCallContent): acpV2.ToolCallContent[] {
+  switch (item.type) {
+    case 'content':
+      return [{ type: 'content', content: item.content, ...present('_meta', item._meta) }]
+    case 'session':
+      return [{ type: 'session', sessionId: item.sessionId, ...present('_meta', item._meta) }]
+    case 'diff':
+    case 'terminal':
+      return []
+  }
+}
+
+function withoutZedTerminalMeta(meta: Record<string, unknown>): Record<string, unknown> | undefined {
+  const kept = Object.fromEntries(Object.entries(meta).filter(([key]) => !ZED_TERMINAL_META_KEYS.includes(key)))
+  return Object.keys(kept).length === 0 ? undefined : kept
+}
+
+function toV2Location(location: ToolCallLocation): acpV2.ToolCallLocation {
+  const line = location.line
+  return {
+    path: location.path,
+    ...(line === null || line === undefined || line < V2_FIRST_LINE ? {} : { line }),
+    ...present('_meta', location._meta),
+  }
+}
+
+function toV2CommandInput(input: AvailableCommandInput): acpV2.AvailableCommandInput {
+  return { type: 'text', hint: input.hint, ...present('_meta', input._meta) }
+}
+
+function toV2ConfigOption(option: SessionConfigOption): acpV2.SessionConfigOption {
+  const common = {
+    configId: option.id,
+    name: option.name,
+    ...present('description', option.description),
+    ...present('category', option.category),
+    ...present('_meta', option._meta),
+  }
+  switch (option.type) {
+    case 'select':
+      return { ...common, type: 'select', currentValue: option.currentValue, options: toV2SelectOptions(option.options) }
+    case 'boolean':
+      return { ...common, type: 'boolean', currentValue: option.currentValue }
+  }
+}
+
+function toV2SelectOptions(options: SessionConfigSelectOptions): acpV2.SessionConfigSelectOptions {
+  if (!isGroupList(options)) return options.map(toV2SelectOption)
+  return options.map((group) => ({
+    groupId: group.group,
+    name: group.name,
+    options: group.options.map(toV2SelectOption),
+    ...present('_meta', group._meta),
+  }))
+}
+
+function isGroupList(options: SessionConfigSelectOptions): options is SessionConfigSelectGroup[] {
+  return options.some((entry) => 'group' in entry)
+}
+
+function toV2SelectOption(option: SessionConfigSelectOption): acpV2.SessionConfigSelectOption {
+  return {
+    value: option.value,
+    name: option.name,
+    ...present('description', option.description),
+    ...present('_meta', option._meta),
+  }
+}
+
+function toV2PermissionOption(option: PermissionOption): acpV2.PermissionOption {
+  return { optionId: option.optionId, name: option.name, kind: option.kind, ...present('_meta', option._meta) }
+}
