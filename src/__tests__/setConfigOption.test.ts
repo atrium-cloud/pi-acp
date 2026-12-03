@@ -2,7 +2,7 @@ import type { AgentContext, NewSessionRequest } from '@agentclientprotocol/sdk/u
 import { describe, expect, it, vi } from 'vitest'
 
 import { CONFIG_ID_MODEL, CONFIG_ID_THOUGHT_LEVEL } from '../constants.js'
-import { v1ClientSink } from '../server/clientSink.js'
+import { type ClientSink, v1ClientSink } from '../server/clientSink.js'
 import { PiAcpServer } from '../server/PiAcpServer.js'
 import { establishSession } from '../session/sessionSetup.js'
 import { type FakePiSpec, makeFakePiClient } from './fixtures/fakePiClient.js'
@@ -97,9 +97,9 @@ describe('PiAcpServer.setConfigOption', () => {
     })
   }
 
-  const NEW_SESSION: { params: NewSessionRequest; client: AgentContext } = {
+  const NEW_SESSION: { params: NewSessionRequest; sink: ClientSink } = {
     params: { cwd: ABS_CWD, mcpServers: [] },
-    client: stubNotifier,
+    sink: v1ClientSink(stubNotifier),
   }
 
   it('rejects an unknown session', async () => {

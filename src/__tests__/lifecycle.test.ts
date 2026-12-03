@@ -17,6 +17,7 @@ import {
   SESSION_LIST_PAGE_SIZE,
   SESSION_TITLE_MAX_CHARS,
 } from '../constants.js'
+import { type ClientSink, v1ClientSink } from '../server/clientSink.js'
 import { PiAcpServer } from '../server/PiAcpServer.js'
 import { SessionConnection } from '../session/SessionConnection.js'
 import { type SessionDirs, sessionDirForCwd } from '../session/sessionDirectory.js'
@@ -104,7 +105,7 @@ function makeSpec(overrides: Partial<FakePiSpec> = {}): FakePiSpec {
 function makeServer(spec: FakePiSpec = makeSpec()): {
   fake: ReturnType<typeof makeFakePiClient>
   server: PiAcpServer
-  client: AgentContext
+  sink: ClientSink
   notify: ReturnType<typeof vi.fn>
 } {
   const fake = makeFakePiClient(spec)
@@ -118,11 +119,11 @@ function makeServer(spec: FakePiSpec = makeSpec()): {
     createPiClient: fake.createPiClient,
   })
   const notify = vi.fn(async () => {})
-  return { fake, server, client: { notify } as unknown as AgentContext, notify }
+  return { fake, server, sink: v1ClientSink({ notify } as unknown as AgentContext), notify }
 }
 
-async function startSession(server: PiAcpServer, client: AgentContext, cwd = CWD): Promise<void> {
-  await server.newSession({ params: { cwd, mcpServers: [] }, client })
+async function startSession(server: PiAcpServer, sink: ClientSink, cwd = CWD): Promise<void> {
+  await server.newSession({ params: { cwd, mcpServers: [] }, sink })
 }
 
 /** Lets the deferred `available_commands_update` macrotask run. */
@@ -219,9 +220,9 @@ describe('session/list', () => {
 describe('session/resume', () => {
   it('opens the stored file with --session and answers with the config options', async () => {
     const path = writeSession(CWD, SESSION_ID, [message('user', 'earlier', 1_000)])
-    const { fake, server, client, notify } = makeServer()
+    const { fake, server, sink, notify } = makeServer()
 
-    const response = await server.resumeSession({ params: { sessionId: SESSION_ID, cwd: CWD }, client })
+    const response = await server.resumeSession({ params: { sessionId: SESSION_ID, cwd: CWD }, sink })
 
     expect(response.configOptions?.map((option) => option.id)).toEqual(['model', 'thought_level'])
     expect(fake.spawns).toEqual([{ cwd: CWD, args: [PI_SESSION_ARG, path] }])
@@ -237,17 +238,17 @@ describe('session/resume', () => {
 
   it('fails fast and stops the subprocess when Pi reports another session id', async () => {
     writeSession(CWD, 'stored-id')
-    const { fake, server, client } = makeServer()
+    const { fake, server, sink } = makeServer()
 
     await expect(
-      server.resumeSession({ params: { sessionId: 'stored-id', cwd: CWD }, client }),
+      server.resumeSession({ params: { sessionId: 'stored-id', cwd: CWD }, sink }),
     ).rejects.toMatchObject({ code: JSONRPC_INTERNAL_ERROR })
     expect(fake.wasStopped()).toBe(true)
   })
 
   it('reports an unknown session as resource_not_found', async () => {
-    const { fake, server, client } = makeServer()
-    await expect(server.resumeSession({ params: { sessionId: 'absent', cwd: CWD }, client })).rejects.toMatchObject({
+    const { fake, server, sink } = makeServer()
+    await expect(server.resumeSession({ params: { sessionId: 'absent', cwd: CWD }, sink })).rejects.toMatchObject({
       code: JSONRPC_RESOURCE_NOT_FOUND,
     })
     expect(fake.spawns).toEqual([])
@@ -258,9 +259,9 @@ describe('session/resume', () => {
     const dir = sessionDirForCwd(root, CWD)
     mkdirSync(dir, { recursive: true })
     writeFileSync(join(dir, `${FILE_TIMESTAMP}_${SESSION_ID}.jsonl`), `${JSON.stringify(header(SESSION_ID, OTHER_CWD))}\n`)
-    const { fake, server, client } = makeServer()
+    const { fake, server, sink } = makeServer()
 
-    await expect(server.resumeSession({ params: { sessionId: SESSION_ID, cwd: CWD }, client })).rejects.toMatchObject({
+    await expect(server.resumeSession({ params: { sessionId: SESSION_ID, cwd: CWD }, sink })).rejects.toMatchObject({
       code: JSONRPC_INVALID_PARAMS,
       message: expect.stringContaining(OTHER_CWD),
     })
@@ -269,9 +270,9 @@ describe('session/resume', () => {
 
   it('refuses a session stored under another cwd directory as belonging elsewhere, not as missing', async () => {
     writeSession(OTHER_CWD, SESSION_ID)
-    const { fake, server, client } = makeServer()
+    const { fake, server, sink } = makeServer()
 
-    await expect(server.resumeSession({ params: { sessionId: SESSION_ID, cwd: CWD }, client })).rejects.toMatchObject({
+    await expect(server.resumeSession({ params: { sessionId: SESSION_ID, cwd: CWD }, sink })).rejects.toMatchObject({
       code: JSONRPC_INVALID_PARAMS,
       message: expect.stringContaining(OTHER_CWD),
     })
@@ -279,21 +280,21 @@ describe('session/resume', () => {
   })
 
   it('rejects a relative cwd without reading the store', async () => {
-    const { fake, server, client } = makeServer()
+    const { fake, server, sink } = makeServer()
     await expect(
-      server.resumeSession({ params: { sessionId: SESSION_ID, cwd: 'relative/path' }, client }),
+      server.resumeSession({ params: { sessionId: SESSION_ID, cwd: 'relative/path' }, sink }),
     ).rejects.toMatchObject({ code: JSONRPC_INVALID_PARAMS })
     expect(fake.spawns).toEqual([])
   })
 
   it('reuses a live session and re-announces its commands instead of opening a second subprocess', async () => {
     writeSession(CWD, SESSION_ID)
-    const { fake, server, client, notify } = makeServer()
-    await startSession(server, client)
+    const { fake, server, sink, notify } = makeServer()
+    await startSession(server, sink)
     await flushAnnouncements()
     notify.mockClear()
 
-    const response = await server.resumeSession({ params: { sessionId: SESSION_ID, cwd: CWD }, client })
+    const response = await server.resumeSession({ params: { sessionId: SESSION_ID, cwd: CWD }, sink })
 
     expect(response.configOptions).toBeDefined()
     expect(fake.spawns).toHaveLength(1)
@@ -305,11 +306,11 @@ describe('session/resume', () => {
   })
 
   it('refuses to resume a live session into a different cwd', async () => {
-    const { server, client } = makeServer()
-    await startSession(server, client)
+    const { server, sink } = makeServer()
+    await startSession(server, sink)
 
     await expect(
-      server.resumeSession({ params: { sessionId: SESSION_ID, cwd: OTHER_CWD }, client }),
+      server.resumeSession({ params: { sessionId: SESSION_ID, cwd: OTHER_CWD }, sink }),
     ).rejects.toMatchObject({ code: JSONRPC_INVALID_PARAMS, message: expect.stringContaining(CWD) })
   })
 })
@@ -359,12 +360,12 @@ describe('session/load', () => {
   })
 
   it('replays from the live subprocess without opening a second one', async () => {
-    const { fake, server, client, notify } = makeServer(makeSpec({ messages: HISTORY }))
-    await startSession(server, client)
+    const { fake, server, sink, notify } = makeServer(makeSpec({ messages: HISTORY }))
+    await startSession(server, sink)
     await flushAnnouncements()
     notify.mockClear()
 
-    await server.loadSession({ params: { sessionId: SESSION_ID, cwd: CWD, mcpServers: [] }, client })
+    await server.loadSession({ params: { sessionId: SESSION_ID, cwd: CWD, mcpServers: [] }, sink })
 
     expect(fake.spawns).toHaveLength(1)
     expect(notify.mock.calls.map((call) => (call[1] as acp.SessionNotification).update.sessionUpdate)).toEqual([
@@ -392,7 +393,7 @@ describe('session/load', () => {
       const spec = makeSpec({ messages: HISTORY, entries, onPrompt: promptTurn })
       const scenario = makeServer({ ...spec, state: { ...spec.state, sessionFile } })
       scenario.server.initialize(CURSORS_INIT_REQUEST)
-      await scenario.server.loadSession({ params: { sessionId: SESSION_ID, cwd: CWD, mcpServers: [] }, client: scenario.client })
+      await scenario.server.loadSession({ params: { sessionId: SESSION_ID, cwd: CWD, mcpServers: [] }, sink: scenario.sink })
       const updates = () => scenario.notify.mock.calls.map((call) => (call[1] as acp.SessionNotification).update)
       return { ...scenario, updates }
     }
@@ -414,11 +415,11 @@ describe('session/load', () => {
 
     it("anchors the first live prompt's cursor after the last replayed message", async () => {
       let entries: readonly unknown[] = STORED_TREE
-      const { server, client, updates } = await loadWithCursors(() => entries)
+      const { server, sink, updates } = await loadWithCursors(() => entries)
       const replayedReply = updates().find((update) => update.sessionUpdate === 'agent_message_chunk')
       entries = [...STORED_TREE, treeMessage('u2', 'a1', 'user', 'hi'), treeMessage('a2', 'u2', 'assistant', 'Hello')]
 
-      await server.prompt({ params: { sessionId: SESSION_ID, prompt: HELLO_PROMPT }, signal: new AbortController().signal, client })
+      await server.prompt({ params: { sessionId: SESSION_ID, prompt: HELLO_PROMPT }, signal: new AbortController().signal, sink })
 
       expect(updates().filter((update) => update.sessionUpdate === 'cursor_update').at(-1)).toEqual({
         sessionUpdate: 'cursor_update',
@@ -465,9 +466,9 @@ describe('session/fork', () => {
       message('user', 'earlier', 1_000),
       message('assistant', 'done', 2_000),
     ])
-    const { fake, server, client, notify } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
+    const { fake, server, sink, notify } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
 
-    const response = await server.forkSession({ params: { sessionId: SESSION_ID, cwd: CWD }, client })
+    const response = await server.forkSession({ params: { sessionId: SESSION_ID, cwd: CWD }, sink })
 
     expect(response.sessionId).toMatch(MINTED_ID)
     expect(response.configOptions?.map((option) => option.id)).toEqual(['model', 'thought_level'])
@@ -499,9 +500,9 @@ describe('session/fork', () => {
 
   it('forks into another cwd, landing the file under that cwd directory', async () => {
     const parentPath = writeSession(CWD, SESSION_ID, [message('user', 'earlier', 1_000)])
-    const { fake, server, client } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
+    const { fake, server, sink } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
 
-    const response = await server.forkSession({ params: { sessionId: SESSION_ID, cwd: OTHER_CWD }, client })
+    const response = await server.forkSession({ params: { sessionId: SESSION_ID, cwd: OTHER_CWD }, sink })
 
     const spawn = forkSpawn(fake, 0)
     expect(spawn.cwd).toBe(OTHER_CWD)
@@ -517,17 +518,17 @@ describe('session/fork', () => {
   })
 
   it('forks a live parent from its last settled turn, leaving the in-flight one out', async () => {
-    const { fake, server, client } = makeServer(makeSpec({ sessionIdFromSessionFile: true, onPrompt: reportPrompt }))
-    await startSession(server, client)
+    const { fake, server, sink } = makeServer(makeSpec({ sessionIdFromSessionFile: true, onPrompt: reportPrompt }))
+    await startSession(server, sink)
     writeSession(CWD, SESSION_ID, [...SETTLED_TURN, message('user', 'in flight', 3_000), TOOL_CALL])
 
     const turn = server.prompt({
       params: { sessionId: SESSION_ID, prompt: HELLO_PROMPT },
       signal: new AbortController().signal,
-      client,
+      sink,
     })
     await Promise.resolve()
-    await server.forkSession({ params: { sessionId: SESSION_ID, cwd: CWD }, client })
+    await server.forkSession({ params: { sessionId: SESSION_ID, cwd: CWD }, sink })
 
     expect(readEntries(forkSpawn(fake, 1).path).slice(1)).toEqual(SETTLED_TURN)
 
@@ -538,19 +539,19 @@ describe('session/fork', () => {
   // Pi appends the prompt's user entry only once it reports the user message, so
   // until then the last user entry on disk opens a settled turn.
   it('keeps every settled entry of a live parent whose running turn Pi has not reported a prompt for', async () => {
-    const { fake, server, client } = makeServer(
+    const { fake, server, sink } = makeServer(
       makeSpec({ sessionIdFromSessionFile: true, onPrompt: (emit) => emit({ type: 'agent_start' } as never) }),
     )
-    await startSession(server, client)
+    await startSession(server, sink)
     writeSession(CWD, SESSION_ID, SETTLED_TURN)
 
     const turn = server.prompt({
       params: { sessionId: SESSION_ID, prompt: HELLO_PROMPT },
       signal: new AbortController().signal,
-      client,
+      sink,
     })
     await Promise.resolve()
-    await server.forkSession({ params: { sessionId: SESSION_ID, cwd: CWD }, client })
+    await server.forkSession({ params: { sessionId: SESSION_ID, cwd: CWD }, sink })
 
     expect(readEntries(forkSpawn(fake, 1).path).slice(1)).toEqual(SETTLED_TURN)
 
@@ -559,14 +560,14 @@ describe('session/fork', () => {
   })
 
   it('reads the turn state before the file, so a prompt Pi reports in between is in the snapshot it cuts', async () => {
-    const { fake, server, client } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
-    await startSession(server, client)
+    const { fake, server, sink } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
+    await startSession(server, sink)
     const parentPath = writeSession(CWD, SESSION_ID, SETTLED_TURN)
 
     const turn = server.prompt({
       params: { sessionId: SESSION_ID, prompt: HELLO_PROMPT },
       signal: new AbortController().signal,
-      client,
+      sink,
     })
     const readFlag = Object.getOwnPropertyDescriptor(SessionConnection.prototype, 'hasUnsettledTurnInStore')?.get
     if (readFlag === undefined) throw new Error('SessionConnection has no hasUnsettledTurnInStore getter')
@@ -578,7 +579,7 @@ describe('session/fork', () => {
         reportPrompt(fake.emit)
         return readFlag.call(this)
       })
-    await server.forkSession({ params: { sessionId: SESSION_ID, cwd: CWD }, client })
+    await server.forkSession({ params: { sessionId: SESSION_ID, cwd: CWD }, sink })
     flag.mockRestore()
 
     expect(readEntries(forkSpawn(fake, 1).path).slice(1)).toEqual(SETTLED_TURN)
@@ -596,7 +597,7 @@ describe('session/fork', () => {
     const released = new Promise<void>((resolve) => {
       releaseStats = resolve
     })
-    const { fake, server, client } = makeServer(
+    const { fake, server, sink } = makeServer(
       makeSpec({
         sessionIdFromSessionFile: true,
         onPrompt: (emit) => {
@@ -613,17 +614,17 @@ describe('session/fork', () => {
         },
       }),
     )
-    await startSession(server, client)
+    await startSession(server, sink)
     const whole = [...SETTLED_TURN, message('user', 'in flight', 3_000), message('assistant', 'done', 4_000)]
     writeSession(CWD, SESSION_ID, whole)
 
     const turn = server.prompt({
       params: { sessionId: SESSION_ID, prompt: HELLO_PROMPT },
       signal: new AbortController().signal,
-      client,
+      sink,
     })
     await requested
-    await server.forkSession({ params: { sessionId: SESSION_ID, cwd: CWD }, client })
+    await server.forkSession({ params: { sessionId: SESSION_ID, cwd: CWD }, sink })
 
     expect(readEntries(forkSpawn(fake, 1).path).slice(1)).toEqual(whole)
 
@@ -632,19 +633,19 @@ describe('session/fork', () => {
   })
 
   it('keeps every settled entry of a live parent waiting out an extension command that runs no turn', async () => {
-    const { fake, server, client } = makeServer(
+    const { fake, server, sink } = makeServer(
       makeSpec({ sessionIdFromSessionFile: true, commands: [...COMMANDS, EXTENSION_COMMAND] }),
     )
-    await startSession(server, client)
+    await startSession(server, sink)
     writeSession(CWD, SESSION_ID, SETTLED_TURN)
 
     const turn = server.prompt({
       params: { sessionId: SESSION_ID, prompt: [{ type: 'text', text: `/${EXTENSION_COMMAND.name}` }] },
       signal: new AbortController().signal,
-      client,
+      sink,
     })
     await Promise.resolve()
-    await server.forkSession({ params: { sessionId: SESSION_ID, cwd: CWD }, client })
+    await server.forkSession({ params: { sessionId: SESSION_ID, cwd: CWD }, sink })
 
     expect(readEntries(forkSpawn(fake, 1).path).slice(1)).toEqual(SETTLED_TURN)
 
@@ -653,32 +654,32 @@ describe('session/fork', () => {
   })
 
   it('reports an unknown parent, and a parent Pi never flushed, as resource_not_found', async () => {
-    const { fake, server, client } = makeServer()
+    const { fake, server, sink } = makeServer()
 
-    await expect(server.forkSession({ params: { sessionId: 'absent', cwd: CWD }, client })).rejects.toMatchObject({
+    await expect(server.forkSession({ params: { sessionId: 'absent', cwd: CWD }, sink })).rejects.toMatchObject({
       code: JSONRPC_RESOURCE_NOT_FOUND,
     })
 
-    await startSession(server, client)
-    await expect(server.forkSession({ params: { sessionId: SESSION_ID, cwd: CWD }, client })).rejects.toMatchObject({
+    await startSession(server, sink)
+    await expect(server.forkSession({ params: { sessionId: SESSION_ID, cwd: CWD }, sink })).rejects.toMatchObject({
       code: JSONRPC_RESOURCE_NOT_FOUND,
     })
     expect(fake.spawns).toHaveLength(1)
   })
 
   it('rejects a relative cwd without reading the store', async () => {
-    const { fake, server, client } = makeServer()
+    const { fake, server, sink } = makeServer()
     await expect(
-      server.forkSession({ params: { sessionId: SESSION_ID, cwd: 'relative/path' }, client }),
+      server.forkSession({ params: { sessionId: SESSION_ID, cwd: 'relative/path' }, sink }),
     ).rejects.toMatchObject({ code: JSONRPC_INVALID_PARAMS })
     expect(fake.spawns).toEqual([])
   })
 
   it('fails fast, stops the subprocess and removes the fork file when Pi opens the fork under another id', async () => {
     writeSession(CWD, SESSION_ID, [message('user', 'earlier', 1_000)])
-    const { fake, server, client } = makeServer()
+    const { fake, server, sink } = makeServer()
 
-    await expect(server.forkSession({ params: { sessionId: SESSION_ID, cwd: CWD }, client })).rejects.toMatchObject({
+    await expect(server.forkSession({ params: { sessionId: SESSION_ID, cwd: CWD }, sink })).rejects.toMatchObject({
       code: JSONRPC_INTERNAL_ERROR,
     })
     expect(fake.wasStopped()).toBe(true)
@@ -699,15 +700,15 @@ describe('session/fork', () => {
     treeMessage('a3', 'u3', 'assistant', 'answer three'),
   ]
 
-  function forkAt(server: PiAcpServer, client: AgentContext, cursorId: string | null) {
-    return server.forkSession({ params: { sessionId: SESSION_ID, cwd: CWD, cursorId }, client })
+  function forkAt(server: PiAcpServer, sink: ClientSink, cursorId: string | null) {
+    return server.forkSession({ params: { sessionId: SESSION_ID, cwd: CWD, cursorId }, sink })
   }
 
   it('keeps only the ancestor path before the user message a cursor names', async () => {
     writeSession(CWD, SESSION_ID, PARENT_TREE)
-    const { fake, server, client } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
+    const { fake, server, sink } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
 
-    const response = await forkAt(server, client, `${CURSOR_ID_PREFIX}u3`)
+    const response = await forkAt(server, sink, `${CURSOR_ID_PREFIX}u3`)
 
     expect(readEntries(forkSpawn(fake, 0).path).slice(1)).toEqual([FIRST_PROMPT, FIRST_ANSWER])
     await expect(server.closeSession({ params: { sessionId: response.sessionId } })).resolves.toEqual({})
@@ -715,9 +716,9 @@ describe('session/fork', () => {
 
   it('copies the whole tree for a null cursor id', async () => {
     writeSession(CWD, SESSION_ID, PARENT_TREE)
-    const { fake, server, client } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
+    const { fake, server, sink } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
 
-    const response = await forkAt(server, client, null)
+    const response = await forkAt(server, sink, null)
 
     expect(readEntries(forkSpawn(fake, 0).path).slice(1)).toEqual(PARENT_TREE)
     await expect(server.closeSession({ params: { sessionId: response.sessionId } })).resolves.toEqual({})
@@ -730,9 +731,9 @@ describe('session/fork', () => {
     ['names a prompt on an abandoned branch', `${CURSOR_ID_PREFIX}u2`],
   ])('rejects a cursor id that %s, writing no fork file and spawning nothing', async (_case, cursorId) => {
     const parentPath = writeSession(CWD, SESSION_ID, PARENT_TREE)
-    const { fake, server, client } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
+    const { fake, server, sink } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
 
-    await expect(forkAt(server, client, cursorId)).rejects.toMatchObject({
+    await expect(forkAt(server, sink, cursorId)).rejects.toMatchObject({
       code: JSONRPC_INVALID_PARAMS,
       message: expect.stringContaining(cursorId),
     })
@@ -745,15 +746,15 @@ describe('session/fork', () => {
 
 describe('session/close', () => {
   it('resolves a prompt in flight as cancelled and drops the session', async () => {
-    const { fake, server, client } = makeServer(
+    const { fake, server, sink } = makeServer(
       makeSpec({ onPrompt: (emit) => emit({ type: 'agent_start' } as never) }),
     )
-    await startSession(server, client)
+    await startSession(server, sink)
 
     const turn = server.prompt({
       params: { sessionId: SESSION_ID, prompt: HELLO_PROMPT },
       signal: new AbortController().signal,
-      client,
+      sink,
     })
     await Promise.resolve()
     await expect(server.closeSession({ params: { sessionId: SESSION_ID } })).resolves.toEqual({})
@@ -761,7 +762,7 @@ describe('session/close', () => {
     await expect(turn).resolves.toEqual({ stopReason: 'cancelled' })
     expect(fake.wasStopped()).toBe(true)
     await expect(
-      server.prompt({ params: { sessionId: SESSION_ID, prompt: HELLO_PROMPT }, signal: new AbortController().signal, client }),
+      server.prompt({ params: { sessionId: SESSION_ID, prompt: HELLO_PROMPT }, signal: new AbortController().signal, sink }),
     ).rejects.toMatchObject({ code: JSONRPC_INVALID_PARAMS, message: expect.stringContaining('unknown session') })
   })
 
@@ -786,21 +787,21 @@ describe('session/delete', () => {
 
   it('closes a live session before unlinking', async () => {
     const path = writeSession(CWD, SESSION_ID)
-    const { fake, server, client } = makeServer()
-    await startSession(server, client)
+    const { fake, server, sink } = makeServer()
+    await startSession(server, sink)
 
     await server.deleteSession({ params: { sessionId: SESSION_ID } })
 
     expect(fake.wasStopped()).toBe(true)
     expect(existsSync(path)).toBe(false)
     await expect(
-      server.prompt({ params: { sessionId: SESSION_ID, prompt: HELLO_PROMPT }, signal: new AbortController().signal, client }),
+      server.prompt({ params: { sessionId: SESSION_ID, prompt: HELLO_PROMPT }, signal: new AbortController().signal, sink }),
     ).rejects.toMatchObject({ code: JSONRPC_INVALID_PARAMS })
   })
 
   it('closes a live session that has no file and answers {}', async () => {
-    const { fake, server, client } = makeServer()
-    await startSession(server, client)
+    const { fake, server, sink } = makeServer()
+    await startSession(server, sink)
 
     await expect(server.deleteSession({ params: { sessionId: SESSION_ID } })).resolves.toEqual({})
     expect(fake.wasStopped()).toBe(true)
@@ -813,8 +814,8 @@ describe('session/delete', () => {
   it('surfaces an ambiguous id as an internal error naming the candidates', async () => {
     const first = writeSession(CWD, SESSION_ID)
     const second = writeSession(OTHER_CWD, SESSION_ID)
-    const { fake, server, client } = makeServer()
-    await startSession(server, client)
+    const { fake, server, sink } = makeServer()
+    await startSession(server, sink)
     const app = server.register(acp.agent({ name: AGENT_NAME }))
 
     const error = await acp.client({ name: 'test-client' }).connectWith(app, async (context) => {

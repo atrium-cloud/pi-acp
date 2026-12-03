@@ -1,12 +1,12 @@
 import * as acp from '@agentclientprotocol/sdk/unstable'
 import type { AgentContext, SessionUpdate } from '@agentclientprotocol/sdk/unstable'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest'
 
 import { AGENT_NAME, AGENT_START_GRACE_MS, CURSOR_ID_PREFIX } from '../constants.js'
 import { v1ClientSink } from '../server/clientSink.js'
 import { PiAcpServer } from '../server/PiAcpServer.js'
 import { establishSession } from '../session/sessionSetup.js'
-import type { SessionConnection } from '../session/SessionConnection.js'
+import type { PromptInsertion, SessionConnection } from '../session/SessionConnection.js'
 import type { FlattenedPrompt } from '../turn/promptContent.js'
 import { DEFAULT_TURN_USAGE, type FakePiSpec, makeFakePiClient } from './fixtures/fakePiClient.js'
 
@@ -412,6 +412,67 @@ describe('prompt dispositions', () => {
       await vi.advanceTimersByTimeAsync(AGENT_START_GRACE_MS)
       expect(await settled).toMatchObject({ code: -32_603, message: expect.stringMatching(/no turn/) })
     })
+  })
+})
+
+describe('the prompt insertion hook', () => {
+  /** The hook's insertions and the updates sent, in the order they happened. */
+  function timeline(notify: ReturnType<typeof vi.fn>, onUserMessage: Mock<(insertion: PromptInsertion) => void>): string[] {
+    const updates = notify.mock.calls.map((call, index) => ({
+      order: notify.mock.invocationCallOrder[index] ?? 0,
+      entry: (call[1] as acp.SessionNotification).update.sessionUpdate,
+    }))
+    const insertions = onUserMessage.mock.calls.map(([insertion], index) => ({
+      order: onUserMessage.mock.invocationCallOrder[index] ?? 0,
+      entry: insertion,
+    }))
+    return [...updates, ...insertions].sort((left, right) => left.order - right.order).map(({ entry }) => entry)
+  }
+
+  it("fires 'stored' once Pi reports the user message, ahead of the reply", async () => {
+    const onUserMessage = vi.fn<(insertion: PromptInsertion) => void>()
+    const { fake, connection, notify } = await connect(baseSpec((emit) => emit({ type: 'agent_start' } as never)))
+
+    const turn = connection.runPrompt(HELLO, new AbortController().signal, onUserMessage)
+    await Promise.resolve()
+    expect(onUserMessage).not.toHaveBeenCalled()
+    fake.emit({ type: 'message_end', message: { role: 'user', content: 'hi' } } as never)
+    expect(onUserMessage.mock.calls).toEqual([['stored']])
+    fake.emit({ type: 'message_update', usage: {}, assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'Hello' } } as never)
+    fake.emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop' } } as never)
+    fake.emit({ type: 'agent_settled', aborted: false } as never)
+    await turn
+
+    expect(timeline(notify, onUserMessage)).toEqual(['stored', 'agent_message_chunk', 'usage_update'])
+  })
+
+  it("fires 'unstored' once for a built-in, ahead of its reply", async () => {
+    const onUserMessage = vi.fn<(insertion: PromptInsertion) => void>()
+    const { connection, notify } = await connect(baseSpec())
+
+    await connection.runPrompt({ message: '/session', images: [], firstText: '/session' }, new AbortController().signal, onUserMessage)
+
+    expect(timeline(notify, onUserMessage)).toEqual(['unstored', 'agent_message_chunk'])
+  })
+
+  it("fires 'unstored' once for a prompt an extension command handled", async () => {
+    const onUserMessage = vi.fn<(insertion: PromptInsertion) => void>()
+    const { connection } = await connect({ ...baseSpec(), promptDisposition: 'handled' })
+
+    await connection.runPrompt(COMMAND_PROMPT, new AbortController().signal, onUserMessage)
+
+    expect(onUserMessage.mock.calls).toEqual([['unstored']])
+  })
+
+  it('fires nothing for a prompt cancelled before it was sent', async () => {
+    const onUserMessage = vi.fn<(insertion: PromptInsertion) => void>()
+    const { connection } = await connect(baseSpec(fullTurn))
+    const controller = new AbortController()
+    controller.abort()
+
+    await connection.runPrompt(HELLO, controller.signal, onUserMessage)
+
+    expect(onUserMessage).not.toHaveBeenCalled()
   })
 })
 

@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, type Mock, type MockInstan
 
 import { AGENT_NAME, BUILTIN_COMMANDS, extensionNotifyLogLine, NOTICE_SEVERITY_DEFAULT, PROTOCOL_VERSION } from '../constants.js'
 import type { RpcNotifyRequest } from '../pi/PiRpcClient.js'
+import { type ClientSink, v1ClientSink } from '../server/clientSink.js'
 import { PiAcpServer } from '../server/PiAcpServer.js'
 import { type SessionDirs, sessionDirForCwd } from '../session/sessionDirectory.js'
 import { type AcpTestFixture, createAcpTestFixture, defaultFakePiSpec, TEST_SESSION_ID } from './acpTestFixture.js'
@@ -89,7 +90,7 @@ function updates(scenario: AcpTestFixture): unknown[] {
 function makeServer(spec: Partial<FakePiSpec> = {}): {
   fake: ReturnType<typeof makeFakePiClient>
   server: PiAcpServer
-  client: AgentContext
+  sink: ClientSink
   notify: Mock<(method: string, params: acp.SessionNotification) => Promise<void>>
 } {
   const fake = makeFakePiClient({ ...defaultFakePiSpec(), ...spec })
@@ -104,7 +105,7 @@ function makeServer(spec: Partial<FakePiSpec> = {}): {
   })
   server.initialize(initRequest(NOTICES_CAPABILITIES))
   const notify = vi.fn(async (_method: string, _params: acp.SessionNotification) => {})
-  return { fake, server, client: { notify } as unknown as AgentContext, notify }
+  return { fake, server, sink: v1ClientSink({ notify } as unknown as AgentContext), notify }
 }
 
 async function flush(): Promise<void> {
@@ -160,8 +161,8 @@ describe('extension notify with a client that advertised session.notices', () =>
   })
 
   it('sends a notify after the announcement at once', async () => {
-    const { fake, server, client, notify } = makeServer()
-    await server.newSession({ params: { cwd: CWD, mcpServers: [] }, client })
+    const { fake, server, sink, notify } = makeServer()
+    await server.newSession({ params: { cwd: CWD, mcpServers: [] }, sink })
     await flush()
     notify.mockClear()
 
@@ -227,8 +228,8 @@ describe('extension notify with a client that advertised session.notices', () =>
   })
 
   it('drops a startup notify when the session closes before it is announced', async () => {
-    const { server, client, notify } = makeServer({ onStart: (piNotify) => piNotify(notifyRequest(MESSAGE, 'warning')) })
-    await server.newSession({ params: { cwd: CWD, mcpServers: [] }, client })
+    const { server, sink, notify } = makeServer({ onStart: (piNotify) => piNotify(notifyRequest(MESSAGE, 'warning')) })
+    await server.newSession({ params: { cwd: CWD, mcpServers: [] }, sink })
     await server.closeSession({ params: { sessionId: TEST_SESSION_ID } })
     await flush()
 
@@ -236,8 +237,8 @@ describe('extension notify with a client that advertised session.notices', () =>
   })
 
   it('drops a notify once the subprocess has died', async () => {
-    const { fake, server, client, notify } = makeServer()
-    await server.newSession({ params: { cwd: CWD, mcpServers: [] }, client })
+    const { fake, server, sink, notify } = makeServer()
+    await server.newSession({ params: { cwd: CWD, mcpServers: [] }, sink })
     await flush()
     notify.mockClear()
 

@@ -126,6 +126,11 @@ export interface PromptOutcome {
 
 const CANCELLED_OUTCOME: PromptOutcome = { stopReason: 'cancelled', usage: undefined }
 
+/** How a prompt entered the session: `stored` as a user entry in Pi's tree, or
+ * `unstored` when a built-in or an extension command consumed it without one.
+ * The hook that receives it runs inline like `onUpdate`, so it must not throw. */
+export type PromptInsertion = 'stored' | 'unstored'
+
 /** Persistent per-session object, created at `session/new` and living until the
  * client closes it or the connection ends. It owns the single exhaustive router
  * over `JsonAgentSessionEvent`: session-level arms it handles itself; turn-scoped arms
@@ -232,6 +237,10 @@ export class SessionConnection {
 
   get dead(): Error | null {
     return this.exitError
+  }
+
+  get availableCommands(): AvailableCommand[] {
+    return [...this.commands]
   }
 
   /** True while the store's tail is a turn Pi is still appending: from its report
@@ -444,10 +453,14 @@ export class SessionConnection {
    * close during the wake answers `cancelled` without sending the prompt; the
    * turn checks run only once the wake lands, so two prompts racing one wake
    * cannot both start a turn. */
-  async runPrompt(prompt: FlattenedPrompt, signal: AbortSignal): Promise<PromptOutcome> {
+  async runPrompt(
+    prompt: FlattenedPrompt,
+    signal: AbortSignal,
+    onUserMessage?: (insertion: PromptInsertion) => void,
+  ): Promise<PromptOutcome> {
     return await this.whileBusy(async () => {
       if (this.dormant && (signal.aborted || !(await this.awaitWake(signal)))) return CANCELLED_OUTCOME
-      return await this.runLivePrompt(prompt, signal)
+      return await this.runLivePrompt(prompt, signal, onUserMessage)
     })
   }
 
@@ -456,7 +469,11 @@ export class SessionConnection {
    * ahead of the `await request` continuation — subscribing after would miss it.
    * Both cancel paths (`session/cancel` and the prompt's own `$/cancel_request`
    * abort signal) converge on `cancel()`. */
-  private async runLivePrompt(prompt: FlattenedPrompt, signal: AbortSignal): Promise<PromptOutcome> {
+  private async runLivePrompt(
+    prompt: FlattenedPrompt,
+    signal: AbortSignal,
+    onUserMessage: ((insertion: PromptInsertion) => void) | undefined,
+  ): Promise<PromptOutcome> {
     const client = this.liveClient()
     if (this.activeTurn !== null) {
       throw new acp.RequestError(JSONRPC_INVALID_REQUEST, 'a turn is already in progress for this session')
@@ -466,7 +483,7 @@ export class SessionConnection {
     // Checked before anything reaches Pi, so a built-in shadows a same-named
     // extension command the way it does in Pi's own TUI.
     const builtin = parseBuiltinCommand(prompt.message)
-    if (builtin !== undefined) return await this.runBuiltinCommand(client, builtin, signal)
+    if (builtin !== undefined) return await this.runBuiltinCommand(client, builtin, signal, onUserMessage)
 
     // Read before the turn's own output moves it: the prompt lies after this entity.
     const entityBeforePrompt = this.lastEntity
@@ -477,6 +494,7 @@ export class SessionConnection {
       requestAbort: () => this.requestAbort(),
       mintMessageId: this.clientSupportsCursors ? uuidv7 : undefined,
       onUpdate: (update) => this.track(update),
+      onUserMessage: () => onUserMessage?.('stored'),
     })
     this.activeTurn = turn
     const onAbort = (): void => this.cancel()
@@ -493,6 +511,8 @@ export class SessionConnection {
           { type: 'prompt', message: prompt.message, images: prompt.images },
           { timeoutMs: PROMPT_ACK_TIMEOUT_MS },
         )
+        // Before `acknowledge`, which settles a handled turn at once.
+        if (ack.data.disposition === 'handled') onUserMessage?.('unstored')
         turn.acknowledge(ack.data.disposition)
       } catch (ackFailure) {
         // A close during preflight rejects the in-flight ack through the
@@ -511,7 +531,7 @@ export class SessionConnection {
       // Only a reported user message is in Pi's tree; before that report the last
       // user entry is the previous prompt's.
       if (turn.reportedUserMessage && entityBeforePrompt !== undefined) {
-        await this.announcePromptCursor(client, entityBeforePrompt)
+        await this.announcePromptCursor(entityBeforePrompt)
       }
       return { stopReason: reason, usage }
     } finally {
@@ -526,12 +546,18 @@ export class SessionConnection {
   /** Runs one of Pi's TUI built-ins through its RPC equivalent. It holds the
    * session like a turn does, but Pi appends no user entry for it, so nothing is
    * titled or recorded. */
-  private async runBuiltinCommand(client: PiClientLike, command: BuiltinCommand, signal: AbortSignal): Promise<PromptOutcome> {
+  private async runBuiltinCommand(
+    client: PiClientLike,
+    command: BuiltinCommand,
+    signal: AbortSignal,
+    onUserMessage: ((insertion: PromptInsertion) => void) | undefined,
+  ): Promise<PromptOutcome> {
     const run = new BuiltinCommandRun()
     this.activeTurn = run
     const onAbort = (): void => this.cancel()
     signal.addEventListener('abort', onAbort, { once: true })
     try {
+      onUserMessage?.('unstored')
       run.track(this.executeBuiltinCommand(client, command, run))
       const stopReason = await run.settled
       return { stopReason, usage: run.usage }
@@ -636,16 +662,21 @@ export class SessionConnection {
    * reaches stdout, so the prompt is the last user message on the branch. v1
    * never reports a prompt to its sender, hence the anchor after `entity`. A
    * failure costs the cursor until the next replay, never the turn. */
-  private async announcePromptCursor(client: PiClientLike, entity: CursorEntity): Promise<void> {
+  private async announcePromptCursor(entity: CursorEntity): Promise<void> {
     if (!this.clientSupportsCursors || this.sessionFile === undefined) return
     try {
-      const tree = (await client.request({ type: 'get_entries' })).data
-      const entryId = branchUserEntryIds(tree.entries, tree.leafId).at(-1)
-      if (entryId === undefined) throw new Error('the session tree holds no user message entry')
-      this.emit(forkCursorUpdate(entryId, entity, 'after'))
+      this.emit(forkCursorUpdate(await this.lastUserEntryId(), entity, 'after'))
     } catch (error) {
       console.error(`[${AGENT_NAME}] [${this.sessionId}] failed to announce the prompt's cursor: ${asMessage(error)}`)
     }
+  }
+
+  /** The id of the last user message entry on Pi's current branch. */
+  async lastUserEntryId(): Promise<string> {
+    const tree = (await this.requireClient().request({ type: 'get_entries' })).data
+    const entryId = branchUserEntryIds(tree.entries, tree.leafId).at(-1)
+    if (entryId === undefined) throw new Error('the session tree holds no user message entry')
+    return entryId
   }
 
   /** Logs an extension's `ctx.ui.notify` and forwards it as a `notice` too. The

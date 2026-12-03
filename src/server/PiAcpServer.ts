@@ -4,7 +4,6 @@ import { performance } from 'node:perf_hooks'
 
 import * as acp from '@agentclientprotocol/sdk/unstable'
 import type {
-  AgentContext,
   CancelNotification,
   CloseSessionRequest,
   CloseSessionResponse,
@@ -68,7 +67,13 @@ import {
   writeForkFile,
 } from '../session/sessionDirectory.js'
 import { CatalogRefresher } from '../session/catalogRefresh.js'
-import type { CreatePiClient, LaunchEnvironment, SessionConnection } from '../session/SessionConnection.js'
+import type {
+  CreatePiClient,
+  LaunchEnvironment,
+  PromptInsertion,
+  PromptOutcome,
+  SessionConnection,
+} from '../session/SessionConnection.js'
 import {
   defaultCreatePiClient,
   type EstablishedSession,
@@ -82,8 +87,8 @@ import {
 import { deriveTitle } from '../session/title.js'
 import { WarmSpare } from '../session/warmSpare.js'
 import { entryIdOfCursor } from '../turn/cursors.js'
-import { flattenPromptContent } from '../turn/promptContent.js'
-import { v1ClientSink } from './clientSink.js'
+import { type FlattenedPrompt, flattenPromptContent } from '../turn/promptContent.js'
+import { type ClientSink, v1ClientSink } from './clientSink.js'
 import { toRequestError } from './errors.js'
 
 export interface PiAcpServerOptions {
@@ -172,17 +177,29 @@ export class PiAcpServer {
     return app
       .onRequest(acp.methods.agent.initialize, (context) => this.initialize(context.params))
       .onRequest(acp.methods.agent.authenticate, () => this.authenticate())
-      .onRequest(acp.methods.agent.session.new, (context) => this.guard(() => this.newSession(context)))
+      .onRequest(acp.methods.agent.session.new, (context) =>
+        this.guard(() => this.newSession({ params: context.params, sink: v1ClientSink(context.client) })),
+      )
       .onRequest(acp.methods.agent.session.list, (context) => this.guard(() => this.listSessions(context)))
-      .onRequest(acp.methods.agent.session.resume, (context) => this.guard(() => this.resumeSession(context)))
-      .onRequest(acp.methods.agent.session.load, (context) => this.guard(() => this.loadSession(context)))
-      .onRequest(acp.methods.agent.session.fork, (context) => this.guard(() => this.forkSession(context)))
+      .onRequest(acp.methods.agent.session.resume, (context) =>
+        this.guard(() => this.resumeSession({ params: context.params, sink: v1ClientSink(context.client) })),
+      )
+      .onRequest(acp.methods.agent.session.load, (context) =>
+        this.guard(() => this.loadSession({ params: context.params, sink: v1ClientSink(context.client) })),
+      )
+      .onRequest(acp.methods.agent.session.fork, (context) =>
+        this.guard(() => this.forkSession({ params: context.params, sink: v1ClientSink(context.client) })),
+      )
       .onRequest(acp.methods.agent.session.close, (context) => this.guard(() => this.closeSession(context)))
       .onRequest(acp.methods.agent.session.delete, (context) => this.guard(() => this.deleteSession(context)))
       .onRequest(acp.methods.agent.session.setConfigOption, (context) =>
         this.guard(() => this.setConfigOption(context)),
       )
-      .onRequest(acp.methods.agent.session.prompt, (context) => this.guard(() => this.prompt(context)))
+      .onRequest(acp.methods.agent.session.prompt, (context) =>
+        this.guard(() =>
+          this.prompt({ params: context.params, signal: context.signal, sink: v1ClientSink(context.client) }),
+        ),
+      )
       .onNotification(acp.methods.agent.session.cancel, (context) => {
         this.cancel(context.params)
       })
@@ -246,7 +263,7 @@ export class PiAcpServer {
     return {}
   }
 
-  async newSession(context: { params: NewSessionRequest; client: AgentContext }): Promise<NewSessionResponse> {
+  async newSession(context: { params: NewSessionRequest; sink: ClientSink }): Promise<NewSessionResponse> {
     const startedAt = performance.now()
     const request = context.params
     const spare = this.warmSpare === undefined ? null : await this.warmSpare.take(request)
@@ -259,7 +276,7 @@ export class PiAcpServer {
       }
       return { sessionId: spare.established.sessionId, configOptions: spare.configOptions }
     }
-    const established = await establishSession(request, this.setupDeps(context.client))
+    const established = await establishSession(request, this.setupDeps(context.sink))
     const session = await this.registerSession(established, request)
     session.connection.announceCommands()
     return { sessionId: established.sessionId, configOptions: established.configOptions }
@@ -287,17 +304,14 @@ export class PiAcpServer {
     }
   }
 
-  async resumeSession(context: {
-    params: ResumeSessionRequest
-    client: AgentContext
-  }): Promise<ResumeSessionResponse> {
-    const session = await this.openSession(context.params, context.client)
+  async resumeSession(context: { params: ResumeSessionRequest; sink: ClientSink }): Promise<ResumeSessionResponse> {
+    const session = await this.openSession(context.params, context.sink)
     session.connection.announceCommands()
     return { configOptions: session.connection.configOptions }
   }
 
-  async loadSession(context: { params: LoadSessionRequest; client: AgentContext }): Promise<LoadSessionResponse> {
-    const session = await this.openSession(context.params, context.client)
+  async loadSession(context: { params: LoadSessionRequest; sink: ClientSink }): Promise<LoadSessionResponse> {
+    const session = await this.openSession(context.params, context.sink)
     // ACP puts the replayed history before the response, so this is awaited here
     // rather than deferred the way available_commands_update is.
     await session.connection.replayHistory()
@@ -310,7 +324,7 @@ export class PiAcpServer {
    * and its RPC fork replaces the session inside the parent's own subprocess.
    * The result is opened like any stored session, so the fork is live and
    * promptable when this returns. */
-  async forkSession(context: { params: ForkSessionRequest; client: AgentContext }): Promise<ForkSessionResponse> {
+  async forkSession(context: { params: ForkSessionRequest; sink: ClientSink }): Promise<ForkSessionResponse> {
     const request = context.params
     validateSessionRequest(request)
 
@@ -337,7 +351,7 @@ export class PiAcpServer {
 
     let established: EstablishedSession
     try {
-      established = await establishSession(request, this.setupDeps(context.client), {
+      established = await establishSession(request, this.setupDeps(context.sink), {
         kind: 'open',
         sessionFile: fork.path,
         expectedSessionId: fork.id,
@@ -395,15 +409,33 @@ export class PiAcpServer {
     return { configOptions }
   }
 
-  async prompt(context: { params: PromptRequest; signal: AbortSignal; client: AgentContext }): Promise<PromptResponse> {
-    const session = this.sessions.get(context.params.sessionId)
-    if (session === undefined) throw invalidParams(`unknown session "${context.params.sessionId}"`)
+  async prompt(context: { params: PromptRequest; signal: AbortSignal; sink: ClientSink }): Promise<PromptResponse> {
+    const sessionId = context.params.sessionId
+    // Before the flatten, so an unknown session is refused ahead of its content.
+    this.registeredSession(sessionId)
     const prompt = flattenPromptContent(context.params.prompt)
-    const { stopReason, usage } = await session.connection.runPrompt(prompt, context.signal)
+    const { stopReason, usage } = await this.promptSession({ sessionId, prompt, signal: context.signal, sink: context.sink })
+    return { stopReason, ...(usage === undefined ? {} : { usage }) }
+  }
+
+  /** Runs one prompt on a registered session, whatever protocol carried it. */
+  async promptSession(request: {
+    sessionId: string
+    prompt: FlattenedPrompt
+    signal: AbortSignal
+    sink: ClientSink
+    onUserMessage?: (insertion: PromptInsertion) => void
+  }): Promise<PromptOutcome> {
+    const session = this.registeredSession(request.sessionId)
+    const outcome = await session.connection.runPrompt(request.prompt, request.signal, request.onUserMessage)
     // Only once a prompt resolves, never at create or for a prompt refused
     // mid-turn, so the spawn stays off a running turn's CPU.
-    this.warmSpare?.refill(session.setup, this.setupDeps(context.client))
-    return { stopReason, ...(usage === undefined ? {} : { usage }) }
+    this.warmSpare?.refill(session.setup, this.setupDeps(request.sink))
+    return outcome
+  }
+
+  connectionOf(sessionId: string): SessionConnection | undefined {
+    return this.sessions.get(sessionId)?.connection
   }
 
   cancel(params: CancelNotification): void {
@@ -424,7 +456,7 @@ export class PiAcpServer {
    * subprocess on it would interleave appends. */
   private async openSession(
     request: ResumeSessionRequest | LoadSessionRequest,
-    client: AgentContext,
+    sink: ClientSink,
   ): Promise<LiveSession> {
     validateSessionRequest(request)
 
@@ -456,7 +488,7 @@ export class PiAcpServer {
       )
     }
 
-    const established = await establishSession(request, this.setupDeps(client), {
+    const established = await establishSession(request, this.setupDeps(sink), {
       kind: 'open',
       sessionFile,
       expectedSessionId: request.sessionId,
@@ -485,11 +517,17 @@ export class PiAcpServer {
     return session
   }
 
-  private setupDeps(client: AgentContext): SessionSetupDeps {
+  private registeredSession(sessionId: string): LiveSession {
+    const session = this.sessions.get(sessionId)
+    if (session === undefined) throw invalidParams(`unknown session "${sessionId}"`)
+    return session
+  }
+
+  private setupDeps(sink: ClientSink): SessionSetupDeps {
     return {
       launch: this.options.launch,
       rpcTimeoutMs: this.options.rpcTimeoutMs,
-      sink: v1ClientSink(client),
+      sink,
       clientSupportsNotices: this.clientSupportsNotices,
       clientSupportsCursors: this.clientSupportsCursors,
       gateExtensionPath: this.options.gateExtensionPath,
