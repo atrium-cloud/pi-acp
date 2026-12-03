@@ -1,0 +1,243 @@
+/**
+ * Live-Pi turns over ACP v2: the built adapter started with `PI_ACP_PROTOCOL=v2`
+ * and driven with raw NDJSON JSON-RPC, so what is asserted is the wire itself.
+ *
+ * Skipped unless RUN_PI_E2E=true (see e2eGate.ts); `pnpm run test:e2e` builds
+ * first and sets it.
+ */
+
+import type { ChildProcessWithoutNullStreams } from 'node:child_process'
+import { rmSync } from 'node:fs'
+
+import * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable'
+import { afterEach, expect, it, vi } from 'vitest'
+
+import { CONFIG_ID_MODEL, ENV_PROTOCOL, MODEL_VALUE_SEPARATOR, PERMISSION_OPTION_ALLOW_ONCE } from '../../constants.js'
+import {
+  describeE2E,
+  E2E_BOOT_AND_TURN_TIMEOUT_MS,
+  E2E_MODEL_ID,
+  E2E_PROVIDER_SLUG,
+  E2E_SETUP_TIMEOUT_MS,
+  E2E_TURN_TIMEOUT_MS,
+} from './e2eGate.js'
+import { createScratchPaths, scrub, spawnAgentProcess, stopChild } from './spawnedAgentFixture.js'
+
+// ── Constants ─────────────────────────────────────────────────────────────────
+
+const E2E_CLIENT_INFO = { name: 'pi-acp-e2e-v2-client', version: '1.0.0' }
+const ECHO_MARKER = 'pi-e2e-ok'
+const ECHO_PROMPT = `Reply with exactly ${ECHO_MARKER} and nothing else.`
+/** A turn that stays inside a running tool for as long as the cancel needs to land. */
+const SLEEP_PROMPT = 'Use your bash tool to run `sleep 30` and tell me when it finishes.'
+const POLL_INTERVAL_MS = 50
+/** Pi's own entry ids; an id the adapter minted in their place is a UUID. */
+const PI_ENTRY_ID_PATTERN = /^[0-9a-f]{8}$/
+const ALLOW_ONCE = { outcome: { outcome: 'selected', optionId: PERMISSION_OPTION_ALLOW_ONCE } }
+
+type Frame = Record<string, unknown>
+
+interface RawV2Agent {
+  /** The scratch workspace sessions are opened at. */
+  readonly workspace: string
+  readonly frames: readonly Frame[]
+  request(method: string, params: unknown, timeoutMs: number): Promise<Frame>
+  notify(method: string, params: unknown): void
+  waitForFrame(matches: (frame: Frame) => boolean, timeoutMs: number): Promise<Frame>
+  /** The updates of one session from frame `from` on. */
+  updates(sessionId: string, from: number): Record<string, unknown>[]
+  stop(): Promise<void>
+}
+
+/** Spawns the built adapter on ACP v2 and initializes it. Every permission
+ * request is allowed once, so a gated tool runs. */
+async function spawnRawV2Agent(): Promise<RawV2Agent> {
+  const scratch = createScratchPaths()
+  const subprocess: ChildProcessWithoutNullStreams = spawnAgentProcess(scratch.sessionDir, scratch.workspace, {
+    env: { [ENV_PROTOCOL]: 'v2' },
+  })
+  const logLines: string[] = []
+  subprocess.stderr.setEncoding('utf8')
+  subprocess.stderr.on('data', (chunk: string) => {
+    logLines.push(scrub(chunk))
+  })
+
+  const frames: Frame[] = []
+  let nextId = 0
+  let buffered = ''
+  const write = (message: Frame): void => {
+    subprocess.stdin.write(`${JSON.stringify(message)}\n`)
+  }
+  // A write after the adapter exited fails here rather than as an uncaught error event.
+  subprocess.stdin.on('error', (error) => {
+    logLines.push(`e2e v2: writing to the adapter failed: ${error.message}\n`)
+  })
+  subprocess.stdout.setEncoding('utf8')
+  subprocess.stdout.on('data', (chunk: string) => {
+    buffered += chunk
+    const lines = buffered.split('\n')
+    buffered = lines.pop() ?? ''
+    for (const line of lines.filter((entry) => entry.trim() !== '')) {
+      const frame = JSON.parse(line) as Frame
+      frames.push(frame)
+      if (frame['method'] === acpV2.methods.client.session.requestPermission) {
+        write({ jsonrpc: '2.0', id: frame['id'], result: ALLOW_ONCE })
+      }
+    }
+  })
+
+  const waitForFrame = (matches: (frame: Frame) => boolean, timeoutMs: number): Promise<Frame> =>
+    vi.waitFor(
+      () => {
+        const frame = frames.find(matches)
+        if (frame === undefined) throw new Error('e2e v2: no frame has matched yet')
+        return frame
+      },
+      { timeout: timeoutMs, interval: POLL_INTERVAL_MS },
+    )
+  const request = async (method: string, params: unknown, timeoutMs: number): Promise<Frame> => {
+    const id = nextId++
+    write({ jsonrpc: '2.0', id, method, params })
+    return await waitForFrame((frame) => frame['id'] === id && !('method' in frame), timeoutMs)
+  }
+
+  const agent: RawV2Agent = {
+    workspace: scratch.workspace,
+    frames,
+    request,
+    notify: (method, params) => write({ jsonrpc: '2.0', method, params }),
+    waitForFrame,
+    updates: (sessionId, from) =>
+      frames
+        .slice(from)
+        .filter((frame) => frame['method'] === acpV2.methods.client.session.update)
+        .map((frame) => frame['params'] as { sessionId: string; update: Record<string, unknown> })
+        .filter((params) => params.sessionId === sessionId)
+        .map((params) => params.update),
+    async stop() {
+      subprocess.stdin.end()
+      await stopChild(subprocess)
+      rmSync(scratch.root, { recursive: true, force: true })
+    },
+  }
+
+  const initialized = await request(
+    acpV2.methods.agent.initialize,
+    { protocolVersion: acpV2.PROTOCOL_VERSION, info: E2E_CLIENT_INFO, capabilities: {} },
+    E2E_SETUP_TIMEOUT_MS,
+  )
+  if (!('result' in initialized)) {
+    await agent.stop()
+    throw new Error(`e2e v2: the spawned adapter failed to initialize: ${JSON.stringify(initialized)}\n${logLines.join('')}`)
+  }
+  return agent
+}
+
+/** Opens a session and pins the live model through the adapter's own config
+ * option; the value is read back from the v2 option set, which proves Pi offers it. */
+async function openPinnedV2Session(agent: RawV2Agent): Promise<string> {
+  const created = await agent.request(acpV2.methods.agent.session.new, { cwd: agent.workspace }, E2E_SETUP_TIMEOUT_MS)
+  const result = created['result'] as acpV2.NewSessionResponse | undefined
+  if (result === undefined) throw new Error(`e2e v2: session/new failed: ${JSON.stringify(created)}`)
+  const value = pinnedModelValueV2(result.configOptions ?? [])
+  const pinned = await agent.request(
+    acpV2.methods.agent.session.setConfigOption,
+    { sessionId: result.sessionId, configId: CONFIG_ID_MODEL, type: 'id', value },
+    E2E_SETUP_TIMEOUT_MS,
+  )
+  if (!('result' in pinned)) throw new Error(`e2e v2: pinning the model failed: ${JSON.stringify(pinned)}`)
+  return result.sessionId
+}
+
+function pinnedModelValueV2(configOptions: readonly acpV2.SessionConfigOption[]): string {
+  const wanted = `${E2E_PROVIDER_SLUG}${MODEL_VALUE_SEPARATOR}${E2E_MODEL_ID}`
+  const select = configOptions.find((option) => option.configId === CONFIG_ID_MODEL)
+  if (select === undefined || !acpV2.SessionConfigOption.isSelect(select)) throw new Error('model config option missing from session response')
+  for (const entry of select.options) {
+    if ('groupId' in entry && entry.groupId === E2E_PROVIDER_SLUG && entry.options.some((option) => option.value === wanted)) return wanted
+  }
+  throw new Error(`model ${wanted} not offered by the host's Pi`)
+}
+
+const isIdleOf = (sessionId: string) => (frame: Frame): boolean => {
+  const params = frame['params'] as { sessionId?: unknown; update?: Record<string, unknown> } | undefined
+  return (
+    frame['method'] === acpV2.methods.client.session.update &&
+    params?.sessionId === sessionId &&
+    params.update?.['sessionUpdate'] === 'state_update' &&
+    params.update['state'] === 'idle'
+  )
+}
+
+describeE2E('pi live turns over ACP v2', () => {
+  let agent: RawV2Agent | null = null
+
+  afterEach(async () => {
+    await agent?.stop()
+    agent = null
+  })
+
+  it(
+    'answers the prompt with its user message id, reports running ahead of the reply, and ends idle end_turn',
+    async () => {
+      agent = await spawnRawV2Agent()
+      const sessionId = await openPinnedV2Session(agent)
+      const start = agent.frames.length
+
+      const response = await agent.request(
+        acpV2.methods.agent.session.prompt,
+        { sessionId, prompt: [{ type: 'text', text: ECHO_PROMPT }] },
+        E2E_TURN_TIMEOUT_MS,
+      )
+      const idle = await agent.waitForFrame(isIdleOf(sessionId), E2E_TURN_TIMEOUT_MS)
+
+      const messageId = (response['result'] as { messageId?: unknown } | undefined)?.messageId
+      const updates = agent.updates(sessionId, start)
+      expect(messageId).toMatch(PI_ENTRY_ID_PATTERN)
+      expect(updates.find((update) => update['sessionUpdate'] === 'user_message')?.['messageId']).toBe(messageId)
+      const running = updates.findIndex((update) => update['sessionUpdate'] === 'state_update' && update['state'] === 'running')
+      const firstChunk = updates.findIndex(
+        (update) => update['sessionUpdate'] === 'agent_message_chunk' || update['sessionUpdate'] === 'agent_thought_chunk',
+      )
+      expect(running).toBeGreaterThanOrEqual(0)
+      expect(firstChunk).toBeGreaterThanOrEqual(0)
+      expect(running).toBeLessThan(firstChunk)
+      expect((idle['params'] as { update: unknown }).update).toMatchObject({ state: 'idle', stopReason: 'end_turn' })
+      const text = updates
+        .filter((update) => update['sessionUpdate'] === 'agent_message_chunk')
+        .map((update) => (update['content'] as { text?: string }).text ?? '')
+        .join('')
+      expect(text).toContain(ECHO_MARKER)
+    },
+    E2E_BOOT_AND_TURN_TIMEOUT_MS,
+  )
+
+  it(
+    'cancels a turn inside a slow shell tool and ends it idle cancelled',
+    async () => {
+      agent = await spawnRawV2Agent()
+      const sessionId = await openPinnedV2Session(agent)
+      const start = agent.frames.length
+
+      await agent.request(
+        acpV2.methods.agent.session.prompt,
+        { sessionId, prompt: [{ type: 'text', text: SLEEP_PROMPT }] },
+        E2E_TURN_TIMEOUT_MS,
+      )
+      // The gate asks before the shell runs; `running` after `requires_action`
+      // means the allow landed and the command is under way.
+      await vi.waitFor(
+        () => {
+          const states = (agent?.updates(sessionId, start) ?? []).filter((update) => update['sessionUpdate'] === 'state_update')
+          expect(states.map((update) => update['state']).slice(-2)).toEqual(['requires_action', 'running'])
+        },
+        { timeout: E2E_TURN_TIMEOUT_MS, interval: POLL_INTERVAL_MS },
+      )
+      agent.notify(acpV2.methods.agent.session.cancel, { sessionId })
+
+      const idle = await agent.waitForFrame(isIdleOf(sessionId), E2E_TURN_TIMEOUT_MS)
+      expect((idle['params'] as { update: unknown }).update).toMatchObject({ state: 'idle', stopReason: 'cancelled' })
+    },
+    E2E_BOOT_AND_TURN_TIMEOUT_MS,
+  )
+})

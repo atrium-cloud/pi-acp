@@ -155,7 +155,7 @@ export interface SpawnedAgent {
   stop(): Promise<void>
 }
 
-function scrub(text: string): string {
+export function scrub(text: string): string {
   return SECRET_PATTERNS.reduce((current, pattern) => current.replace(pattern, REDACTED), text)
 }
 
@@ -205,7 +205,7 @@ function baseEnv(hermeticHome: string | undefined): NodeJS.ProcessEnv {
 
 /** Spawn the built adapter against the host's Pi credentials, or none for
  * `hermeticHome`, and a scratch session store, with no ACP wiring of its own. */
-function spawnAgentProcess(
+export function spawnAgentProcess(
   sessionDir: string,
   workspace: string,
   options: SpawnedAgentOptions = {},
@@ -223,7 +223,7 @@ function spawnAgentProcess(
 }
 
 /** SIGTERM, then SIGKILL if the child is still up after the grace window. */
-async function stopChild(child: ChildProcessWithoutNullStreams): Promise<void> {
+export async function stopChild(child: ChildProcessWithoutNullStreams): Promise<void> {
   // A child killed by a signal reports `signalCode`, not an exit code, and
   // `killed` only records kills sent through this handle; without the signal
   // check an already-dead adapter would be waited on forever.
