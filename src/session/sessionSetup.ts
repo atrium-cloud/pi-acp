@@ -3,7 +3,7 @@ import { isAbsolute } from 'node:path'
 import { performance } from 'node:perf_hooks'
 
 import * as acp from '@agentclientprotocol/sdk/unstable'
-import type { AgentContext, AvailableCommand, McpServer } from '@agentclientprotocol/sdk/unstable'
+import type { AvailableCommand, McpServer } from '@agentclientprotocol/sdk/unstable'
 import { parse as parseYaml } from 'yaml'
 
 import {
@@ -26,6 +26,7 @@ import { translateMcpServers } from '../mcp/servers.js'
 import type { PiLaunch } from '../pi/errors.js'
 import { PiRpcClient, type PiRpcClientOptions } from '../pi/PiRpcClient.js'
 import { parsePiStartupTimings, startupTimingLogLine } from '../pi/startupTimings.js'
+import type { ClientSink } from '../server/clientSink.js'
 import { asMessage } from '../server/errors.js'
 import { toModelChoices } from '../turn/configOptions.js'
 import {
@@ -65,7 +66,7 @@ export function piExtensionArgs(paths: { readonly gateExtensionPath?: string | u
 export interface SessionSetupDeps {
   readonly launch: PiLaunch
   readonly rpcTimeoutMs: number
-  readonly notifier: AgentContext
+  readonly sink: ClientSink
   /** Whether the client advertised `session.notices` on initialize. */
   readonly clientSupportsNotices: boolean
   /** Whether the client advertised `session.cursors` on initialize. */
@@ -127,7 +128,7 @@ export async function establishSession(
 ): Promise<EstablishedSession> {
   const plan: LaunchPlan = { deps, cwd: request.cwd, mcpServers: validateSessionRequest(request) }
   const connection: SessionConnection = new SessionConnection({
-    notifier: deps.notifier,
+    sink: deps.sink,
     cwd: request.cwd,
     clientSupportsNotices: deps.clientSupportsNotices,
     clientSupportsCursors: deps.clientSupportsCursors,

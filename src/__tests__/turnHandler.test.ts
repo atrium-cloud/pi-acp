@@ -3,6 +3,7 @@ import type { AgentContext, SessionUpdate } from '@agentclientprotocol/sdk/unsta
 import { describe, expect, it, vi } from 'vitest'
 
 import type { JsonAgentSessionEvent } from '../pi/types.js'
+import { v1ClientSink } from '../server/clientSink.js'
 import { TurnHandler } from '../turn/TurnHandler.js'
 
 const SESSION_ID = 'sess-1'
@@ -11,7 +12,7 @@ const CWD = '/repo'
 function makeTurn(graceMs = 10_000, mintMessageId?: () => string) {
   const notify = vi.fn(async (_method: string, _params: { sessionId: string; update: SessionUpdate }) => {})
   const notifier = { notify } as unknown as AgentContext
-  const turn = new TurnHandler({ notifier, sessionId: SESSION_ID, cwd: CWD, graceMs, mintMessageId })
+  const turn = new TurnHandler({ sink: v1ClientSink(notifier), sessionId: SESSION_ID, cwd: CWD, graceMs, mintMessageId })
   return { turn, notify }
 }
 
@@ -170,6 +171,43 @@ describe('TurnHandler', () => {
     expect(turn.reportedUserMessage).toBe(true)
   })
 
+  it('reports each user message of a run with two steered messages, never the system message', async () => {
+    const onUserMessage = vi.fn()
+    const notify = vi.fn(async () => {})
+    const turn = new TurnHandler({ sink: v1ClientSink({ notify } as unknown as AgentContext), sessionId: SESSION_ID, cwd: CWD, onUserMessage })
+    const message = (role: string, extra: Record<string, unknown> = {}) => [
+      evt({ type: 'message_start', message: { role } }),
+      evt({ type: 'message_end', message: { role, ...extra } }),
+    ]
+    const assistant = (stopReason: string) => message('assistant', { stopReason })
+    const tool = { toolCallId: 't1', toolName: 'read' }
+    const events = [
+      evt({ type: 'agent_start' }),
+      evt({ type: 'turn_start' }),
+      ...message('system'),
+      ...message('user'),
+      ...assistant('toolUse'),
+      evt({ type: 'tool_execution_start', ...tool, args: { path: '/a' } }),
+      evt({ type: 'tool_execution_end', ...tool, result: { content: [{ type: 'text', text: 'ok' }] }, isError: false }),
+      ...message('toolResult'),
+      evt({ type: 'turn_end' }),
+      evt({ type: 'turn_start' }),
+      ...message('user'),
+      ...assistant('stop'),
+      evt({ type: 'turn_end' }),
+      evt({ type: 'turn_start' }),
+      ...message('user'),
+      ...assistant('stop'),
+      evt({ type: 'turn_end' }),
+      evt({ type: 'agent_end' }),
+      evt({ type: 'agent_settled', aborted: false }),
+    ]
+    for (const event of events) turn.handleEvent(event)
+
+    await expect(turn.settled).resolves.toBe('end_turn')
+    expect(onUserMessage).toHaveBeenCalledTimes(3)
+  })
+
   it('counts as settled from agent_settled on, not from the last assistant message_end', async () => {
     const { turn } = makeTurn()
     turn.handleEvent(evt({ type: 'agent_start' }))
@@ -269,7 +307,7 @@ describe('TurnHandler', () => {
   it('re-issues the abort when a cancel landed before the turn started', async () => {
     const requestAbort = vi.fn()
     const notify = vi.fn(async () => {})
-    const turn = new TurnHandler({ notifier: { notify } as unknown as AgentContext, sessionId: SESSION_ID, cwd: CWD, requestAbort })
+    const turn = new TurnHandler({ sink: v1ClientSink({ notify } as unknown as AgentContext), sessionId: SESSION_ID, cwd: CWD, requestAbort })
     turn.cancel()
     expect(requestAbort).not.toHaveBeenCalled()
     turn.handleEvent(evt({ type: 'agent_start' }))

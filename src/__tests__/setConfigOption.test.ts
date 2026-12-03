@@ -2,6 +2,7 @@ import type { AgentContext, NewSessionRequest } from '@agentclientprotocol/sdk/u
 import { describe, expect, it, vi } from 'vitest'
 
 import { CONFIG_ID_MODEL, CONFIG_ID_THOUGHT_LEVEL } from '../constants.js'
+import { v1ClientSink } from '../server/clientSink.js'
 import { PiAcpServer } from '../server/PiAcpServer.js'
 import { establishSession } from '../session/sessionSetup.js'
 import { type FakePiSpec, makeFakePiClient } from './fixtures/fakePiClient.js'
@@ -29,7 +30,7 @@ async function connectionFor(spec: FakePiSpec) {
   const established = await establishSession({ cwd: ABS_CWD, mcpServers: [] }, {
     launch: LAUNCH,
     rpcTimeoutMs: 1_000,
-    notifier: stubNotifier,
+    sink: v1ClientSink(stubNotifier),
     clientSupportsNotices: false,
     clientSupportsCursors: false,
     mcpExtensionPath: MCP_EXTENSION_PATH,

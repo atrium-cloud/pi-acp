@@ -1,8 +1,9 @@
 import * as acp from '@agentclientprotocol/sdk/unstable'
-import type { AgentContext, SessionUpdate, StopReason } from '@agentclientprotocol/sdk/unstable'
+import type { SessionUpdate, StopReason } from '@agentclientprotocol/sdk/unstable'
 
 import { AGENT_NAME, AGENT_START_GRACE_MS, JSONRPC_INTERNAL_ERROR } from '../constants.js'
 import type { JsonAgentSessionEvent, PromptDisposition } from '../pi/types.js'
+import type { ClientSink } from '../server/clientSink.js'
 import { asMessage, toRequestError } from '../server/errors.js'
 import { ChunkMessageIds } from './cursors.js'
 import { isShellTool, shellProgress, toolCallEnded, toolCallProgress, toolCallStarted } from './mappers.js'
@@ -34,7 +35,7 @@ export interface TurnEventSink {
 type MessageUpdate = Extract<JsonAgentSessionEvent, { type: 'message_update' }>['assistantMessageEvent']
 
 export interface TurnHandlerOptions {
-  readonly notifier: AgentContext
+  readonly sink: ClientSink
   readonly sessionId: string
   /** The session cwd, where Pi runs every shell command; announced on a shell
    * tool's terminal entry. */
@@ -48,6 +49,8 @@ export interface TurnHandlerOptions {
   readonly mintMessageId?: (() => string) | undefined
   /** Sees each update as it is sent. */
   readonly onUpdate?: (update: SessionUpdate) => void
+  /** Called on each user message Pi reports; a run with steered messages reports several. */
+  readonly onUserMessage?: () => void
 }
 
 /** Translates one Pi turn into ACP `session/update`s and a final `StopReason`.
@@ -60,13 +63,14 @@ export class TurnHandler implements TurnEventSink {
   private resolve!: (reason: StopReason) => void
   private reject!: (error: Error) => void
 
-  private readonly notifier: AgentContext
+  private readonly sink: ClientSink
   private readonly sessionId: string
   private readonly cwd: string
   private readonly graceMs: number
   private readonly requestAbort: (() => void) | undefined
   private readonly messageIds: ChunkMessageIds | undefined
   private readonly onUpdate: ((update: SessionUpdate) => void) | undefined
+  private readonly onUserMessage: (() => void) | undefined
 
   private done = false
   private startSeen = false
@@ -87,13 +91,14 @@ export class TurnHandler implements TurnEventSink {
   private readonly shellOutput = new Map<string, string>()
 
   constructor(options: TurnHandlerOptions) {
-    this.notifier = options.notifier
+    this.sink = options.sink
     this.sessionId = options.sessionId
     this.cwd = options.cwd
     this.graceMs = options.graceMs ?? AGENT_START_GRACE_MS
     this.requestAbort = options.requestAbort
     this.messageIds = options.mintMessageId === undefined ? undefined : new ChunkMessageIds(options.mintMessageId)
     this.onUpdate = options.onUpdate
+    this.onUserMessage = options.onUserMessage
     this.settled = new Promise<StopReason>((resolve, reject) => {
       this.resolve = resolve
       this.reject = reject
@@ -216,7 +221,10 @@ export class TurnHandler implements TurnEventSink {
       case 'message_end':
         // Pi appends the user entry before this frame reaches stdout, so the store
         // leads the flag, never trails it.
-        if ('role' in event.message && event.message.role === 'user') this.userMessageSeen = true
+        if ('role' in event.message && event.message.role === 'user') {
+          this.userMessageSeen = true
+          this.onUserMessage?.()
+        }
         if ('role' in event.message && event.message.role === 'assistant') {
           this.captureStop(event.message.stopReason, event.message.errorMessage)
         }
@@ -289,8 +297,8 @@ export class TurnHandler implements TurnEventSink {
   private emitUpdate(update: SessionUpdate): void {
     if (this.done) return
     this.onUpdate?.(update)
-    void this.notifier
-      .notify(acp.methods.client.session.update, { sessionId: this.sessionId, update })
+    void this.sink
+      .update(this.sessionId, update)
       .catch((error: unknown) => {
         console.error(`[${AGENT_NAME}] [${this.sessionId}] failed to send ${update.sessionUpdate}: ${asMessage(error)}`)
       })

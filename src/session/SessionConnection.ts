@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 
 import * as acp from '@agentclientprotocol/sdk/unstable'
-import type { AgentContext, AvailableCommand, SessionConfigOption, SessionUpdate, StopReason, Usage } from '@agentclientprotocol/sdk/unstable'
+import type { AvailableCommand, SessionConfigOption, SessionUpdate, StopReason, Usage } from '@agentclientprotocol/sdk/unstable'
 
 import {
   AGENT_NAME,
@@ -41,6 +41,7 @@ import type {
   RpcSessionState,
   SessionStats,
 } from '../pi/types.js'
+import type { ClientSink } from '../server/clientSink.js'
 import { asMessage } from '../server/errors.js'
 import { buildConfigOptions, type ModelChoice, resolveModelSelection, toModelChoices } from '../turn/configOptions.js'
 import { configOptionUpdate, sessionInfoUpdate, toolKind, toolTitle, turnUsage, usageUpdate } from '../turn/mappers.js'
@@ -131,7 +132,7 @@ const CANCELLED_OUTCOME: PromptOutcome = { stopReason: 'cancelled', usage: undef
  * it forwards to the active turn. Subscribing here once (rather than per turn)
  * keeps session-level updates that fire between turns from being lost. */
 export class SessionConnection {
-  private readonly notifier: AgentContext
+  private readonly sink: ClientSink
   private readonly clientSupportsNotices: boolean
   private readonly clientSupportsCursors: boolean
   /** Read at use, since a parent process can replace it while the session lives. */
@@ -189,14 +190,14 @@ export class SessionConnection {
   private pendingNotices: SessionUpdate[] = []
 
   constructor(init: {
-    notifier: AgentContext
+    sink: ClientSink
     cwd: string
     clientSupportsNotices: boolean
     clientSupportsCursors: boolean
     launchEnvironment: () => LaunchEnvironment
     relaunch: Relaunch
   }) {
-    this.notifier = init.notifier
+    this.sink = init.sink
     this.cwd = init.cwd
     this.clientSupportsNotices = init.clientSupportsNotices
     this.clientSupportsCursors = init.clientSupportsCursors
@@ -248,11 +249,8 @@ export class SessionConnection {
   announceCommands(): void {
     setTimeout(() => {
       if (this.exitError || this.closing) return
-      void this.notifier
-        .notify(acp.methods.client.session.update, {
-          sessionId: this.sessionId,
-          update: { sessionUpdate: 'available_commands_update', availableCommands: [...this.commands] },
-        })
+      void this.sink
+        .update(this.sessionId, { sessionUpdate: 'available_commands_update', availableCommands: [...this.commands] })
         .catch((error: unknown) => {
           console.error(`[${AGENT_NAME}] [${this.sessionId}] failed to send available_commands_update: ${asMessage(error)}`)
         })
@@ -275,7 +273,7 @@ export class SessionConnection {
       this.lastEntity = undefined
       for (const update of replayUpdates(history.data.messages, this.cwd, ids)) {
         this.track(update)
-        await this.notifier.notify(acp.methods.client.session.update, { sessionId: this.sessionId, update })
+        await this.sink.update(this.sessionId, update)
       }
     })
   }
@@ -435,8 +433,8 @@ export class SessionConnection {
   private emit(update: SessionUpdate): void {
     if (this.exitError || this.closing) return
     this.track(update)
-    void this.notifier
-      .notify(acp.methods.client.session.update, { sessionId: this.sessionId, update })
+    void this.sink
+      .update(this.sessionId, update)
       .catch((error: unknown) => {
         console.error(`[${AGENT_NAME}] [${this.sessionId}] failed to send ${update.sessionUpdate}: ${asMessage(error)}`)
       })
@@ -473,7 +471,7 @@ export class SessionConnection {
     // Read before the turn's own output moves it: the prompt lies after this entity.
     const entityBeforePrompt = this.lastEntity
     const turn = new TurnHandler({
-      notifier: this.notifier,
+      sink: this.sink,
       sessionId: this.sessionId,
       cwd: this.cwd,
       requestAbort: () => this.requestAbort(),
@@ -707,8 +705,7 @@ export class SessionConnection {
     const cancellation = new AbortController()
     try {
       const response = await withTimeout(
-        this.notifier.request(
-          acp.methods.client.session.requestPermission,
+        this.sink.requestPermission(
           {
             sessionId: this.sessionId,
             toolCall: {
@@ -719,7 +716,7 @@ export class SessionConnection {
             },
             options: buildPermissionOptions(),
           },
-          { cancellationSignal: cancellation.signal },
+          cancellation.signal,
         ),
         PERMISSION_REQUEST_TIMEOUT_MS,
         () => cancellation.abort(),

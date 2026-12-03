@@ -19,6 +19,7 @@ import {
 } from '../constants.js'
 import { encodeSentinelTitle } from '../permissions/gate.js'
 import type { RpcExtensionUIRequest } from '../pi/types.js'
+import { v1ClientSink } from '../server/clientSink.js'
 import type { CreatePiClient, PiClientLike, SessionConnection } from '../session/SessionConnection.js'
 import { establishSession } from '../session/sessionSetup.js'
 import { buildConfigOptions, encodeModelValue } from '../turn/configOptions.js'
@@ -238,7 +239,7 @@ async function connect(
     {
       launch: LAUNCH,
       rpcTimeoutMs: RPC_TIMEOUT_MS,
-      notifier: notifier.context,
+      sink: v1ClientSink(notifier.context),
       clientSupportsNotices: false,
       clientSupportsCursors: false,
       mcpExtensionPath: MCP_EXTENSION_PATH,

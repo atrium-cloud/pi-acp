@@ -83,6 +83,7 @@ import { deriveTitle } from '../session/title.js'
 import { WarmSpare } from '../session/warmSpare.js'
 import { entryIdOfCursor } from '../turn/cursors.js'
 import { flattenPromptContent } from '../turn/promptContent.js'
+import { v1ClientSink } from './clientSink.js'
 import { toRequestError } from './errors.js'
 
 export interface PiAcpServerOptions {
@@ -488,7 +489,7 @@ export class PiAcpServer {
     return {
       launch: this.options.launch,
       rpcTimeoutMs: this.options.rpcTimeoutMs,
-      notifier: client,
+      sink: v1ClientSink(client),
       clientSupportsNotices: this.clientSupportsNotices,
       clientSupportsCursors: this.clientSupportsCursors,
       gateExtensionPath: this.options.gateExtensionPath,

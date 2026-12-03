@@ -3,6 +3,7 @@ import type { AgentContext, SessionUpdate } from '@agentclientprotocol/sdk/unsta
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { AGENT_NAME, AGENT_START_GRACE_MS, CURSOR_ID_PREFIX } from '../constants.js'
+import { v1ClientSink } from '../server/clientSink.js'
 import { PiAcpServer } from '../server/PiAcpServer.js'
 import { establishSession } from '../session/sessionSetup.js'
 import type { SessionConnection } from '../session/SessionConnection.js'
@@ -41,7 +42,7 @@ async function connect(spec: FakePiSpec, clientSupportsCursors = false): Promise
   const established = await establishSession({ cwd: ABS_CWD, mcpServers: [] }, {
     launch: LAUNCH,
     rpcTimeoutMs: 1_000,
-    notifier,
+    sink: v1ClientSink(notifier),
     clientSupportsNotices: false,
     clientSupportsCursors,
     mcpExtensionPath: MCP_EXTENSION_PATH,

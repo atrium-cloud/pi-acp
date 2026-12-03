@@ -17,6 +17,7 @@ import {
   PI_SESSION_ARG,
   PROTOCOL_VERSION,
 } from '../constants.js'
+import { v1ClientSink } from '../server/clientSink.js'
 import { PiAcpServer } from '../server/PiAcpServer.js'
 import type { SessionDirs } from '../session/sessionDirectory.js'
 import { establishSession, parseArgumentHint } from '../session/sessionSetup.js'
@@ -103,7 +104,7 @@ function makeDeps(fake: ReturnType<typeof makeFakePiClient>) {
   return {
     launch: LAUNCH,
     rpcTimeoutMs: 1_000,
-    notifier: stubNotifier,
+    sink: v1ClientSink(stubNotifier),
     clientSupportsNotices: false,
     clientSupportsCursors: false,
     mcpExtensionPath: MCP_EXTENSION_PATH,

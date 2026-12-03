@@ -25,6 +25,7 @@ import {
   USAGE_COST_CURRENCY,
 } from '../constants.js'
 import { PiRpcError } from '../pi/errors.js'
+import { v1ClientSink } from '../server/clientSink.js'
 import { type BuiltinCommand, formatSessionInfo, parseBuiltinCommand } from '../session/builtinCommands.js'
 import { sessionDirForCwd } from '../session/sessionDirectory.js'
 import { establishSession } from '../session/sessionSetup.js'
@@ -458,7 +459,7 @@ describe('a running built-in', () => {
     const established = await establishSession({ cwd: CWD, mcpServers: [] }, {
       launch: LAUNCH,
       rpcTimeoutMs: 1_000,
-      notifier,
+      sink: v1ClientSink(notifier),
       clientSupportsNotices: false,
       clientSupportsCursors: false,
       mcpExtensionPath: MCP_EXTENSION_PATH,

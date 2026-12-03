@@ -1,6 +1,7 @@
 import type { AgentContext } from '@agentclientprotocol/sdk/unstable'
 import { describe, expect, it, vi } from 'vitest'
 
+import { v1ClientSink } from '../server/clientSink.js'
 import type { CreatePiClient, PiClientLike, SessionConnection } from '../session/SessionConnection.js'
 import { establishSession } from '../session/sessionSetup.js'
 import type { FlattenedPrompt } from '../turn/promptContent.js'
@@ -94,7 +95,7 @@ async function connect(createPiClient: CreatePiClient): Promise<{
   const established = await establishSession({ cwd: ABS_CWD, mcpServers: [] }, {
     launch: LAUNCH,
     rpcTimeoutMs: 1_000,
-    notifier: { notify } as unknown as AgentContext,
+    sink: v1ClientSink({ notify } as unknown as AgentContext),
     clientSupportsNotices: false,
     clientSupportsCursors: false,
     mcpExtensionPath: MCP_EXTENSION_PATH,

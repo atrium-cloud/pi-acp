@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { PERMISSION_REQUEST_TIMEOUT_MS } from '../constants.js'
 import { encodeSentinelTitle } from '../permissions/gate.js'
+import { v1ClientSink } from '../server/clientSink.js'
 import { establishSession } from '../session/sessionSetup.js'
 import type { SessionConnection } from '../session/SessionConnection.js'
 import type { RpcExtensionUIRequest } from '../pi/types.js'
@@ -41,7 +42,7 @@ async function connect(spec: FakePiSpec, requestImpl: RequestImpl): Promise<Conn
   const established = await establishSession({ cwd: ABS_CWD, mcpServers: [] }, {
     launch: LAUNCH,
     rpcTimeoutMs: 1_000,
-    notifier,
+    sink: v1ClientSink(notifier),
     clientSupportsNotices: false,
     clientSupportsCursors: false,
     mcpExtensionPath: MCP_EXTENSION_PATH,
