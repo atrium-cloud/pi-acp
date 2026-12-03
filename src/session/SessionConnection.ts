@@ -140,6 +140,7 @@ export class SessionConnection {
   private readonly sink: ClientSink
   private readonly clientSupportsNotices: boolean
   private readonly clientSupportsCursors: boolean
+  private readonly chunkMessageIds: boolean
   /** Read at use, since a parent process can replace it while the session lives. */
   private readonly launchEnvironment: () => LaunchEnvironment
   private readonly relaunch: Relaunch
@@ -199,6 +200,7 @@ export class SessionConnection {
     cwd: string
     clientSupportsNotices: boolean
     clientSupportsCursors: boolean
+    chunkMessageIds: boolean
     launchEnvironment: () => LaunchEnvironment
     relaunch: Relaunch
   }) {
@@ -206,6 +208,7 @@ export class SessionConnection {
     this.cwd = init.cwd
     this.clientSupportsNotices = init.clientSupportsNotices
     this.clientSupportsCursors = init.clientSupportsCursors
+    this.chunkMessageIds = init.chunkMessageIds
     this.launchEnvironment = init.launchEnvironment
     this.relaunch = init.relaunch
   }
@@ -492,7 +495,7 @@ export class SessionConnection {
       sessionId: this.sessionId,
       cwd: this.cwd,
       requestAbort: () => this.requestAbort(),
-      mintMessageId: this.clientSupportsCursors ? uuidv7 : undefined,
+      mintMessageId: this.chunkMessageIds ? uuidv7 : undefined,
       onUpdate: (update) => this.track(update),
       onUserMessage: () => onUserMessage?.('stored'),
     })

@@ -93,6 +93,8 @@ export interface FakePiSpec {
   /** The `get_entries` session tree; a function is called per request, so a test
    * can grow the tree between turns. */
   entries?: readonly unknown[] | (() => readonly unknown[])
+  /** Awaited before `get_entries` answers, so a test can hold the read open. */
+  onEntries?: () => Promise<void>
   /** A command type that should reject, to exercise error paths. */
   failOn?: string
   /** A command type that should reject only on its first call, then succeed. */
@@ -197,6 +199,7 @@ export function makeFakePiClient(spec: FakePiSpec): FakePiClient {
       case 'get_messages':
         return { type: 'response', command: 'get_messages', success: true, data: { messages: spec.messages ?? [] } }
       case 'get_entries': {
+        await spec.onEntries?.()
         const entries = typeof spec.entries === 'function' ? spec.entries() : (spec.entries ?? [])
         const last = entries.at(-1) as { id?: unknown } | undefined
         const leafId = typeof last?.id === 'string' ? last.id : null

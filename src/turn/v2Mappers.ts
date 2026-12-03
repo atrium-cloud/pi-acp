@@ -1,6 +1,9 @@
 import type {
   AvailableCommand,
   AvailableCommandInput,
+  ContentBlock,
+  ListSessionsResponse,
+  McpServer,
   PermissionOption,
   RequestPermissionRequest,
   RequestPermissionResponse,
@@ -16,7 +19,7 @@ import type {
 } from '@agentclientprotocol/sdk/unstable'
 import * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable'
 
-import { PERMISSION_TITLE_FALLBACK, V2_FIRST_LINE, ZED_TERMINAL_META_KEYS } from '../constants.js'
+import { JSONRPC_INVALID_PARAMS, PERMISSION_TITLE_FALLBACK, V2_FIRST_LINE, ZED_TERMINAL_META_KEYS } from '../constants.js'
 
 // Every v2 object is built field by field, so no v1-only key (`tool_call`, `id`,
 // `group`) reaches the wire. v1 reads a null field as unset, while v2 reads it as
@@ -123,10 +126,73 @@ export function toV1PermissionResponse(response: acpV2.RequestPermissionResponse
     : { outcome: { outcome: 'cancelled' } }
 }
 
+export function toV2SessionList(response: ListSessionsResponse): acpV2.ListSessionsResponse {
+  return {
+    sessions: response.sessions.map(
+      (session): acpV2.SessionInfo => ({
+        sessionId: session.sessionId,
+        cwd: session.cwd,
+        ...present('title', session.title),
+        ...present('updatedAt', session.updatedAt),
+      }),
+    ),
+    ...present('nextCursor', response.nextCursor),
+  }
+}
+
+// ── v2 requests into the shared layers ────────────────────────────────────────
+
+/** A v2 prompt in the v1 block shape the prompt flattener validates. A `skill` or
+ * custom block has no v1 form, so it is refused before anything is inserted. */
+export function toV1ContentBlocks(blocks: readonly acpV2.ContentBlock[]): ContentBlock[] {
+  return blocks.map((block): ContentBlock => {
+    if (acpV2.ContentBlock.isText(block)) return { type: 'text', text: block.text }
+    if (acpV2.ContentBlock.isImage(block)) return { type: 'image', data: block.data, mimeType: block.mimeType }
+    if (acpV2.ContentBlock.isAudio(block)) return { type: 'audio', data: block.data, mimeType: block.mimeType }
+    if (acpV2.ContentBlock.isResourceLink(block)) return { type: 'resource_link', name: block.name, uri: block.uri }
+    if (acpV2.ContentBlock.isResource(block)) {
+      const resource = block.resource
+      return {
+        type: 'resource',
+        resource: 'text' in resource ? { uri: resource.uri, text: resource.text } : { uri: resource.uri, blob: resource.blob },
+      }
+    }
+    throw invalidParams(`unsupported content block type "${block.type}"`)
+  })
+}
+
+/** v2 tags stdio and leaves its lists optional, while v1 reads stdio untagged with
+ * every list present. Only the transports the agent advertises reach here. */
+export function toV1McpServers(servers: readonly acpV2.McpServer[] | undefined): McpServer[] {
+  return (servers ?? []).map((server): McpServer => {
+    if (acpV2.McpServer.isStdio(server)) {
+      return {
+        name: server.name,
+        command: server.command,
+        args: server.args ?? [],
+        env: (server.env ?? []).map((variable) => ({ name: variable.name, value: variable.value })),
+      }
+    }
+    if (acpV2.McpServer.isHttp(server)) {
+      return {
+        type: 'http',
+        name: server.name,
+        url: server.url,
+        headers: (server.headers ?? []).map((header) => ({ name: header.name, value: header.value })),
+      }
+    }
+    throw invalidParams(`MCP server transport "${server.type}" is not supported`)
+  })
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 function mappingError(detail: string): Error {
   return new Error(`v2 mapping: ${detail}`)
+}
+
+function invalidParams(detail: string): acpV2.RequestError {
+  return new acpV2.RequestError(JSONRPC_INVALID_PARAMS, `v2 mapping: ${detail}`)
 }
 
 /** The sink assigns message ids, so a chunk without one is a bug upstream. */

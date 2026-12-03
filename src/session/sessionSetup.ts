@@ -71,6 +71,8 @@ export interface SessionSetupDeps {
   readonly clientSupportsNotices: boolean
   /** Whether the client advertised `session.cursors` on initialize. */
   readonly clientSupportsCursors: boolean
+  /** Whether streamed chunks carry a `messageId`; absent follows `clientSupportsCursors`. */
+  readonly chunkMessageIds?: boolean | undefined
   /** Absolute path to the materialized permission gate, loaded with `-e`. Absent
    * in tests (the fake client ignores args), so no temp file is written. */
   readonly gateExtensionPath?: string | undefined
@@ -132,6 +134,7 @@ export async function establishSession(
     cwd: request.cwd,
     clientSupportsNotices: deps.clientSupportsNotices,
     clientSupportsCursors: deps.clientSupportsCursors,
+    chunkMessageIds: deps.chunkMessageIds ?? deps.clientSupportsCursors,
     launchEnvironment: deps.launchEnvironment ?? (() => INHERITED_LAUNCH_ENVIRONMENT),
     relaunch: (target) => launchPi(connection, plan, target, 'wake'),
   })

@@ -215,6 +215,16 @@ export const ZED_TERMINAL_META_KEYS: readonly string[] = ['terminal_info', 'term
 export const V2_FIRST_LINE = 1
 export const PERMISSION_TITLE_FALLBACK = 'Allow tool call'
 
+// ── ACP protocol selection ────────────────────────────────────────────────────
+//
+// Which ACP versions the adapter serves on stdio: `v1` connects the v1 agent
+// directly, `v2` only the v2 agent through the protocol router, and `auto` both,
+// letting the client's `initialize` pick.
+export const ENV_PROTOCOL = 'PI_ACP_PROTOCOL'
+export const PROTOCOL_SETTINGS = ['auto', 'v1', 'v2'] as const
+export type ProtocolSetting = (typeof PROTOCOL_SETTINGS)[number]
+export const DEFAULT_PROTOCOL_SETTING: ProtocolSetting = 'v1'
+
 // ── Usage ─────────────────────────────────────────────────────────────────────
 //
 // `usage_update` is synthesized at turn end from `get_session_stats.contextUsage`
@@ -405,6 +415,15 @@ export function resolveWarmSpareMaxAgeMs(env: NodeJS.ProcessEnv): number | undef
 
 export function resolveIdleTimeoutMs(env: NodeJS.ProcessEnv): number | undefined {
   return readTimerMs(env, ENV_IDLE_TIMEOUT_MS)
+}
+
+/** `v1` when unset or empty; any value but the accepted ones fails startup. */
+export function resolveProtocol(env: NodeJS.ProcessEnv): ProtocolSetting {
+  const raw = env[ENV_PROTOCOL]?.trim()
+  if (raw === undefined || raw === '') return DEFAULT_PROTOCOL_SETTING
+  const setting = PROTOCOL_SETTINGS.find((candidate) => candidate === raw)
+  if (setting === undefined) throw new Error(`${ENV_PROTOCOL}="${raw}" must be one of ${PROTOCOL_SETTINGS.join(', ')}`)
+  return setting
 }
 
 export function resolveStartupTiming(env: NodeJS.ProcessEnv): boolean {

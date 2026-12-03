@@ -128,6 +128,14 @@ export interface PiAcpServerOptions {
   readonly catalogRefreshIntervalMs?: number | undefined
 }
 
+/** What the client takes: `notice` updates, `cursor_update`s and replay ids, and
+ * a `messageId` on every streamed chunk. */
+export interface ClientProfile {
+  readonly notices: boolean
+  readonly cursors: boolean
+  readonly chunkMessageIds: boolean
+}
+
 /** A registered session, its subprocess live or stopped at idle. The setup
  * request rides along so a warm spare refilled after a prompt starts like it. */
 interface LiveSession {
@@ -141,8 +149,7 @@ export class PiAcpServer {
   private readonly warmSpare: WarmSpare | undefined
   private readonly catalogRefresher: CatalogRefresher | undefined
   private stopped = false
-  private clientSupportsNotices = false
-  private clientSupportsCursors = false
+  private clientProfile: ClientProfile = { notices: false, cursors: false, chunkMessageIds: false }
   /** Replaced whole by each launch env request; every later Pi launch reads it. */
   private launchEnvironment: LaunchEnvironment
 
@@ -205,9 +212,20 @@ export class PiAcpServer {
       })
       .onRequest(
         LAUNCH_ENV_METHOD,
-        (params) => parseLaunchEnvRequest(params, this.options),
+        (params) => this.parseLaunchEnvironment(params),
         (context) => this.setLaunchEnvironment(context.params),
       )
+  }
+
+  /** What the connected client receives in the session and turn layers; read at
+   * each session setup, so it applies to sessions set up after it. */
+  setClientProfile(profile: ClientProfile): void {
+    this.clientProfile = profile
+  }
+
+  /** Parses a launch env request's params against the start-time settings. */
+  parseLaunchEnvironment(params: unknown): LaunchEnvironment {
+    return parseLaunchEnvRequest(params, this.options)
   }
 
   /** Stops every session subprocess, the warm spare and the catalog refresher;
@@ -226,8 +244,12 @@ export class PiAcpServer {
   }
 
   initialize(params: InitializeRequest): InitializeResponse {
-    this.clientSupportsNotices = (params.clientCapabilities?.session?.notices ?? null) !== null
-    this.clientSupportsCursors = (params.clientCapabilities?.session?.cursors ?? null) !== null
+    const cursors = (params.clientCapabilities?.session?.cursors ?? null) !== null
+    this.setClientProfile({
+      notices: (params.clientCapabilities?.session?.notices ?? null) !== null,
+      cursors,
+      chunkMessageIds: cursors,
+    })
     return {
       protocolVersion: PROTOCOL_VERSION,
       agentInfo: { name: AGENT_NAME, title: AGENT_TITLE, version: AGENT_VERSION },
@@ -528,8 +550,9 @@ export class PiAcpServer {
       launch: this.options.launch,
       rpcTimeoutMs: this.options.rpcTimeoutMs,
       sink,
-      clientSupportsNotices: this.clientSupportsNotices,
-      clientSupportsCursors: this.clientSupportsCursors,
+      clientSupportsNotices: this.clientProfile.notices,
+      clientSupportsCursors: this.clientProfile.cursors,
+      chunkMessageIds: this.clientProfile.chunkMessageIds,
       gateExtensionPath: this.options.gateExtensionPath,
       mcpExtensionPath: this.options.mcpExtensionPath,
       hiddenCommands: this.options.hiddenCommands,

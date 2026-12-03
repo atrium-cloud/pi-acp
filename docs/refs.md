@@ -21,7 +21,11 @@
     - Session notices RFD: https://agentclientprotocol.com/rfds/session-notices
     - `ToolCall.name` (stable since 1.5.0): Pi's tool name, on the `tool_call` only
     - `ndJsonStream` caps one incoming message at `maxMessageBytes` (since 1.5.1, default 32 MiB); the adapter passes no override, and a larger message errors the stream, which ends the connection
-    - Draft ACP v2 under `@agentclientprotocol/sdk/experimental/v2`: not used
+    - ACP v2 (Preview) from `@agentclientprotocol/sdk/experimental/v2/unstable`: the v2 agent app, its method names and guards, and `agentProtocolRouter`
+        - `PI_ACP_PROTOCOL=v1` (the default) connects the v1 agent directly; `v2` and `auto` connect through the router, `auto` with both agents
+        - The router's connection exposes `closed` only, so the close reason is read from the selected agent's own connection
+        - A v2 request's abort signal goes inert once its response is written; a turn answered at insertion is stopped by `session/cancel`
+        - Status and remaining phases: docs/todos.md, the ACP v2 entry under Planned
 
 ## Terminal entries (shell tool rendering)
 

@@ -2,15 +2,18 @@
 
 import { Readable, Writable } from 'node:stream'
 
+import * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable'
 import * as acp from '@agentclientprotocol/sdk/unstable'
 
 import {
   AGENT_NAME,
   AGENT_VERSION,
+  type ProtocolSetting,
   resolveHiddenCommands,
   resolveHiddenProviders,
   resolveIdleTimeoutMs,
   resolveManualSessionTitles,
+  resolveProtocol,
   resolveProviderModels,
   resolveRpcTimeoutMs,
   resolveStartupTiming,
@@ -20,6 +23,7 @@ import { materializeMcpExtension } from './mcp/extension.js'
 import { materializeGate } from './permissions/gate.js'
 import { piLaunchLogLine, resolvePiLaunch } from './pi/launch.js'
 import { PiAcpServer } from './server/PiAcpServer.js'
+import { PiAcpV2Agent } from './server/PiAcpV2Agent.js'
 import { materializeCatalogRefreshExtension } from './session/catalogRefresh.js'
 import { resolveSessionDirs } from './session/sessionDirectory.js'
 
@@ -33,12 +37,43 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+/** Serves the client on stdio and resolves with the connection's close reason;
+ * undefined for a client that left before `initialize` picked a version. */
+async function serve(server: PiAcpServer, protocol: ProtocolSetting): Promise<unknown> {
+  // The SDK speaks Web streams; first arg is the writable (stdout).
+  const output = Writable.toWeb(process.stdout)
+  const input = Readable.toWeb(process.stdin)
+  switch (protocol) {
+    case 'v1': {
+      const connection = server.register(acp.agent({ name: AGENT_NAME })).connect(acp.ndJsonStream(output, input))
+      await connection.closed
+      return connection.signal.reason
+    }
+    case 'v2':
+    case 'auto': {
+      // The router exposes no signal of its own; only the selected app connects.
+      let selected: { readonly closed: Promise<void>; readonly signal: AbortSignal } | undefined
+      const capture = (connection: { readonly closed: Promise<void>; readonly signal: AbortSignal }): void => {
+        selected = connection
+      }
+      const router = acpV2.agentProtocolRouter()
+      if (protocol === 'auto') router.withV1(server.register(acp.agent({ name: AGENT_NAME })).onConnect(capture))
+      router.withV2(new PiAcpV2Agent(server).register(acpV2.agent({ name: AGENT_NAME })).onConnect(capture))
+      await router.connect(acpV2.ndJsonStream(output, input)).closed
+      // The router can finish on stdin's end before the selected connection has.
+      await selected?.closed
+      return selected?.signal.reason
+    }
+  }
+}
+
 async function main(): Promise<void> {
   if (process.argv.includes('--version')) {
     console.log(`${AGENT_NAME} ${AGENT_VERSION}`)
     return
   }
 
+  const protocol = resolveProtocol(process.env)
   const launch = resolvePiLaunch(process.env)
   const logStartupTiming = resolveStartupTiming(process.env)
   if (logStartupTiming) console.error(piLaunchLogLine(launch))
@@ -65,15 +100,10 @@ async function main(): Promise<void> {
     logStartupTiming,
   })
 
-  // The SDK speaks Web streams; first arg is the writable (stdout).
-  const stream = acp.ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin))
-
-  const connection = server.register(acp.agent({ name: AGENT_NAME })).connect(stream)
-  await connection.closed
+  const reason = await serve(server, protocol)
 
   // The transport close reason is the diagnostic that matters, so teardown is
   // caught and logged rather than allowed to throw over it.
-  const reason = connection.signal.reason
   try {
     await server.stopAllSessions()
   } catch (teardownError) {
