@@ -69,7 +69,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - A prompt sent while a turn runs is steered through Pi and answered when its message lands.
         - An `idempotencyKey` is stored with its message as a custom session entry, written by a pi-acp-owned Pi extension.
     - Phases
-        - [ ] Seam: the session and turn layers send through a sink interface and report message insertion and turn settlement; v1 transcripts unchanged.
+        - [x] Seam: the session and turn layers send through a sink interface and report message insertion and turn settlement; v1 transcripts unchanged.
         - [ ] Baseline for an idle session: `initialize`, `session/new`, `session/list`, `session/close`, `session/delete`, `session/set_config_option`, `session/prompt`, `session/cancel`, `state_update`, tool-call upserts, permission requests.
         - [ ] `session/resume` with `replayFrom`, `replay_complete` and the state snapshot.
         - [ ] Prompts during active work, and `idempotencyKey`.
