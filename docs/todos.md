@@ -60,7 +60,26 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
 
 - [ ] `session/set_title` (unstable), applied with Pi's `set_session_name`.
 - [ ] `configOptions` on `session/fork` (unstable), applied in list order after the fork opens.
-- [ ] ACP v2 alongside v1: scope a dual-stack phase (steering, `state_update`) on the SDK's `/experimental/v2`.
+- [ ] ACP v2 (Preview) alongside v1, through the SDK's protocol router on `/experimental/v2`.
+    - Design
+        - The mappers keep producing v1-shaped updates; a per-connection translator turns them into v2.
+        - The prompt lifecycle, `state_update` and the replay hold are v2 state in their own layer.
+        - `PI_ACP_PROTOCOL` (`auto`, `v1`, `v2`) selects what the adapter serves; `v1` is the default until the v2 baseline is complete.
+        - A `session/prompt` is answered when Pi reports the user message, with that message's Pi entry id as `messageId`.
+        - A prompt sent while a turn runs is steered through Pi and answered when its message lands.
+        - An `idempotencyKey` is stored with its message as a custom session entry, written by a pi-acp-owned Pi extension.
+    - Phases
+        - [ ] Seam: the session and turn layers send through a sink interface and report message insertion and turn settlement; v1 transcripts unchanged.
+        - [ ] Baseline for an idle session: `initialize`, `session/new`, `session/list`, `session/close`, `session/delete`, `session/set_config_option`, `session/prompt`, `session/cancel`, `state_update`, tool-call upserts, permission requests.
+        - [ ] `session/resume` with `replayFrom`, `replay_complete` and the state snapshot.
+        - [ ] Prompts during active work, and `idempotencyKey`.
+        - [ ] `terminal_update` / `terminal_output_chunk` and v2 diffs.
+        - [ ] Unstable v2: `session/fork`, cursors, `session/set_title`, usage on the idle `state_update`.
+        - [ ] A v2 live tier, docs, and `auto` as the `PI_ACP_PROTOCOL` default.
+    - Verified live against Pi 1.8.0 (2026-12-03)
+        - A steered message acks `queued` and lands as its own user message at a turn boundary, in the order sent.
+        - `abort` alone still inserts a queued steer; `clear_queue` before `abort` drops it.
+        - RPC mode reports a user message through `message_end`, with no entry id; `get_entries` supplies it.
 
 ## Delivered
 
