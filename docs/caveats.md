@@ -1,6 +1,6 @@
 # Caveats
 
-Known gaps that are not on the roadmap, each with the reason it stays open. Verified against Pi 1.6.1 and ACP SDK 2.12.0 on 2026-11-27.
+Known gaps that are not on the roadmap, each with the reason it stays open. Verified against Pi 1.8.0 and ACP SDK 2.12.0 on 2026-12-03.
 
 ## MCP startup status
 

@@ -22,7 +22,7 @@
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.12.0",
-    "@earendil-works/pi-coding-agent": ">=1.6.1",
+    "@earendil-works/pi-coding-agent": ">=1.8.0",
     "yaml": "^2.9.1"
   },
   "devDependencies": {
