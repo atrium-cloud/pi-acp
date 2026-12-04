@@ -25,6 +25,7 @@ import { piLaunchLogLine, resolvePiLaunch } from './pi/launch.js'
 import { PiAcpServer } from './server/PiAcpServer.js'
 import { PiAcpV2Agent } from './server/PiAcpV2Agent.js'
 import { materializeCatalogRefreshExtension } from './session/catalogRefresh.js'
+import { materializePromptKeyExtension } from './session/promptKeyExtension.js'
 import { resolveSessionDirs } from './session/sessionDirectory.js'
 
 // The SDK resolves `connection.closed` for both a clean stdin EOF and a
@@ -91,6 +92,8 @@ async function main(): Promise<void> {
     sessionDirs: resolveSessionDirs(process.env),
     // Written once at startup; every session loads it with `-e`.
     gateExtensionPath: materializeGate(),
+    // Only a v2 client sends prompt keys, so a v1-only adapter loads nothing for them.
+    promptKeyExtensionPath: protocol === 'v1' ? undefined : materializePromptKeyExtension(),
     // Written alongside the gate; loaded only by a session that asked for MCP.
     mcpExtensionPath: materializeMcpExtension(),
     // Loaded only by the catalog refresher's own Pi, never by a session.

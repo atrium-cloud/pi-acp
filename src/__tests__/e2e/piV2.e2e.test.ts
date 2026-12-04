@@ -39,6 +39,7 @@ const POLL_INTERVAL_MS = 50
 /** Pi's own entry ids; an id the adapter minted in their place is a UUID. */
 const PI_ENTRY_ID_PATTERN = /^[0-9a-f]{8}$/
 const ALLOW_ONCE = { outcome: { outcome: 'selected', optionId: PERMISSION_OPTION_ALLOW_ONCE } }
+const IDEMPOTENCY_KEY = '0b6f3c1e-8d2a-4c57-9a41-5e2f7d90c3ab'
 
 type Frame = Record<string, unknown>
 
@@ -344,6 +345,48 @@ describeE2E('pi live turns over ACP v2', () => {
         .flatMap((update) => (update['content'] as { text?: string }[]).map((block) => block.text ?? ''))
         .join('')
       expect(replayedText).toContain(ECHO_MARKER)
+    },
+    // Two adapter boots against one session store, plus the turn the first runs.
+    2 * E2E_SETUP_TIMEOUT_MS + E2E_TURN_TIMEOUT_MS,
+  )
+
+  it(
+    "answers a keyed retry in another adapter process with the first prompt's message id, inserting nothing and starting no work",
+    async () => {
+      const scratch = createScratchPaths()
+      sharedScratchRoot = scratch.root
+      const keyed = (sessionId: string): unknown => ({ sessionId, prompt: [{ type: 'text', text: ECHO_PROMPT }], idempotencyKey: IDEMPOTENCY_KEY })
+      const first = await spawnRawV2Agent(scratch)
+      let sessionId: string
+      let firstMessageId: unknown
+      try {
+        sessionId = await openPinnedV2Session(first)
+        const response = await first.request(acpV2.methods.agent.session.prompt, keyed(sessionId), E2E_TURN_TIMEOUT_MS)
+        firstMessageId = (response['result'] as { messageId?: unknown } | undefined)?.messageId
+        await first.waitForFrame(isIdleOf(sessionId), E2E_TURN_TIMEOUT_MS)
+      } finally {
+        await first.stop()
+      }
+
+      agent = await spawnRawV2Agent(scratch)
+      const resumed = await agent.request(
+        acpV2.methods.agent.session.resume,
+        { sessionId, cwd: agent.workspace, mcpServers: [], replayFrom: { type: 'start' } },
+        E2E_SETUP_TIMEOUT_MS,
+      )
+      expect(resumed).toHaveProperty('result')
+      const afterResume = agent.frames.indexOf(resumed) + 1
+      const retry = await agent.request(acpV2.methods.agent.session.prompt, keyed(sessionId), E2E_TURN_TIMEOUT_MS)
+      await new Promise((resolve) => setTimeout(resolve, AFTER_IDLE_QUIET_MS))
+
+      expect(firstMessageId).toMatch(PI_ENTRY_ID_PATTERN)
+      expect(retry['result']).toEqual({ messageId: firstMessageId })
+      const replayed = agent.updates(sessionId, 0, afterResume)
+      expect(replayed.filter((update) => update['sessionUpdate'] === 'user_message').map((update) => update['messageId'])).toEqual([firstMessageId])
+      const sinceResume = agent.updates(sessionId, afterResume)
+      expect(sinceResume.filter((update) => update['sessionUpdate'] === 'user_message')).toEqual([])
+      expect(sinceResume.filter((update) => update['sessionUpdate'] === 'state_update' && update['state'] === 'running')).toEqual([])
+      expect(JSON.stringify(agent.frames)).not.toContain(IDEMPOTENCY_KEY)
     },
     // Two adapter boots against one session store, plus the turn the first runs.
     2 * E2E_SETUP_TIMEOUT_MS + E2E_TURN_TIMEOUT_MS,

@@ -276,6 +276,17 @@ export const CATALOG_REFRESH_EXTENSION_FILENAME = 'catalog-refresh.mjs'
 export const CATALOG_REFRESH_PI_ARGS: readonly string[] = ['--no-session', '--offline', '--no-mcp']
 export const catalogRefreshLogLine = (message: string): string => `[${AGENT_NAME}] catalog refresh: ${message}`
 
+// ── Prompt keys (pi-acp-owned Pi extension loaded with `-e`) ──────────────────
+//
+// ACP v2 records a prompt's `idempotencyKey` with its user message as a custom
+// entry in Pi's session. Only an adapter serving v2 loads the extension; its
+// command is never advertised.
+
+export const PROMPT_KEY_COMMAND = 'pi-acp-prompt-key'
+export const PROMPT_KEY_ENTRY_TYPE = 'pi-acp-prompt-key'
+export const PROMPT_KEY_EXTENSION_FILENAME = 'prompt-key.mjs'
+export const SESSION_ENTRY_TYPE_CUSTOM = 'custom'
+
 // ── Extension notify ──────────────────────────────────────────────────────────
 //
 // A Pi extension's `ctx.ui.notify` becomes an ACP `notice` for a client that

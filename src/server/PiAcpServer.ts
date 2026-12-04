@@ -98,6 +98,9 @@ export interface PiAcpServerOptions {
   readonly sessionDirs: SessionDirs
   /** Absolute path to the permission gate extension (`-e`); omitted in tests. */
   readonly gateExtensionPath?: string | undefined
+  /** Absolute path to the prompt key extension (`-e`), set only when the adapter
+   * serves v2. */
+  readonly promptKeyExtensionPath?: string | undefined
   /** Absolute path to the MCP extension, loaded only by a session whose request
    * carries `mcpServers`. */
   readonly mcpExtensionPath: string
@@ -171,7 +174,8 @@ export class PiAcpServer {
             launch: options.launch,
             rpcTimeoutMs: options.rpcTimeoutMs,
             cwd: process.cwd(),
-            sessionExtensionArgs: piExtensionArgs(options),
+            // The refresh needs the session extensions that route requests; the prompt key one routes nothing.
+            sessionExtensionArgs: piExtensionArgs({ gateExtensionPath: options.gateExtensionPath }),
             extensionPath: options.catalogRefreshExtensionPath,
             startupDelayMs: options.catalogRefreshStartupDelayMs ?? CATALOG_REFRESH_STARTUP_DELAY_MS,
             intervalMs: options.catalogRefreshIntervalMs ?? CATALOG_REFRESH_INTERVAL_MS,
@@ -554,6 +558,7 @@ export class PiAcpServer {
       clientSupportsCursors: this.clientProfile.cursors,
       chunkMessageIds: this.clientProfile.chunkMessageIds,
       gateExtensionPath: this.options.gateExtensionPath,
+      promptKeyExtensionPath: this.options.promptKeyExtensionPath,
       mcpExtensionPath: this.options.mcpExtensionPath,
       hiddenCommands: this.options.hiddenCommands,
       launchEnvironment: () => this.launchEnvironment,

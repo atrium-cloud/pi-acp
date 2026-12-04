@@ -1,12 +1,21 @@
 import * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { AGENT_NAME, AGENT_TITLE, AGENT_VERSION, ENV_MCP_SERVERS, MCP_EXPOSURE, resolveProtocol } from '../constants.js'
+import {
+  AGENT_NAME,
+  AGENT_TITLE,
+  AGENT_VERSION,
+  ENV_MCP_SERVERS,
+  MCP_EXPOSURE,
+  PROMPT_KEY_COMMAND,
+  PROMPT_KEY_ENTRY_TYPE,
+  resolveProtocol,
+} from '../constants.js'
 import { encodeSentinelTitle } from '../permissions/gate.js'
 import type { RpcExtensionUIRequest } from '../pi/types.js'
 import { V2ClientSink } from '../server/V2ClientSink.js'
 import { toV2Commands, toV2ConfigOptions } from '../turn/v2Mappers.js'
-import { defaultFakePiSpec } from './acpTestFixture.js'
+import { defaultFakePiSpec, TEST_SESSION_ID } from './acpTestFixture.js'
 import {
   type AcpV2TestFixture,
   anonymizeIds,
@@ -15,7 +24,7 @@ import {
   updateKind,
   updateOf,
 } from './acpV2TestFixture.js'
-import { DEFAULT_TURN_USAGE, type FakePiSpec, UNREAD_SOURCE_INFO } from './fixtures/fakePiClient.js'
+import { DEFAULT_TURN_USAGE, type FakeCustomEntry, type FakePiSpec, UNREAD_SOURCE_INFO } from './fixtures/fakePiClient.js'
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -794,8 +803,8 @@ describe('ACP v2 agent', () => {
   })
 
   describe('prompts during active work', () => {
-    /** Pi's session tree: each stored user message is the child of the one before. */
-    let tree: { type: 'message'; id: string; parentId: string | null; message: unknown }[] = []
+    /** Pi's session tree: each stored entry is the child of the one before. */
+    let tree: ({ type: 'message'; id: string; parentId: string | null; message: unknown } | FakeCustomEntry)[] = []
 
     const requireFixture = (): AcpV2TestFixture => {
       if (fixture === undefined) throw new Error('acp v2 test: no fixture')
@@ -1111,6 +1120,310 @@ describe('ACP v2 agent', () => {
       expect(responses.map((response) => response['error'])).toEqual([expect.objectContaining(exited), expect.objectContaining(exited)])
       expect(updateOf(opened.frames.filter(isState('idle')).at(-1) ?? {})).toMatchObject({ stopReason: 'error' })
       expect(callTypes()).not.toContain('clear_queue')
+    })
+
+    describe('prompt keys', () => {
+      const KEY = 'key-0b6f3c1e'
+      const keyed = (sessionId: string, prompt: unknown[] = PROMPT): Record<string, unknown> => ({ sessionId, prompt, idempotencyKey: KEY })
+      const appendEntry = (entry: FakeCustomEntry): void => {
+        tree.push(entry)
+      }
+      const keyCommandMessage = (messageId: string): string =>
+        `/${PROMPT_KEY_COMMAND} ${JSON.stringify({ key: KEY, messageId, sessionId: TEST_SESSION_ID })}`
+      const keyCommand = (messageId: string): Record<string, unknown> => ({ type: 'prompt', message: keyCommandMessage(messageId) })
+      const isKeyCommand = (call: Record<string, unknown>): boolean =>
+        call['type'] === 'prompt' && String(call['message']).startsWith(`/${PROMPT_KEY_COMMAND} `)
+      const keyCommands = (): Record<string, unknown>[] => requireFixture().fake.calls.filter(isKeyCommand)
+      /** The prompts Pi got as user input, not the key command. */
+      const userPrompts = (): unknown[] =>
+        requireFixture()
+          .fake.calls.filter((call) => call['type'] === 'prompt' && !isKeyCommand(call))
+          .map((call) => call['message'])
+      /** Pi's RPC calls from `from` on, a prompt as its message. */
+      const rpcSequence = (from: number): unknown[] =>
+        requireFixture()
+          .fake.calls.slice(from)
+          .map((call) => (call['type'] === 'prompt' ? `prompt ${String(call['message'])}` : call['type']))
+      const openKeyed = async (spec: Partial<FakePiSpec> = {}): Promise<string> => {
+        fixture = await createAcpV2TestFixture({ entries: () => tree, onPrompt: runEachPrompt, appendEntry, ...spec })
+        return await fixture.newSession()
+      }
+
+      it('stores the key with the entry id it answers, sends it nowhere else, and answers a retry with that id alone', async () => {
+        const sessionId = await openKeyed()
+        const opened = requireFixture()
+        const callsBefore = opened.fake.calls.length
+        const start = opened.frames.length
+
+        const response = await opened.request(METHOD.prompt, keyed(sessionId))
+        endTurn('Done')
+        await opened.waitForFrame(isState('idle'))
+        const retryStart = opened.frames.length
+        const callsBeforeRetry = opened.fake.calls.length
+        const retry = await opened.request(METHOD.prompt, keyed(sessionId))
+
+        expect(response['result']).toEqual({ messageId: 'entry-u1' })
+        expect(rpcSequence(callsBefore)).toEqual([
+          'get_entries',
+          'get_session_stats',
+          'prompt hi',
+          'get_entries',
+          `prompt ${keyCommandMessage('entry-u1')}`,
+          'set_session_name',
+          'get_session_stats',
+        ])
+        expect(tree[1]).toMatchObject({
+          type: 'custom',
+          customType: PROMPT_KEY_ENTRY_TYPE,
+          data: { key: KEY, messageId: 'entry-u1', sessionId: TEST_SESSION_ID },
+          parentId: 'entry-u1',
+        })
+        expect(opened.kinds(start).slice(0, retryStart - start)).toEqual([
+          'update:user_message',
+          'update:state_update:running',
+          'response:session/prompt',
+          'update:agent_message_chunk',
+          'update:usage_update',
+          'update:state_update:idle',
+        ])
+        expect(retry['result']).toEqual({ messageId: 'entry-u1' })
+        expect(opened.fake.calls.length).toBe(callsBeforeRetry)
+        expect(opened.kinds(retryStart)).toEqual(['response:session/prompt'])
+        expect(JSON.stringify(opened.frames)).not.toContain(KEY)
+      })
+
+      it('answers a retry sent before the first is inserted when the first is answered, with one prompt to Pi', async () => {
+        const sessionId = await openKeyed({ onPrompt: () => undefined })
+        const opened = requireFixture()
+
+        const first = opened.send(METHOD.prompt, keyed(sessionId))
+        await vi.waitFor(() => expect(userPrompts()).toHaveLength(1))
+        const retry = opened.send(METHOD.prompt, keyed(sessionId))
+        await new Promise((resolve) => setImmediate(resolve))
+        runEachPrompt(opened.fake.emit)
+        const responses = await Promise.all([opened.waitForFrame(isResponseTo(first)), opened.waitForFrame(isResponseTo(retry))])
+        endTurn('Done')
+        await opened.waitForFrame(isState('idle'))
+
+        expect(responses.map((response) => response['result'])).toEqual([{ messageId: 'entry-u1' }, { messageId: 'entry-u1' }])
+        expect(userPrompts()).toEqual(['hi'])
+        expect(keyCommands()).toEqual([keyCommand('entry-u1')])
+        expect(opened.frames.filter(isUpdate('user_message'))).toHaveLength(1)
+      })
+
+      it('answers the first request and a retry of a prompt that fails before insertion with its error, leaving the key unused', async () => {
+        let reportPrompts = false
+        const sessionId = await openKeyed({ onPrompt: (emit) => (reportPrompts ? runEachPrompt(emit) : undefined) })
+        const opened = requireFixture()
+
+        const first = opened.send(METHOD.prompt, keyed(sessionId))
+        await vi.waitFor(() => expect(userPrompts()).toHaveLength(1))
+        const retry = opened.send(METHOD.prompt, keyed(sessionId))
+        await new Promise((resolve) => setImmediate(resolve))
+        opened.fake.emit({ type: 'agent_start' } as never)
+        opened.fake.emit(assistantEnd('error', 'provider exploded'))
+        opened.fake.emit(settled(false))
+        const failed = await Promise.all([opened.waitForFrame(isResponseTo(first)), opened.waitForFrame(isResponseTo(retry))])
+        reportPrompts = true
+        const later = await opened.request(METHOD.prompt, keyed(sessionId))
+        endTurn('Done')
+        await opened.waitForFrame(isState('idle'))
+
+        const error = { code: -32_603, message: 'provider exploded' }
+        expect(failed.map((response) => response['error'])).toEqual([expect.objectContaining(error), expect.objectContaining(error)])
+        expect(later['result']).toEqual({ messageId: 'entry-u1' })
+        expect(userPrompts()).toEqual(['hi', 'hi'])
+        expect(keyCommands()).toEqual([keyCommand('entry-u1')])
+      })
+
+      it('fails a keyed prompt whose key read fails, and reads the keys again for the next', async () => {
+        const sessionId = await openKeyed({ failOnce: 'get_entries' })
+        const opened = requireFixture()
+
+        const failed = await opened.request(METHOD.prompt, keyed(sessionId))
+        const next = await opened.request(METHOD.prompt, keyed(sessionId))
+        endTurn('Done')
+        await opened.waitForFrame(isState('idle'))
+
+        expect(failed['error']).toMatchObject({
+          code: -32_603,
+          message: "session/prompt: reading the session's prompt keys failed: fake pi: get_entries failed once",
+        })
+        expect(next['result']).toEqual({ messageId: 'entry-u1' })
+        expect(userPrompts()).toEqual(['hi'])
+      })
+
+      it('answers -32800 to every prompt waiting on the key read when session/cancel lands', async () => {
+        let releaseEntries = (): void => undefined
+        const entriesHeld = new Promise<void>((resolve) => {
+          releaseEntries = resolve
+        })
+        const sessionId = await openKeyed({ onEntries: () => entriesHeld })
+        const opened = requireFixture()
+
+        const first = opened.send(METHOD.prompt, keyed(sessionId))
+        const unkeyed = opened.send(METHOD.prompt, { sessionId, prompt: textPrompt(FOLLOW_UP) })
+        await vi.waitFor(() => expect(callTypes()).toContain('get_entries'))
+        await opened.notify(METHOD.cancel, { sessionId })
+        await new Promise((resolve) => setImmediate(resolve))
+        releaseEntries()
+        const responses = await Promise.all([opened.waitForFrame(isResponseTo(first)), opened.waitForFrame(isResponseTo(unkeyed))])
+
+        expect(responses.map((response) => response['error'])).toEqual([expect.objectContaining(CANCELLED), expect.objectContaining(CANCELLED)])
+        expect(userPrompts()).toEqual([])
+      })
+
+      it("keeps the key of a prompt answered with a minted id in memory only, since no replay reports that id", async () => {
+        vi.spyOn(console, 'error').mockImplementation(() => undefined)
+        let entriesReads = 0
+        const sessionId = await openKeyed({
+          // The key read succeeds; the inserted message's id read fails.
+          onEntries: () => (entriesReads++ === 1 ? Promise.reject(new Error('fake pi: get_entries failed')) : Promise.resolve()),
+        })
+        const opened = requireFixture()
+
+        const response = await opened.request(METHOD.prompt, keyed(sessionId))
+        endTurn('Done')
+        await opened.waitForFrame(isState('idle'))
+        const retry = await opened.request(METHOD.prompt, keyed(sessionId))
+
+        expect(response['result']).toMatchObject({ messageId: expect.stringMatching(/^[0-9a-f-]{36}$/) })
+        expect(retry['result']).toEqual(response['result'])
+        expect(keyCommands()).toEqual([])
+      })
+
+      it.each([
+        { failure: 'Pi does not list the key command', appendEntry: undefined, sent: [] },
+        {
+          failure: "the key command's RPC rejects",
+          appendEntry: (): void => {
+            throw new Error('fake pi: the key command failed')
+          },
+          sent: [keyCommand('entry-u1')],
+        },
+      ])('answers a keyed prompt with its entry id and recognizes a retry on the same connection when $failure', async ({ appendEntry: append, sent }) => {
+        const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+        fixture = await createAcpV2TestFixture({ entries: () => tree, onPrompt: runEachPrompt, ...(append === undefined ? {} : { appendEntry: append }) })
+        const sessionId = await fixture.newSession()
+
+        const response = await fixture.request(METHOD.prompt, keyed(sessionId))
+        endTurn('Done')
+        await fixture.waitForFrame(isState('idle'))
+        const callsBeforeRetry = fixture.fake.calls.length
+        const retry = await fixture.request(METHOD.prompt, keyed(sessionId))
+
+        expect(response['result']).toEqual({ messageId: 'entry-u1' })
+        expect(keyCommands()).toEqual(sent)
+        expect(userPrompts()).toEqual(['hi'])
+        expect(retry['result']).toEqual({ messageId: 'entry-u1' })
+        expect(fixture.fake.calls.length).toBe(callsBeforeRetry)
+        expect(JSON.stringify(logged.mock.calls)).not.toContain(KEY)
+      })
+
+      it("stores a steered prompt's key mid-turn with the steered message's entry id", async () => {
+        const sessionId = await openWithToolCall({ appendEntry })
+        const opened = requireFixture()
+        const callsBefore = opened.fake.calls.length
+
+        const id = opened.send(METHOD.prompt, keyed(sessionId, textPrompt(FOLLOW_UP)))
+        await steersAcked(1)
+        finishTool()
+        landSteer()
+        const response = await opened.waitForFrame(isResponseTo(id))
+        expect(keyCommands()).toEqual([keyCommand('entry-u2')])
+        endTurn('Checked both')
+        await opened.waitForFrame(isState('idle'))
+
+        expect(response['result']).toEqual({ messageId: 'entry-u2' })
+        expect(rpcSequence(callsBefore).slice(0, 4)).toEqual([
+          'get_entries',
+          'steer',
+          'get_entries',
+          `prompt ${keyCommandMessage('entry-u2')}`,
+        ])
+        expect(tree.map((entry) => entry.id)).toEqual(['entry-u1', 'entry-u2', 'entry-k3'])
+      })
+
+      it('recognizes the key of a built-in command on the same connection without storing it in Pi', async () => {
+        const sessionId = await openKeyed()
+        const opened = requireFixture()
+
+        const first = await opened.request(METHOD.prompt, keyed(sessionId, textPrompt('/session')))
+        await opened.waitForFrame(isState('idle'))
+        const start = opened.frames.length
+        const retry = await opened.request(METHOD.prompt, keyed(sessionId, textPrompt('/session')))
+
+        expect(first['result']).toMatchObject({ messageId: expect.any(String) })
+        expect(retry['result']).toEqual(first['result'])
+        expect(opened.kinds(start)).toEqual(['response:session/prompt'])
+        expect(keyCommands()).toEqual([])
+      })
+
+      it("answers a retry on a resumed session from the keys in Pi's store, without prompting Pi or echoing the key", async () => {
+        const data = { key: KEY, messageId: USER_ENTRY_ID, sessionId: 'sess-1' }
+        const keyEntry = { type: 'custom', customType: PROMPT_KEY_ENTRY_TYPE, data, id: 'entry-k2', parentId: USER_ENTRY_ID }
+        fixture = await createAcpV2TestFixture({ messages: [USER_ENTRY.message], entries: [USER_ENTRY, keyEntry] })
+        fixture.storeSession('sess-1')
+        await fixture.request(METHOD.resume, { sessionId: 'sess-1', cwd: fixture.cwd, mcpServers: [], replayFrom: { type: 'start' } })
+        await fixture.waitForFrame(isUpdate('available_commands_update'))
+        const start = fixture.frames.length
+
+        const retry = await fixture.request(METHOD.prompt, keyed('sess-1'))
+
+        expect(retry['result']).toEqual({ messageId: USER_ENTRY_ID })
+        expect(fixture.kinds(start)).toEqual(['response:session/prompt'])
+        expect(fixture.fake.calls.filter((call) => call['type'] === 'prompt')).toEqual([])
+        expect(fixture.frames.filter(isUpdate('user_message'))).toHaveLength(1)
+        expect(JSON.stringify(fixture.frames)).not.toContain(KEY)
+      })
+
+      it('answers a held keyed prompt and its retry -32800 on session/cancel, leaving the key unused', async () => {
+        const sessionId = await openWithToolCall({ appendEntry })
+        const opened = requireFixture()
+
+        const held = opened.send(METHOD.prompt, keyed(sessionId, textPrompt('/session')))
+        const retry = opened.send(METHOD.prompt, keyed(sessionId, textPrompt('/session')))
+        await new Promise((resolve) => setImmediate(resolve))
+        await opened.notify(METHOD.cancel, { sessionId })
+        const cancelled = await Promise.all([opened.waitForFrame(isResponseTo(held)), opened.waitForFrame(isResponseTo(retry))])
+        opened.fake.emit(settled(true))
+        await opened.waitForFrame(isState('idle'))
+        const start = opened.frames.length
+        const again = await opened.request(METHOD.prompt, keyed(sessionId, textPrompt('/session')))
+
+        expect(cancelled.map((response) => response['error'])).toEqual([expect.objectContaining(CANCELLED), expect.objectContaining(CANCELLED)])
+        expect(again['result']).toMatchObject({ messageId: expect.any(String) })
+        expect(opened.kinds(start).slice(0, 2)).toEqual(['update:user_message', 'update:state_update:running'])
+      })
+
+      it('withdraws a held keyed prompt on $/cancel_request for its retry, answering both -32800', async () => {
+        const sessionId = await openWithToolCall({ appendEntry })
+        const opened = requireFixture()
+
+        const held = opened.send(METHOD.prompt, keyed(sessionId, textPrompt('/session')))
+        const retry = opened.send(METHOD.prompt, keyed(sessionId, textPrompt('/session')))
+        await new Promise((resolve) => setImmediate(resolve))
+        await opened.notify(acpV2.methods.protocol.cancelRequest, { requestId: retry })
+        const cancelled = await Promise.all([opened.waitForFrame(isResponseTo(held)), opened.waitForFrame(isResponseTo(retry))])
+        finishTool()
+        endTurn('Done')
+        await opened.waitForFrame(isState('idle'))
+        await new Promise((resolve) => setImmediate(resolve))
+
+        expect(cancelled.map((response) => response['error'])).toEqual([expect.objectContaining(CANCELLED), expect.objectContaining(CANCELLED)])
+        expect(opened.frames.filter(isState('idle'))).toHaveLength(1)
+        expect(userPrompts()).toEqual(['hi'])
+      })
+
+      it('never advertises the prompt key command', async () => {
+        const keyCommandSource = { name: PROMPT_KEY_COMMAND, source: 'extension', sourceInfo: UNREAD_SOURCE_INFO }
+        fixture = await createAcpV2TestFixture({ commands: [...defaultFakePiSpec().commands, keyCommandSource] })
+
+        const created = await fixture.request(METHOD.new, { cwd: ABS_CWD })
+
+        const commands = (created['result'] as { availableCommands: { name: string }[] }).availableCommands
+        expect(commands.map((command) => command.name)).toEqual(['name', 'session', 'compact', 'review'])
+      })
     })
   })
 })

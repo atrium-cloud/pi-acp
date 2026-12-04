@@ -49,8 +49,9 @@ export interface TurnHandlerOptions {
   readonly mintMessageId?: (() => string) | undefined
   /** Sees each update as it is sent. */
   readonly onUpdate?: (update: SessionUpdate) => void
-  /** Called on each user message Pi reports; a run with steered messages reports several. */
-  readonly onUserMessage?: () => void
+  /** Called with each user message Pi reports, as Pi stores it; a run with
+   * steered messages reports several. */
+  readonly onUserMessage?: (message: unknown) => void
 }
 
 /** Translates one Pi turn into ACP `session/update`s and a final `StopReason`.
@@ -70,7 +71,7 @@ export class TurnHandler implements TurnEventSink {
   private readonly requestAbort: (() => void) | undefined
   private readonly messageIds: ChunkMessageIds | undefined
   private readonly onUpdate: ((update: SessionUpdate) => void) | undefined
-  private readonly onUserMessage: (() => void) | undefined
+  private readonly onUserMessage: ((message: unknown) => void) | undefined
 
   private done = false
   private startSeen = false
@@ -223,7 +224,7 @@ export class TurnHandler implements TurnEventSink {
         // leads the flag, never trails it.
         if ('role' in event.message && event.message.role === 'user') {
           this.userMessageSeen = true
-          this.onUserMessage?.()
+          this.onUserMessage?.(event.message)
         }
         if ('role' in event.message && event.message.role === 'assistant') {
           this.captureStop(event.message.stopReason, event.message.errorMessage)

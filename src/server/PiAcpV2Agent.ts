@@ -47,10 +47,34 @@ type PromptPlace =
 interface PendingPrompt {
   readonly content: acpV2.ContentBlock[]
   readonly prompt: FlattenedPrompt
+  /** A keyed prompt's fires on `$/cancel_request` for any of its key's requests. */
   readonly signal: AbortSignal
+  /** The client's `idempotencyKey`; it goes nowhere but Pi's key entry. */
+  readonly key: string | undefined
   place: PromptPlace
   readonly answer: (messageId: string) => void
   readonly refuse: (error: unknown) => void
+}
+
+/** What a session's prompt key names on this connection: a prompt not answered
+ * yet, whose requests all get its outcome, or an inserted message. */
+type KeyRecord =
+  | { readonly kind: 'pending'; readonly response: Promise<acpV2.PromptResponse>; readonly requests: AbortController }
+  | { readonly kind: 'inserted'; readonly messageId: string }
+
+/** A session's prompt keys, read from Pi's store on its first keyed prompt here. */
+interface SessionKeys {
+  records: Map<string, KeyRecord> | undefined
+  /** The store read in flight; resolves with its failure, never rejects. */
+  loading: Promise<unknown> | undefined
+  /** `session/cancel`s so far; one during the read answers the prompts waiting on it -32800. */
+  cancels: number
+}
+
+/** The prompt key of a request whose key is not recorded yet. */
+interface NewKey {
+  readonly key: string
+  readonly records: Map<string, KeyRecord>
 }
 
 /** A prompt sent to Pi with `steer` that Pi has not reported as a user message. */
@@ -95,6 +119,8 @@ export class PiAcpV2Agent {
   private readonly server: PiAcpServer
   private sink: V2ClientSink | undefined
   private readonly prompts = new Map<string, SessionPrompts>()
+  /** Kept from a session's first keyed prompt until it is closed or deleted here. */
+  private readonly keys = new Map<string, SessionKeys>()
 
   constructor(server: PiAcpServer) {
     this.server = server
@@ -258,43 +284,101 @@ export class PiAcpV2Agent {
     return { configOptions: toV2ConfigOptions(applied.configOptions) }
   }
 
+  /** A keyed prompt is looked up in the session's keys first: a recorded
+   * insertion is answered with its message id, and a prompt not answered yet
+   * answers this request too. Only a new key reaches the prompt paths. */
   private async prompt(context: acpV2.AgentRequestContext<acpV2.PromptRequest>): Promise<acpV2.PromptResponse> {
     const { sessionId, prompt: content } = context.params
+    const key = context.params.idempotencyKey ?? undefined
     // Captured once: a close drops the session from the server before its run settles.
     const connection = this.server.connectionOf(sessionId)
     if (connection === undefined) throw acpV2.RequestError.sessionNotFound(sessionId)
     const prompt = flattenPromptContent(toV1ContentBlocks(content))
+    let keys = this.keys.get(sessionId)
+    if (keys === undefined) {
+      keys = { records: undefined, loading: undefined, cancels: 0 }
+      this.keys.set(sessionId, keys)
+    }
+    if (key !== undefined && keys.records === undefined) keys.loading ??= loadKeys(connection, keys)
+    let loadFailure: unknown
+    // Every prompt waits out a read in flight, so none overtakes the keyed one that
+    // started it; a cancel or close meanwhile answers it as a held prompt.
+    if (keys.loading !== undefined) {
+      const cancels = keys.cancels
+      loadFailure = await keys.loading
+      if (this.server.connectionOf(sessionId) !== connection || keys.cancels !== cancels) throw cancelledBeforeInsertion()
+    }
+    if (key === undefined) return await this.submit(sessionId, connection, { content, prompt, signal: context.signal })
+    const records = keys.records
+    if (records === undefined) {
+      throw new acpV2.RequestError(JSONRPC_INTERNAL_ERROR, `${PROMPT_METHOD}: reading the session's prompt keys failed: ${asMessage(loadFailure)}`)
+    }
+    const recorded = records.get(key)
+    if (recorded === undefined) {
+      return await this.submit(sessionId, connection, { content, prompt, signal: context.signal, newKey: { key, records } })
+    }
+    switch (recorded.kind) {
+      case 'inserted':
+        return { messageId: recorded.messageId }
+      case 'pending':
+        forwardCancel(context.signal, recorded.requests)
+        return await recorded.response
+    }
+  }
+
+  /** Accepts a prompt; a new key is recorded as pending before anything else
+   * can look it up, and as inserted or unused once the prompt is answered. */
+  private submit(
+    sessionId: string,
+    connection: SessionConnection,
+    request: {
+      readonly content: acpV2.ContentBlock[]
+      readonly prompt: FlattenedPrompt
+      readonly signal: AbortSignal
+      readonly newKey?: NewKey
+    },
+  ): Promise<acpV2.PromptResponse> {
     let session = this.prompts.get(sessionId)
     if (session === undefined) {
       session = { run: undefined, held: [], steered: [], queueWork: Promise.resolve() }
       this.prompts.set(sessionId, session)
     }
     const prompts = session
-    const signal = context.signal
-    return await new Promise<acpV2.PromptResponse>((resolve, reject) => {
-      // The request signal goes inert once the response is written.
-      const onCancelRequest = (): void => this.cancelRequest(prompts, pending)
-      const done = (): void => {
-        pending.place = { kind: 'inserted' }
-        signal.removeEventListener('abort', onCancelRequest)
-      }
-      const pending: PendingPrompt = {
-        content,
-        prompt,
-        signal,
-        place: { kind: 'held' },
-        answer: (messageId) => {
-          done()
-          resolve({ messageId })
-        },
-        refuse: (error) => {
-          done()
-          reject(error)
-        },
-      }
-      signal.addEventListener('abort', onCancelRequest, { once: true })
-      this.accept(sessionId, prompts, connection, pending)
+    const { newKey } = request
+    // Each request for the prompt cancels through this; a request signal goes inert once its response is written.
+    const requests = new AbortController()
+    forwardCancel(request.signal, requests)
+    const signal = requests.signal
+    let resolve!: (response: acpV2.PromptResponse) => void
+    let reject!: (error: unknown) => void
+    const response = new Promise<acpV2.PromptResponse>((resolveResponse, rejectResponse) => {
+      resolve = resolveResponse
+      reject = rejectResponse
     })
+    const onCancelRequest = (): void => this.cancelRequest(prompts, pending)
+    const done = (): void => {
+      pending.place = { kind: 'inserted' }
+      signal.removeEventListener('abort', onCancelRequest)
+    }
+    const pending: PendingPrompt = {
+      content: request.content,
+      prompt: request.prompt,
+      signal,
+      key: newKey?.key,
+      place: { kind: 'held' },
+      answer: (messageId) => {
+        done()
+        resolve({ messageId })
+      },
+      refuse: (error) => {
+        done()
+        reject(error)
+      },
+    }
+    signal.addEventListener('abort', onCancelRequest, { once: true })
+    if (newKey !== undefined) recordPendingKey(newKey, response, requests)
+    this.accept(sessionId, prompts, connection, pending)
+    return response
   }
 
   /** Starts a run with the prompt, steers it into the run in flight, or holds it. */
@@ -331,23 +415,27 @@ export class PiAcpV2Agent {
     run.settled = this.settle({ sessionId, session, run, outcome, pending, hold })
   }
 
-  /** Reports an inserted prompt in its hold's place, then answers it. An inserted
-   * prompt is never answered with an error, so a failed id read falls back to a
-   * minted id. The id read starts here, while Pi's report is the latest. */
+  /** Reports an inserted prompt in its hold's place, stores its key, then answers
+   * it. A failed id read falls back to a minted id, which no replay reports, so
+   * it is never stored with a key. The id read starts here, while Pi's report is the latest. */
   private insert(
     sessionId: string,
     run: Run,
     insertion: { pending: PendingPrompt; hold: InsertionHold; stored: boolean; state?: ForegroundState },
   ): void {
     const { pending, hold, state } = insertion
-    const messageId = insertion.stored ? storedMessageId(sessionId, run.connection) : Promise.resolve(uuidv7())
+    const entryId = insertion.stored ? storedMessageId(sessionId, run.connection) : Promise.resolve(undefined)
     run.insertions.push(
-      messageId.then(async (id) => {
+      entryId.then(async (stored) => {
+        const id = stored ?? uuidv7()
+        const key = pending.key
+        const keyStored = key === undefined || stored === undefined ? undefined : storeKey(sessionId, run.connection, key, stored)
         try {
           await hold.insert(id, pending.content, state)
         } catch (error) {
           console.error(lifecycleLogLine(sessionId, `failed to report the inserted prompt: ${asMessage(error)}`))
         }
+        await keyStored
         pending.answer(id)
       }),
     )
@@ -516,6 +604,8 @@ export class PiAcpV2Agent {
    * is cleared just ahead of the abort, so each steered prompt either lands
    * first or comes back. */
   private cancel(sessionId: string): void {
+    const keys = this.keys.get(sessionId)
+    if (keys !== undefined) keys.cancels++
     const session = this.prompts.get(sessionId)
     const run = session?.run
     if (session === undefined || run === undefined) {
@@ -553,6 +643,7 @@ export class PiAcpV2Agent {
     await this.server.closeSession({ params: { sessionId } })
     await this.promptSettled(sessionId)
     sink.forget(sessionId)
+    this.keys.delete(sessionId)
     return {}
   }
 
@@ -566,6 +657,7 @@ export class PiAcpV2Agent {
     sink.cancelPermissions(sessionId)
     await this.promptSettled(sessionId)
     sink.forget(sessionId)
+    this.keys.delete(sessionId)
     return {}
   }
 
@@ -637,13 +729,60 @@ function cancelledBeforeInsertion(): acpV2.RequestError {
   return acpV2.RequestError.requestCancelled(undefined, `${PROMPT_METHOD} was cancelled before its user message was inserted`)
 }
 
-async function storedMessageId(sessionId: string, connection: SessionConnection): Promise<string> {
+/** Pi's entry id for the user message it reported last; undefined when the read fails. */
+async function storedMessageId(sessionId: string, connection: SessionConnection): Promise<string | undefined> {
   try {
     return await connection.reportedUserEntryId()
   } catch (error) {
     console.error(lifecycleLogLine(sessionId, `failed to read the user message's Pi entry id, minting one: ${asMessage(error)}`))
-    return uuidv7()
+    return undefined
   }
+}
+
+/** Never rejects: a key Pi did not store is still recognized for this connection. */
+async function storeKey(sessionId: string, connection: SessionConnection, key: string, messageId: string): Promise<void> {
+  try {
+    await connection.recordPromptKey(key, messageId)
+  } catch (error) {
+    console.error(lifecycleLogLine(sessionId, `failed to store a prompt key in Pi's session, keeping it for this connection: ${asMessage(error)}`))
+  }
+}
+
+/** Reads the session's stored keys into `keys`; resolves with the failure, if any. */
+function loadKeys(connection: SessionConnection, keys: SessionKeys): Promise<unknown> {
+  return connection.storedPromptKeys().then(
+    (stored) => {
+      keys.records = new Map([...stored].map(([key, messageId]): [string, KeyRecord] => [key, { kind: 'inserted', messageId }]))
+      keys.loading = undefined
+      return undefined
+    },
+    (error: unknown) => {
+      keys.loading = undefined
+      return error
+    },
+  )
+}
+
+/** Records a new key as pending; once its prompt is answered, as inserted with
+ * the answer's message id, or as unused after an error. */
+function recordPendingKey(newKey: NewKey, response: Promise<acpV2.PromptResponse>, requests: AbortController): void {
+  const { key, records } = newKey
+  const record: KeyRecord = { kind: 'pending', response, requests }
+  records.set(key, record)
+  void response.then(
+    ({ messageId }) => {
+      if (records.get(key) === record) records.set(key, { kind: 'inserted', messageId })
+    },
+    () => {
+      if (records.get(key) === record) records.delete(key)
+    },
+  )
+}
+
+/** `$/cancel_request` for `request` cancels through `requests`. */
+function forwardCancel(request: AbortSignal, requests: AbortController): void {
+  if (request.aborted) requests.abort()
+  else request.addEventListener('abort', () => requests.abort(), { once: true })
 }
 
 function notInsertedError(ending: TurnEnding): acpV2.RequestError {

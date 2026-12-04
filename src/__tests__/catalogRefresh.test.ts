@@ -28,6 +28,7 @@ const RPC_MODE_ARGS = ['--mode', 'rpc']
 const GATE_PATH = '/pi-acp-test/extensions/permission-gate.mjs'
 const REFRESH_PATH = '/pi-acp-test/extensions/catalog-refresh.mjs'
 const MCP_PATH = '/pi-acp-test/extensions/mcp.mjs'
+const PROMPT_KEY_PATH = '/pi-acp-test/extensions/prompt-key.mjs'
 const SESSION_ROOT = '/pi-acp-test/sessions'
 const STARTUP_DELAY_MS = 1_000
 const INTERVAL_MS = 10_000
@@ -71,6 +72,8 @@ function startServer(createPiClient: CreatePiClient): PiAcpServer {
     rpcTimeoutMs: RPC_TIMEOUT_MS,
     sessionDirs: { mode: 'perCwd', root: SESSION_ROOT },
     gateExtensionPath: GATE_PATH,
+    // Only sessions load it; the refresh launch asserted below leaves it out.
+    promptKeyExtensionPath: PROMPT_KEY_PATH,
     mcpExtensionPath: MCP_PATH,
     hiddenCommands: new Set(),
     logStartupTiming: false,

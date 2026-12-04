@@ -15,6 +15,7 @@ import {
   extensionNotifyLogLine,
   JSONRPC_INVALID_PARAMS,
   PI_SESSION_ARG,
+  PROMPT_KEY_COMMAND,
   PROTOCOL_VERSION,
 } from '../constants.js'
 import { v1ClientSink } from '../server/clientSink.js'
@@ -119,6 +120,7 @@ const SESSION_DIRS: SessionDirs = { mode: 'flat', dir: '/tmp/pi-acp-sessions' }
 const SESSION_FILE = '/tmp/pi-acp-sessions/2026-01-01T00-00-00-000Z_sess-1.jsonl'
 const GATE_PATH = '/tmp/gate.ts'
 const MCP_EXTENSION_PATH = '/tmp/mcp-extension.mjs'
+const PROMPT_KEY_EXTENSION_PATH = '/tmp/prompt-key.mjs'
 const STDIO_SERVER: McpServer = {
   name: 'probe',
   command: '/usr/bin/probe',
@@ -237,6 +239,22 @@ describe('establishSession', () => {
     await establishSession({ cwd: ABS_CWD, mcpServers: [] }, { ...makeDeps(fake), gateExtensionPath: GATE_PATH })
     expect(fake.spawns).toEqual([{ cwd: ABS_CWD, args: ['-e', GATE_PATH] }])
     expect(fake.spawns[0]?.env).toBeUndefined()
+  })
+
+  it('loads the prompt key extension after the gate when the adapter serves v2', async () => {
+    const fake = makeFakePiClient(makeSpec())
+    await establishSession(
+      { cwd: ABS_CWD, mcpServers: [] },
+      { ...makeDeps(fake), gateExtensionPath: GATE_PATH, promptKeyExtensionPath: PROMPT_KEY_EXTENSION_PATH },
+    )
+    expect(fake.spawns).toEqual([{ cwd: ABS_CWD, args: ['-e', GATE_PATH, '-e', PROMPT_KEY_EXTENSION_PATH] }])
+  })
+
+  it('never advertises the prompt key command, whatever the hidden commands', async () => {
+    const keyCommand = { name: PROMPT_KEY_COMMAND, description: 'Record an ACP prompt key', source: 'extension', sourceInfo: UNREAD_SOURCE_INFO }
+    const fake = makeFakePiClient({ ...makeSpec(), commands: [keyCommand] })
+    const established = await establishSession({ cwd: ABS_CWD, mcpServers: [] }, makeDeps(fake))
+    expect(established.availableCommands).toEqual(BUILTIN_COMMANDS)
   })
 
   it('rejects the acp transport with invalid params before anything is spawned', async () => {

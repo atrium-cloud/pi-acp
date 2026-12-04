@@ -20,6 +20,7 @@ import {
   LINE_FEED,
   PI_SESSION_ARG,
   PI_SESSION_ID_ARG,
+  PROMPT_KEY_COMMAND,
 } from '../constants.js'
 import type { McpServerSpec } from '../mcp/servers.js'
 import { translateMcpServers } from '../mcp/servers.js'
@@ -57,10 +58,14 @@ export function withLaunchEnv(options: PiRpcClientOptions, environment: LaunchEn
   return Object.keys(env).length > 0 ? { ...options, env } : options
 }
 
-/** The `-e` args every Pi the adapter starts loads: the gate. The user's own
- * extensions load alongside it (no --no-extensions). */
-export function piExtensionArgs(paths: { readonly gateExtensionPath?: string | undefined }): string[] {
-  return paths.gateExtensionPath !== undefined ? ['-e', paths.gateExtensionPath] : []
+/** The `-e` args every session's Pi loads: the gate, and the prompt key
+ * extension when the adapter serves v2. The user's own extensions load
+ * alongside them (no --no-extensions). */
+export function piExtensionArgs(paths: {
+  readonly gateExtensionPath?: string | undefined
+  readonly promptKeyExtensionPath?: string | undefined
+}): string[] {
+  return [paths.gateExtensionPath, paths.promptKeyExtensionPath].flatMap((path) => (path === undefined ? [] : ['-e', path]))
 }
 
 export interface SessionSetupDeps {
@@ -76,6 +81,9 @@ export interface SessionSetupDeps {
   /** Absolute path to the materialized permission gate, loaded with `-e`. Absent
    * in tests (the fake client ignores args), so no temp file is written. */
   readonly gateExtensionPath?: string | undefined
+  /** Absolute path to the materialized prompt key extension; absent unless the
+   * adapter serves v2. */
+  readonly promptKeyExtensionPath?: string | undefined
   /** Absolute path to the materialized MCP extension, loaded with a second `-e`
    * only by a session whose request carries servers. */
   readonly mcpExtensionPath: string
@@ -212,6 +220,7 @@ async function launchPi(
     ])
     const modelChoices = toModelChoices(models.data.models, environment.hiddenProviders)
     const availableCommands = await mapCommands(commands.data.commands, deps.hiddenCommands)
+    const promptKeyCommandListed = commands.data.commands.some((command) => command.name === PROMPT_KEY_COMMAND)
     const metadataDoneAt = performance.now()
     // Pi prints its blocks before it answers get_state, but on stderr, a separate
     // pipe that can lag stdout, so the tail is read only after these round-trips.
@@ -228,7 +237,15 @@ async function launchPi(
         }),
       )
     }
-    return { piClient, state, models: modelChoices, levels: levels.data.levels, commands: availableCommands, environment }
+    return {
+      piClient,
+      state,
+      models: modelChoices,
+      levels: levels.data.levels,
+      commands: availableCommands,
+      promptKeyCommandListed,
+      environment,
+    }
   } catch (error) {
     await piClient.stop()
     throw error
@@ -257,12 +274,11 @@ interface PiCommand {
 // A command named like a built-in is dropped, before any template is read: the
 // built-in runs in its place on submit, so advertising both would offer one name twice.
 // A hidden command, built-in or Pi's, is dropped the same way; a client that
-// sends one anyway still runs it.
+// sends one anyway still runs it. The prompt key command is the adapter's own.
 async function mapCommands(commands: readonly PiCommand[], hidden: ReadonlySet<string>): Promise<AvailableCommand[]> {
   const builtinNames = new Set(BUILTIN_COMMANDS.map((command) => command.name))
-  const mapped = await Promise.all(
-    commands.filter((command) => !builtinNames.has(command.name) && !hidden.has(command.name)).map(mapCommand),
-  )
+  const advertised = (name: string): boolean => !builtinNames.has(name) && !hidden.has(name) && name !== PROMPT_KEY_COMMAND
+  const mapped = await Promise.all(commands.filter((command) => advertised(command.name)).map(mapCommand))
   return [...BUILTIN_COMMANDS.filter((command) => !hidden.has(command.name)), ...mapped]
 }
 

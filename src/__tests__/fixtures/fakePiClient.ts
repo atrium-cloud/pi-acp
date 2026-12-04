@@ -4,7 +4,13 @@ import { fileURLToPath } from 'node:url'
 
 import type { Usage } from '@agentclientprotocol/sdk/unstable'
 
-import { PI_SESSION_ARG } from '../../constants.js'
+import {
+  COMMAND_ARG_SEPARATOR,
+  COMMAND_PREFIX,
+  PI_SESSION_ARG,
+  PROMPT_KEY_COMMAND,
+  PROMPT_KEY_ENTRY_TYPE,
+} from '../../constants.js'
 import { PiRpcError } from '../../pi/errors.js'
 import type { RpcNotifyRequest, StartupTiming } from '../../pi/PiRpcClient.js'
 import type { PromptDisposition, RpcExtensionUIRequest, RpcExtensionUIResponse } from '../../pi/types.js'
@@ -80,6 +86,20 @@ export interface FakeCommand {
   sourceInfo: { path: string }
 }
 
+/** A custom entry as Pi stores one an extension appended. */
+export interface FakeCustomEntry {
+  type: 'custom'
+  customType: string
+  data: unknown
+  id: string
+  parentId: string | null
+  timestamp: string
+}
+
+const PROMPT_KEY_COMMAND_PREFIX = `${COMMAND_PREFIX}${PROMPT_KEY_COMMAND}${COMMAND_ARG_SEPARATOR}`
+const CUSTOM_ENTRY_TIMESTAMP = '2026-01-01T00:00:01.000Z'
+const PROMPT_KEY_FAKE_COMMAND: FakeCommand = { name: PROMPT_KEY_COMMAND, source: 'extension', sourceInfo: UNREAD_SOURCE_INFO }
+
 export interface FakePiSpec {
   state: FakeState
   models: { provider: string; id: string; name: string }[]
@@ -108,6 +128,10 @@ export interface FakePiSpec {
   /** Emits events synchronously while the `prompt` request is in flight (before
    * the ack resolves), to exercise subscribe-before-send ordering. */
   onPrompt?: (emit: (event: JsonAgentSessionEvent) => void) => void
+  /** Loads the prompt key extension: `get_commands` lists its command, which acks
+   * `handled` and hands the custom entry, parented on the current leaf, to this
+   * hook to add to `entries`. A throw here rejects the command. */
+  appendEntry?: (entry: FakeCustomEntry) => void
   /** Runs while a `steer` is in flight, after it is queued, before the ack. */
   onSteer?: (emit: (event: JsonAgentSessionEvent) => void) => void
   /** The level a `set_model` moves the session to, which the fake stores and then
@@ -188,6 +212,13 @@ export function makeFakePiClient(spec: FakePiSpec): FakePiClient {
     onNotify(request)
   }
 
+  /** The session tree as `get_entries` answers it: the leaf is the last entry. */
+  const readTree = (): { entries: readonly unknown[]; leafId: string | null } => {
+    const entries = typeof spec.entries === 'function' ? spec.entries() : (spec.entries ?? [])
+    const last = entries.at(-1) as { id?: unknown } | undefined
+    return { entries, leafId: typeof last?.id === 'string' ? last.id : null }
+  }
+
   const respond = async (command: Record<string, unknown> & { type: string }): Promise<unknown> => {
     calls.push(command)
     if (spec.failOn === command.type) throw new Error(`fake pi: ${command.type} failed`)
@@ -202,16 +233,15 @@ export function makeFakePiClient(spec: FakePiSpec): FakePiClient {
         return { type: 'response', command: 'get_available_models', success: true, data: { models: spec.models } }
       case 'get_available_thinking_levels':
         return { type: 'response', command: 'get_available_thinking_levels', success: true, data: { levels: spec.levels } }
-      case 'get_commands':
-        return { type: 'response', command: 'get_commands', success: true, data: { commands: spec.commands } }
+      case 'get_commands': {
+        const commands = spec.appendEntry === undefined ? spec.commands : [...spec.commands, PROMPT_KEY_FAKE_COMMAND]
+        return { type: 'response', command: 'get_commands', success: true, data: { commands } }
+      }
       case 'get_messages':
         return { type: 'response', command: 'get_messages', success: true, data: { messages: spec.messages ?? [] } }
       case 'get_entries': {
         await spec.onEntries?.()
-        const entries = typeof spec.entries === 'function' ? spec.entries() : (spec.entries ?? [])
-        const last = entries.at(-1) as { id?: unknown } | undefined
-        const leafId = typeof last?.id === 'string' ? last.id : null
-        return { type: 'response', command: 'get_entries', success: true, data: { entries, leafId } }
+        return { type: 'response', command: 'get_entries', success: true, data: readTree() }
       }
       case 'set_model': {
         const model = spec.models.find((m) => m.provider === command['provider'] && m.id === command['modelId'])
@@ -249,9 +279,24 @@ export function makeFakePiClient(spec: FakePiSpec): FakePiClient {
         return { type: 'response', command: 'compact', success: true, data }
       }
       case 'prompt': {
+        const message = command['message'] as string
+        // Pi runs an extension command before any preflight, mid-turn too.
+        if (spec.appendEntry !== undefined && message.startsWith(PROMPT_KEY_COMMAND_PREFIX)) {
+          const data: unknown = JSON.parse(message.slice(PROMPT_KEY_COMMAND_PREFIX.length))
+          const { entries, leafId } = readTree()
+          spec.appendEntry({
+            type: 'custom',
+            customType: PROMPT_KEY_ENTRY_TYPE,
+            data,
+            id: `entry-k${entries.length + 1}`,
+            parentId: leafId,
+            timestamp: CUSTOM_ENTRY_TIMESTAMP,
+          })
+          return { type: 'response', command: 'prompt', success: true, data: { disposition: 'handled' } }
+        }
         if (spec.preflightFails) throw new Error('fake pi: prompt preflight failed')
         const scripted = spec.promptDisposition ?? 'started'
-        const disposition = typeof scripted === 'function' ? scripted(command['message'] as string) : scripted
+        const disposition = typeof scripted === 'function' ? scripted(message) : scripted
         if (disposition === 'started') addTurnTokens()
         spec.onPrompt?.(emit)
         return { type: 'response', command: 'prompt', success: true, data: { disposition } }

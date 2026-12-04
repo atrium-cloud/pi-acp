@@ -10,7 +10,9 @@ import {
   ENV_PI_SESSION_DIR,
   PI_SESSIONS_DIR_NAME,
   PI_SETTINGS_FILE_NAME,
+  PROMPT_KEY_ENTRY_TYPE,
   SESSION_DIR_WRAP,
+  SESSION_ENTRY_TYPE_CUSTOM,
   SESSION_ENTRY_TYPE_HEADER,
   SESSION_ENTRY_TYPE_INFO,
   SESSION_ENTRY_TYPE_MESSAGE,
@@ -90,6 +92,8 @@ export interface SessionFileEntry {
   readonly timestamp?: unknown
   readonly name?: unknown
   readonly message?: unknown
+  readonly customType?: unknown
+  readonly data?: unknown
 }
 
 export interface WriteForkFileOptions {
@@ -468,11 +472,32 @@ export function branchUserEntryMatcher(
   return (message) => idByMessage.get(JSON.stringify(message))
 }
 
+/** The prompt keys session `sessionId` recorded on the branch that ends at
+ * `leafId`, each mapped to its user message entry's id. A key whose message is
+ * off the branch, or that a fork inherited from its parent, is left out. */
+export function branchPromptKeys(entries: readonly SessionFileEntry[], leafId: string | null, sessionId: string): Map<string, string> {
+  const branch = branchEntries(entries, leafId)
+  const userEntryIds = new Set(branch.filter(isUserMessageEntry).map((entry) => entry.id))
+  const keys = new Map<string, string>()
+  for (const entry of branch) {
+    if (entry.type !== SESSION_ENTRY_TYPE_CUSTOM || entry.customType !== PROMPT_KEY_ENTRY_TYPE) continue
+    const { key, messageId, sessionId: recordedIn } = (typeof entry.data === 'object' && entry.data !== null ? entry.data : {}) as Record<string, unknown>
+    if (recordedIn !== sessionId) continue
+    if (typeof key === 'string' && typeof messageId === 'string' && userEntryIds.has(messageId)) keys.set(key, messageId)
+  }
+  return keys
+}
+
 function branchUserEntries(entries: readonly SessionFileEntry[], leafId: string | null): SessionFileEntry[] {
+  return branchEntries(entries, leafId).filter(isUserMessageEntry)
+}
+
+/** The entries from the root to `leafId`, in file order; none when the tree is empty. */
+function branchEntries(entries: readonly SessionFileEntry[], leafId: string | null): SessionFileEntry[] {
   if (leafId === null) return []
   const leaf = entries.find((entry) => entry.id === leafId)
   if (leaf === undefined) throw new Error(`Session leaf "${leafId}" is not in the session entries`)
-  return [...branchEntriesBefore(entries, leafId), leaf].filter(isUserMessageEntry)
+  return [...branchEntriesBefore(entries, leafId), leaf]
 }
 
 /** The cut for a fork at a cursor: the ancestors of `entryId` (its parent up to

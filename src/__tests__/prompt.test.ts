@@ -2,13 +2,13 @@ import * as acp from '@agentclientprotocol/sdk/unstable'
 import type { AgentContext, SessionUpdate } from '@agentclientprotocol/sdk/unstable'
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest'
 
-import { AGENT_NAME, AGENT_START_GRACE_MS, CURSOR_ID_PREFIX } from '../constants.js'
+import { AGENT_NAME, AGENT_START_GRACE_MS, CURSOR_ID_PREFIX, PROMPT_KEY_COMMAND, PROMPT_KEY_ENTRY_TYPE } from '../constants.js'
 import { v1ClientSink } from '../server/clientSink.js'
 import { PiAcpServer } from '../server/PiAcpServer.js'
 import { establishSession } from '../session/sessionSetup.js'
 import type { PromptInsertion, SessionConnection } from '../session/SessionConnection.js'
 import type { FlattenedPrompt } from '../turn/promptContent.js'
-import { DEFAULT_TURN_USAGE, type FakePiSpec, makeFakePiClient } from './fixtures/fakePiClient.js'
+import { DEFAULT_TURN_USAGE, type FakePiSpec, makeFakePiClient, UNREAD_SOURCE_INFO } from './fixtures/fakePiClient.js'
 
 const LAUNCH = { command: 'pi', args: ['--mode', 'rpc'], source: 'test' }
 const ABS_CWD = '/tmp/pi-acp-session'
@@ -473,6 +473,105 @@ describe('the prompt insertion hook', () => {
     await connection.runPrompt(HELLO, controller.signal, onUserMessage)
 
     expect(onUserMessage).not.toHaveBeenCalled()
+  })
+})
+
+describe('prompt keys and user message entry ids', () => {
+  const KEY = 'key-7f3a'
+  const userAt = (id: string, parentId: string | null, content: string, timestamp: number): unknown => ({
+    type: 'message',
+    id,
+    parentId,
+    message: { role: 'user', content, timestamp },
+  })
+  const keyEntry = (id: string, parentId: string, key: string, messageId: string, sessionId = 'sess-1'): unknown => ({
+    type: 'custom',
+    customType: PROMPT_KEY_ENTRY_TYPE,
+    data: { key, messageId, sessionId },
+    id,
+    parentId,
+  })
+
+  it('sends the key command and stores its entry where Pi appends it', async () => {
+    const tree: unknown[] = [userAt('u1', null, 'hi', 1)]
+    const { fake, connection } = await connect({ ...baseSpec(), entries: () => tree, appendEntry: (entry) => tree.push(entry) })
+
+    await connection.recordPromptKey(KEY, 'u1')
+
+    expect(fake.calls.at(-1)).toEqual({ type: 'prompt', message: `/${PROMPT_KEY_COMMAND} {"key":"${KEY}","messageId":"u1","sessionId":"sess-1"}` })
+    expect(tree.at(-1)).toMatchObject({ customType: PROMPT_KEY_ENTRY_TYPE, data: { key: KEY, messageId: 'u1', sessionId: 'sess-1' }, parentId: 'u1' })
+  })
+
+  it('fails the key record without sending anything when Pi does not list the key command', async () => {
+    const { fake, connection } = await connect(baseSpec())
+    const callsBefore = fake.calls.length
+
+    await expect(connection.recordPromptKey(KEY, 'u1')).rejects.toThrow(
+      'prompt key record: Pi did not list the key command, so the prompt key extension is not loaded',
+    )
+    expect(fake.calls.length).toBe(callsBefore)
+  })
+
+  it('fails the key record when Pi does not handle the command as an extension command', async () => {
+    const keyCommand = { name: PROMPT_KEY_COMMAND, source: 'extension', sourceInfo: UNREAD_SOURCE_INFO }
+    const { connection } = await connect({ ...baseSpec(), commands: [keyCommand] })
+
+    await expect(connection.recordPromptKey(KEY, 'u1')).rejects.toThrow(
+      'prompt key record: Pi answered the key command "started", so the prompt key extension is not loaded',
+    )
+  })
+
+  it('reads the stored keys whose message is on the current branch', async () => {
+    // Leaf k4: u2 and its keys sit on a sibling branch the leaf does not reach.
+    const entries = [
+      userAt('u1', null, 'first', 1),
+      keyEntry('k1', 'u1', 'kept', 'u1'),
+      assistantEntry('a1', 'k1'),
+      userAt('u2', 'a1', 'abandoned', 2),
+      keyEntry('k2', 'u2', 'off-branch', 'u2'),
+      userAt('u3', 'a1', 'current', 3),
+      keyEntry('k3', 'u3', 'cut-message', 'u2'),
+      keyEntry('k4', 'k3', 'latest', 'u3'),
+    ]
+    const { connection } = await connect({ ...baseSpec(), entries })
+
+    expect(await connection.storedPromptKeys()).toEqual(new Map([['kept', 'u1'], ['latest', 'u3']]))
+  })
+
+  it('reads no key a fork inherited from the session it was forked from', async () => {
+    const entries = [userAt('u1', null, 'hi', 1), keyEntry('k1', 'u1', 'inherited', 'u1', 'sess-parent')]
+    const { connection } = await connect({ ...baseSpec(), entries })
+
+    expect(await connection.storedPromptKeys()).toEqual(new Map())
+  })
+
+  it('picks the entry storing the reported message, though a later one is reported during the read and an earlier one has its text', async () => {
+    const reported = { role: 'user', content: 'hi', timestamp: 2 }
+    let emitLater: Emit | undefined
+    let entryId: Promise<string> | undefined
+    // Pi answers the read, then reports a steered message it had not stored yet.
+    const snapshot = [userAt('u1', null, 'hi', 1), assistantEntry('a1', 'u1'), userAt('u2', 'a1', 'hi', 2)]
+    const { fake, connection } = await connect({
+      ...baseSpec((emit) => {
+        emitLater = emit
+        emit({ type: 'agent_start' } as never)
+        emit({ type: 'message_end', message: reported } as never)
+      }),
+      entries: () => {
+        emitLater?.({ type: 'message_end', message: { role: 'user', content: 'also this', timestamp: 3 } } as never)
+        emitLater = undefined
+        return snapshot
+      },
+    })
+
+    const turn = connection.runPrompt(HELLO, new AbortController().signal, () => {
+      entryId ??= connection.reportedUserEntryId()
+    })
+    await vi.waitFor(() => expect(entryId).toBeDefined())
+    expect(await entryId).toBe('u2')
+    fake.emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop' } } as never)
+    fake.emit({ type: 'agent_settled', aborted: false } as never)
+    await turn
   })
 })
 

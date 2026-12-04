@@ -15,6 +15,8 @@ import {
   builtinTextName,
   builtinTextNameNormalized,
   builtinTextNameSet,
+  COMMAND_ARG_SEPARATOR,
+  COMMAND_PREFIX,
   COMPACT_TIMEOUT_MS,
   CONFIG_ID_MODEL,
   CONFIG_ID_THOUGHT_LEVEL,
@@ -28,6 +30,7 @@ import {
   PERMISSION_REQUEST_TIMEOUT_MS,
   PI_COMPACTION_CANCELLED,
   PROMPT_ACK_TIMEOUT_MS,
+  PROMPT_KEY_COMMAND,
   type ProviderModels,
 } from '../constants.js'
 import { buildPermissionOptions, decodeSentinelTitle } from '../permissions/gate.js'
@@ -51,7 +54,7 @@ import { type CursorEntity, cursorEntityOf, forkCursorUpdate } from '../turn/cur
 import { type AnnouncedToolCall, type TurnEventSink, TurnHandler } from '../turn/TurnHandler.js'
 import { type BuiltinCommand, BuiltinCommandRun, formatSessionInfo, parseBuiltinCommand } from './builtinCommands.js'
 import { type ReplayIds, replayUpdates } from './replay.js'
-import { branchUserEntryIds, branchUserEntryMatcher } from './sessionDirectory.js'
+import { branchPromptKeys, branchUserEntryIds, branchUserEntryMatcher } from './sessionDirectory.js'
 import { deriveTitle } from './title.js'
 import { uuidv7 } from './uuidv7.js'
 
@@ -92,6 +95,8 @@ export interface LaunchedPi {
   readonly models: readonly ModelChoice[]
   readonly levels: readonly ThinkingLevelValue[]
   readonly commands: readonly AvailableCommand[]
+  /** Whether Pi listed the prompt key command, which `commands` never advertises. */
+  readonly promptKeyCommandListed: boolean
   readonly environment: LaunchEnvironment
 }
 
@@ -153,6 +158,7 @@ export class SessionConnection {
   private config: ConfigState | null = null
   /** The advertised commands as last read from Pi; resume and load re-announce them. */
   private commands: readonly AvailableCommand[] = []
+  private promptKeyCommandListed = false
   /** Pi's name for the session, kept so a wake can give it back to a Pi that lost it. */
   private sessionName: string | undefined
   /** Which `set_*` may have applied before its follow-up re-read landed; when that
@@ -197,6 +203,8 @@ export class SessionConnection {
   private pendingNotices: SessionUpdate[] = []
   /** User messages Pi has reported on this session, across turns and subprocesses. */
   private userMessagesReported = 0
+  /** The user message Pi reported last, as Pi stores it. */
+  private lastReportedUserMessage: unknown = undefined
 
   constructor(init: {
     sink: ClientSink
@@ -224,6 +232,7 @@ export class SessionConnection {
     this.config = this.buildConfig(state, launched.models, launched.levels)
     this.configStale = null
     this.commands = launched.commands
+    this.promptKeyCommandListed = launched.promptKeyCommandListed
     this.sessionName = state.sessionName
     this.needsTitle = isUnnamed(state.sessionName)
     this.sessionFile = state.sessionFile
@@ -516,8 +525,9 @@ export class SessionConnection {
       requestAbort: () => this.requestAbort(),
       mintMessageId: this.chunkMessageIds ? uuidv7 : undefined,
       onUpdate: (update) => this.track(update),
-      onUserMessage: () => {
+      onUserMessage: (message) => {
         this.userMessagesReported++
+        this.lastReportedUserMessage = message
         onUserMessage?.('stored')
       },
     })
@@ -704,16 +714,43 @@ export class SessionConnection {
     return entryId
   }
 
-  /** The entry id of the user message Pi reported last as of this call. Pi
-   * answers in stream order, so the read holds every message reported before it
-   * returns; those reported since the call are counted off the end. */
+  /** The id of the entry storing exactly the user message Pi reported last as of
+   * this call. When none or several do, the read holds every message reported
+   * before it returns, and those reported since the call are counted off the end. */
   async reportedUserEntryId(): Promise<string> {
     const reportedAtCall = this.userMessagesReported
+    const message = this.lastReportedUserMessage
     const tree = (await this.requireClient().request({ type: 'get_entries' })).data
+    const matched = branchUserEntryMatcher(tree.entries, tree.leafId)(message)
+    if (matched !== undefined) return matched
     const reportedSince = this.userMessagesReported - reportedAtCall
     const entryId = branchUserEntryIds(tree.entries, tree.leafId).at(-1 - reportedSince)
     if (entryId === undefined) throw new Error(`the session tree holds no user message entry ${reportedSince} before its last`)
     return entryId
+  }
+
+  /** Stores a prompt key with its user message entry through the prompt key
+   * extension's command, which Pi runs at once, mid-turn too. A Pi without the
+   * command would take it as a user prompt, so it is never sent one. */
+  async recordPromptKey(key: string, messageId: string): Promise<void> {
+    if (!this.promptKeyCommandListed) {
+      throw new Error('prompt key record: Pi did not list the key command, so the prompt key extension is not loaded')
+    }
+    const payload = { key, messageId, sessionId: this.sessionId }
+    const message = `${COMMAND_PREFIX}${PROMPT_KEY_COMMAND}${COMMAND_ARG_SEPARATOR}${JSON.stringify(payload)}`
+    const ack = await this.whileBusy(() => this.liveClient().request({ type: 'prompt', message }))
+    if (ack.data.disposition !== 'handled') {
+      throw new Error(`prompt key record: Pi answered the key command "${ack.data.disposition}", so the prompt key extension is not loaded`)
+    }
+  }
+
+  /** The prompt keys stored on Pi's current branch, each mapped to its user
+   * message entry's id. Wakes a dormant session. */
+  async storedPromptKeys(): Promise<Map<string, string>> {
+    return await this.whileBusy(async () => {
+      const tree = (await (await this.awakeClient()).request({ type: 'get_entries' })).data
+      return branchPromptKeys(tree.entries, tree.leafId, this.sessionId)
+    })
   }
 
   /** Logs an extension's `ctx.ui.notify` and forwards it as a `notice` too. The
