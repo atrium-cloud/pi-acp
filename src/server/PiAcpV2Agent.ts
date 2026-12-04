@@ -14,7 +14,7 @@ import {
 import { PiRpcError } from '../pi/errors.js'
 import type { SteerDisposition } from '../pi/types.js'
 import { parseBuiltinCommand } from '../session/builtinCommands.js'
-import type { PromptInsertion, PromptOutcome, SessionConnection } from '../session/SessionConnection.js'
+import type { PromptOutcome, SessionConnection, SteerOwner, UserMessageHook } from '../session/SessionConnection.js'
 import { uuidv7 } from '../session/uuidv7.js'
 import { type FlattenedPrompt, flattenPromptContent } from '../turn/promptContent.js'
 import {
@@ -104,7 +104,7 @@ interface SessionPrompts {
   run: Run | undefined
   /** Prompts waiting for the run in flight to end, in the order received. */
   readonly held: PendingPrompt[]
-  /** Oldest first: Pi reports steered messages in the order it queued them. */
+  /** In the order received; each is the owner of its steer. */
   readonly steered: SteeredPrompt[]
   /** Steer acks and queue clears in flight. Never rejects. */
   queueWork: Promise<void>
@@ -401,7 +401,7 @@ export class PiAcpV2Agent {
     pending.place = { kind: 'running', abort }
     const run: Run = { connection, inserted: false, insertions: [], cancelled: false, settled: Promise.resolve() }
     session.run = run
-    const onUserMessage = (insertion: PromptInsertion): void => {
+    const onUserMessage: UserMessageHook = (insertion, steer) => {
       if (!run.inserted) {
         run.inserted = true
         // From insertion on, only `session/cancel` stops the work.
@@ -409,7 +409,7 @@ export class PiAcpV2Agent {
         this.insert(sessionId, run, { pending, hold, stored: insertion === 'stored', state: { state: 'running' } })
         return
       }
-      if (insertion === 'stored') this.insertSteered(sessionId, session, run)
+      if (steer !== undefined) this.insertSteered(sessionId, session, run, steer)
     }
     const outcome = this.server.promptSession({ sessionId, prompt: pending.prompt, signal: abort.signal, sink, onUserMessage })
     run.settled = this.settle({ sessionId, session, run, outcome, pending, hold })
@@ -441,13 +441,11 @@ export class PiAcpV2Agent {
     )
   }
 
-  /** Pi reported a user message after the run's own: the oldest steered prompt landed. */
-  private insertSteered(sessionId: string, session: SessionPrompts, run: Run): void {
-    const steered = session.steered.shift()
-    if (steered === undefined) {
-      console.error(lifecycleLogLine(sessionId, 'ignoring a user message Pi reported that no steered prompt accounts for'))
-      return
-    }
+  /** Pi reported the user message `owner`'s steer queued; acked or not, it landed. */
+  private insertSteered(sessionId: string, session: SessionPrompts, run: Run, owner: SteerOwner): void {
+    const steered = session.steered.find((candidate) => candidate === owner)
+    if (steered === undefined) return
+    withdraw(session.steered, steered)
     steered.pending.place = { kind: 'inserted' }
     // No state goes with it: the run already reports one, `requires_action` included.
     this.insert(sessionId, run, { pending: steered.pending, hold: this.requireSink().holdInsertion(sessionId), stored: true })
@@ -457,7 +455,7 @@ export class PiAcpV2Agent {
     const steered: SteeredPrompt = { pending, acked: false, covered: false }
     pending.place = { kind: 'steered' }
     session.steered.push(steered)
-    const acked = run.connection.steer(pending.prompt).then(
+    const acked = run.connection.steer(pending.prompt, steered).then(
       (disposition) => this.steerAcked(sessionId, session, run, steered, disposition),
       (error: unknown) => this.steerFailed(sessionId, session, steered, error),
     )
@@ -570,7 +568,7 @@ export class PiAcpV2Agent {
    * message before it answers a later command, so one neither reported nor removed is lost. */
   private async reclaimLeftSteers(sessionId: string, session: SessionPrompts, run: Run): Promise<void> {
     try {
-      reclaim(session, run.connection.isDormant ? session.steered.length : (await run.connection.clearQueue()).length)
+      reclaim(session, run.connection.isDormant ? session.steered.filter((steered) => steered.acked) : await run.connection.clearQueue())
     } catch (error) {
       console.error(lifecycleLogLine(sessionId, `failed to clear Pi's queue after the run: ${asMessage(error)}`))
     }
@@ -623,7 +621,7 @@ export class PiAcpV2Agent {
     }
     for (const steered of session.steered) steered.covered = true
     const cleared = run.connection.cancelClearingQueue().then(
-      (removed) => reclaim(session, removed.length),
+      (removed) => reclaim(session, removed),
       (error: unknown) => {
         console.error(lifecycleLogLine(sessionId, `failed to clear Pi's queue on cancel: ${asMessage(error)}`))
       },
@@ -693,12 +691,11 @@ function holdPrompts(session: SessionPrompts, prompts: readonly PendingPrompt[],
   else session.held.push(...kept)
 }
 
-/** Takes back the `removed` newest acked steered prompts Pi dropped from its
- * queue: one a cancel covered is answered -32800, the rest are held ahead of
- * everything held, since they were received first. */
-function reclaim(session: SessionPrompts, removed: number): void {
-  const acked = session.steered.filter((steered) => steered.acked)
-  const reclaimed = acked.slice(Math.max(0, acked.length - removed))
+/** Takes back the steered prompts Pi dropped from its queue: one a cancel
+ * covered is answered -32800, the rest are held ahead of everything held, in
+ * the order received, since they were received first. */
+function reclaim(session: SessionPrompts, removed: readonly SteerOwner[]): void {
+  const reclaimed = session.steered.filter((steered) => removed.includes(steered))
   for (const steered of reclaimed) {
     withdraw(session.steered, steered)
     if (steered.covered) steered.pending.refuse(cancelledBeforeInsertion())

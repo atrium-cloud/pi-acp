@@ -70,9 +70,9 @@ import { CatalogRefresher } from '../session/catalogRefresh.js'
 import type {
   CreatePiClient,
   LaunchEnvironment,
-  PromptInsertion,
   PromptOutcome,
   SessionConnection,
+  UserMessageHook,
 } from '../session/SessionConnection.js'
 import {
   defaultCreatePiClient,
@@ -450,7 +450,7 @@ export class PiAcpServer {
     prompt: FlattenedPrompt
     signal: AbortSignal
     sink: ClientSink
-    onUserMessage?: (insertion: PromptInsertion) => void
+    onUserMessage?: UserMessageHook
   }): Promise<PromptOutcome> {
     const session = this.registeredSession(request.sessionId)
     const outcome = await session.connection.runPrompt(request.prompt, request.signal, request.onUserMessage)

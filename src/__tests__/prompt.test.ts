@@ -6,7 +6,7 @@ import { AGENT_NAME, AGENT_START_GRACE_MS, CURSOR_ID_PREFIX, PROMPT_KEY_COMMAND,
 import { v1ClientSink } from '../server/clientSink.js'
 import { PiAcpServer } from '../server/PiAcpServer.js'
 import { establishSession } from '../session/sessionSetup.js'
-import type { PromptInsertion, SessionConnection } from '../session/SessionConnection.js'
+import type { SessionConnection, UserMessageHook } from '../session/SessionConnection.js'
 import type { FlattenedPrompt } from '../turn/promptContent.js'
 import { DEFAULT_TURN_USAGE, type FakePiSpec, makeFakePiClient, UNREAD_SOURCE_INFO } from './fixtures/fakePiClient.js'
 
@@ -417,7 +417,7 @@ describe('prompt dispositions', () => {
 
 describe('the prompt insertion hook', () => {
   /** The hook's insertions and the updates sent, in the order they happened. */
-  function timeline(notify: ReturnType<typeof vi.fn>, onUserMessage: Mock<(insertion: PromptInsertion) => void>): string[] {
+  function timeline(notify: ReturnType<typeof vi.fn>, onUserMessage: Mock<UserMessageHook>): string[] {
     const updates = notify.mock.calls.map((call, index) => ({
       order: notify.mock.invocationCallOrder[index] ?? 0,
       entry: (call[1] as acp.SessionNotification).update.sessionUpdate,
@@ -430,14 +430,14 @@ describe('the prompt insertion hook', () => {
   }
 
   it("fires 'stored' once Pi reports the user message, ahead of the reply", async () => {
-    const onUserMessage = vi.fn<(insertion: PromptInsertion) => void>()
+    const onUserMessage = vi.fn<UserMessageHook>()
     const { fake, connection, notify } = await connect(baseSpec((emit) => emit({ type: 'agent_start' } as never)))
 
     const turn = connection.runPrompt(HELLO, new AbortController().signal, onUserMessage)
     await Promise.resolve()
     expect(onUserMessage).not.toHaveBeenCalled()
     fake.emit({ type: 'message_end', message: { role: 'user', content: 'hi' } } as never)
-    expect(onUserMessage.mock.calls).toEqual([['stored']])
+    expect(onUserMessage.mock.calls).toEqual([['stored', undefined]])
     fake.emit({ type: 'message_update', usage: {}, assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'Hello' } } as never)
     fake.emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop' } } as never)
     fake.emit({ type: 'agent_settled', aborted: false } as never)
@@ -447,7 +447,7 @@ describe('the prompt insertion hook', () => {
   })
 
   it("fires 'unstored' once for a built-in, ahead of its reply", async () => {
-    const onUserMessage = vi.fn<(insertion: PromptInsertion) => void>()
+    const onUserMessage = vi.fn<UserMessageHook>()
     const { connection, notify } = await connect(baseSpec())
 
     await connection.runPrompt({ message: '/session', images: [], firstText: '/session' }, new AbortController().signal, onUserMessage)
@@ -456,16 +456,16 @@ describe('the prompt insertion hook', () => {
   })
 
   it("fires 'unstored' once for a prompt an extension command handled", async () => {
-    const onUserMessage = vi.fn<(insertion: PromptInsertion) => void>()
+    const onUserMessage = vi.fn<UserMessageHook>()
     const { connection } = await connect({ ...baseSpec(), promptDisposition: 'handled' })
 
     await connection.runPrompt(COMMAND_PROMPT, new AbortController().signal, onUserMessage)
 
-    expect(onUserMessage.mock.calls).toEqual([['unstored']])
+    expect(onUserMessage.mock.calls).toEqual([['unstored', undefined]])
   })
 
   it('fires nothing for a prompt cancelled before it was sent', async () => {
-    const onUserMessage = vi.fn<(insertion: PromptInsertion) => void>()
+    const onUserMessage = vi.fn<UserMessageHook>()
     const { connection } = await connect(baseSpec(fullTurn))
     const controller = new AbortController()
     controller.abort()

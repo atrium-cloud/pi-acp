@@ -172,9 +172,13 @@ export interface FakePiClient {
   requestUi: (request: RpcExtensionUIRequest) => Promise<RpcExtensionUIResponse>
   /** Drives an extension notify through the wired `onNotify`. */
   notify: (request: RpcNotifyRequest) => void
-  /** Pi's steering queue: messages a `steer` queued, oldest first, until a test
-   * lands one or `clear_queue` removes them. */
+  /** Pi's steering queue, oldest first. Like Pi, the fake takes a message off
+   * its queues as a user `message_start` with its text is emitted, announcing
+   * it with a `queue_update` first; `clear_queue` empties both. */
   steering: string[]
+  followUp: string[]
+  /** An extension's `pi.sendUserMessage(text, { deliverAs })` while a run streams. */
+  sendUserMessage: (text: string, deliverAs: 'steer' | 'followUp') => void
 }
 
 function readHeaderSessionId(sessionFile: string | undefined): string {
@@ -188,6 +192,7 @@ function readHeaderSessionId(sessionFile: string | undefined): string {
 export function makeFakePiClient(spec: FakePiSpec): FakePiClient {
   const calls: Array<Record<string, unknown>> = []
   const steering: string[] = []
+  const followUp: string[] = []
   const failedOnce = new Set<string>()
   let state = spec.state
   let tokens = DEFAULT_STATS.tokens
@@ -206,7 +211,20 @@ export function makeFakePiClient(spec: FakePiSpec): FakePiClient {
   let onExit: ((error: Error) => void) | undefined
   let onExtensionUiRequest: ((request: RpcExtensionUIRequest) => Promise<RpcExtensionUIResponse>) | undefined
   let onNotify: ((request: RpcNotifyRequest) => void) | undefined
-  const emit = (event: JsonAgentSessionEvent): void => onEvent?.(event)
+  const emitQueueUpdate = (): void => onEvent?.({ type: 'queue_update', steering: [...steering], followUp: [...followUp] })
+  /** Pi's `message_start` rule: the first queued entry with the user message's
+   * text leaves its queue, steering first. */
+  const emit = (event: JsonAgentSessionEvent): void => {
+    if (event.type === 'message_start' && 'role' in event.message && event.message.role === 'user') {
+      const text = messageText(event.message.content)
+      const queue = steering.includes(text) ? steering : followUp.includes(text) ? followUp : undefined
+      if (queue !== undefined) {
+        queue.splice(queue.indexOf(text), 1)
+        emitQueueUpdate()
+      }
+    }
+    onEvent?.(event)
+  }
   const notify = (request: RpcNotifyRequest): void => {
     if (onNotify === undefined) throw new Error('fake pi: no onNotify handler wired')
     onNotify(request)
@@ -311,11 +329,15 @@ export function makeFakePiClient(spec: FakePiSpec): FakePiClient {
           throw new PiRpcError('steer', `Extension command "/${extensionCommand.name}" cannot be queued.`)
         }
         steering.push(message)
+        emitQueueUpdate()
         spec.onSteer?.(emit)
         return { type: 'response', command: 'steer', success: true, data: { disposition: 'queued' } }
       }
-      case 'clear_queue':
-        return { type: 'response', command: 'clear_queue', success: true, data: { steering: steering.splice(0), followUp: [] } }
+      case 'clear_queue': {
+        const removed = { steering: steering.splice(0), followUp: followUp.splice(0) }
+        emitQueueUpdate()
+        return { type: 'response', command: 'clear_queue', success: true, data: removed }
+      }
       case 'abort':
         return { type: 'response', command: 'abort', success: true }
       default:
@@ -367,5 +389,17 @@ export function makeFakePiClient(spec: FakePiSpec): FakePiClient {
     },
     notify,
     steering,
+    followUp,
+    sendUserMessage: (text, deliverAs) => {
+      ;(deliverAs === 'steer' ? steering : followUp).push(text)
+      emitQueueUpdate()
+    },
   }
+}
+
+/** Pi's `contentText`: a string, or the text blocks joined. */
+function messageText(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content.map((block: { type?: unknown; text?: unknown }) => (block.type === 'text' && typeof block.text === 'string' ? block.text : '')).join('')
 }

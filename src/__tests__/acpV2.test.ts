@@ -874,7 +874,7 @@ describe('ACP v2 agent', () => {
     /** Pi lands its oldest steered message at a turn boundary. */
     const landSteer = (): void => {
       const { fake } = requireFixture()
-      const message = fake.steering.shift()
+      const message = fake.steering[0]
       if (message === undefined) throw new Error('acp v2 test: nothing is steered')
       storeAndReport(fake.emit, message)
     }
@@ -980,6 +980,92 @@ describe('ACP v2 agent', () => {
         'update:usage_update',
         'update:state_update:idle',
       ])
+    })
+
+    describe('beside messages an extension queues', () => {
+      const EXTENSION_NOTE = 'extension: lint found 2 issues'
+
+      it("answers a steered prompt at its own message, not at an extension's steer that lands first", async () => {
+        const sessionId = await openWithToolCall()
+        const opened = requireFixture()
+        const start = opened.frames.length
+
+        opened.fake.sendUserMessage(EXTENSION_NOTE, 'steer')
+        const id = opened.send(METHOD.prompt, { sessionId, prompt: textPrompt(FOLLOW_UP) })
+        await steersAcked(2)
+        finishTool()
+        landSteer()
+        await new Promise((resolve) => setImmediate(resolve))
+        expect(opened.frames.find(isResponseTo(id))).toBeUndefined()
+        landSteer()
+        endTurn('Done')
+        await opened.waitForFrame(isState('idle'))
+
+        expect(opened.frames.find(isResponseTo(id))?.['result']).toEqual({ messageId: 'entry-u3' })
+        expect(opened.frames.slice(start).filter(isUpdate('user_message')).map(updateOf)).toEqual([
+          { sessionUpdate: 'user_message', messageId: 'entry-u3', content: textPrompt(FOLLOW_UP) },
+        ])
+        expect(opened.fake.steering).toEqual([])
+      })
+
+      it("answers a steered prompt at its own message, not at an extension's follow-up Pi took up as it queued", async () => {
+        const sessionId = await openWithToolCall()
+        const opened = requireFixture()
+
+        opened.fake.sendUserMessage(EXTENSION_NOTE, 'followUp')
+        const id = opened.send(METHOD.prompt, { sessionId, prompt: textPrompt(FOLLOW_UP) })
+        await steersAcked(1)
+        finishTool()
+        storeAndReport(opened.fake.emit, EXTENSION_NOTE)
+        await new Promise((resolve) => setImmediate(resolve))
+        expect(opened.frames.find(isResponseTo(id))).toBeUndefined()
+        landSteer()
+        endTurn('Done')
+        await opened.waitForFrame(isState('idle'))
+
+        expect(opened.frames.find(isResponseTo(id))?.['result']).toEqual({ messageId: 'entry-u3' })
+        expect(opened.frames.filter(isUpdate('user_message'))).toHaveLength(2)
+      })
+
+      it("takes a steered prompt back from Pi's queue when the run ends after only an extension's steer landed", async () => {
+        const sessionId = await openWithToolCall()
+        const opened = requireFixture()
+
+        opened.fake.sendUserMessage(EXTENSION_NOTE, 'steer')
+        const id = opened.send(METHOD.prompt, { sessionId, prompt: textPrompt(FOLLOW_UP) })
+        await steersAcked(2)
+        finishTool()
+        landSteer()
+        endTurn('Done')
+        await opened.waitForFrame(isState('idle'))
+        expect(opened.fake.steering).toEqual([])
+        await vi.waitFor(() => expect(opened.fake.calls.filter((call) => call['type'] === 'prompt')).toHaveLength(2))
+        endTurn('Checked')
+        await vi.waitFor(() => expect(opened.frames.filter(isState('idle'))).toHaveLength(2))
+
+        expect(callTypes()).toContain('clear_queue')
+        expect(opened.fake.calls.filter((call) => call['type'] === 'prompt').map((call) => call['message'])).toEqual(['hi', FOLLOW_UP])
+        expect(opened.frames.find(isResponseTo(id))?.['result']).toEqual({ messageId: 'entry-u3' })
+      })
+
+      it("answers a steered prompt -32800 once when session/cancel clears it with an extension's steer", async () => {
+        const sessionId = await openWithToolCall()
+        const opened = requireFixture()
+
+        opened.fake.sendUserMessage(EXTENSION_NOTE, 'steer')
+        const steered = opened.send(METHOD.prompt, { sessionId, prompt: textPrompt(FOLLOW_UP) })
+        await steersAcked(2)
+        await opened.notify(METHOD.cancel, { sessionId })
+        const response = await opened.waitForFrame(isResponseTo(steered))
+        opened.fake.emit(settled(true))
+        await opened.waitForFrame(isState('idle'))
+        await new Promise((resolve) => setImmediate(resolve))
+
+        expect(response['error']).toMatchObject(CANCELLED)
+        expect(opened.frames.filter(isResponseTo(steered))).toHaveLength(1)
+        expect(opened.fake.steering).toEqual([])
+        expect(opened.fake.calls.filter((call) => call['type'] === 'prompt')).toHaveLength(1)
+      })
     })
 
     it('holds a built-in command and every prompt after it, then runs each as its own run in order', async () => {

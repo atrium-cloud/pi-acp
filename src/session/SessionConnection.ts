@@ -55,6 +55,7 @@ import { type AnnouncedToolCall, type TurnEventSink, TurnHandler } from '../turn
 import { type BuiltinCommand, BuiltinCommandRun, formatSessionInfo, parseBuiltinCommand } from './builtinCommands.js'
 import { type ReplayIds, replayUpdates } from './replay.js'
 import { branchPromptKeys, branchUserEntryIds, branchUserEntryMatcher } from './sessionDirectory.js'
+import { SteerLedger } from './steerLedger.js'
 import { deriveTitle } from './title.js'
 import { uuidv7 } from './uuidv7.js'
 
@@ -133,9 +134,15 @@ export interface PromptOutcome {
 const CANCELLED_OUTCOME: PromptOutcome = { stopReason: 'cancelled', usage: undefined }
 
 /** How a prompt entered the session: `stored` as a user entry in Pi's tree, or
- * `unstored` when a built-in or an extension command consumed it without one.
- * The hook that receives it runs inline like `onUpdate`, so it must not throw. */
+ * `unstored` when a built-in or an extension command consumed it without one. */
 export type PromptInsertion = 'stored' | 'unstored'
+
+/** Whoever sent a `steer`; the connection only hands it back. */
+export type SteerOwner = object
+
+/** Runs inline like `onUpdate`, so it must not throw. `steer` names the steer
+ * whose queued message a stored user message is. */
+export type UserMessageHook = (insertion: PromptInsertion, steer: SteerOwner | undefined) => void
 
 /** Persistent per-session object, created at `session/new` and living until the
  * client closes it or the connection ends. It owns the single exhaustive router
@@ -203,6 +210,7 @@ export class SessionConnection {
   private pendingNotices: SessionUpdate[] = []
   /** The user message Pi reported last, as Pi stores it. */
   private lastReportedUserMessage: unknown = undefined
+  private readonly steerLedger = new SteerLedger<SteerOwner>()
 
   constructor(init: {
     sink: ClientSink
@@ -234,6 +242,7 @@ export class SessionConnection {
     this.sessionName = state.sessionName
     this.needsTitle = isUnnamed(state.sessionName)
     this.sessionFile = state.sessionFile
+    this.steerLedger.reset()
   }
 
   /** Stops the subprocess once the session has been idle `ms`; the next prompt,
@@ -411,9 +420,18 @@ export class SessionConnection {
       case 'thinking_level_changed':
         this.handleThinkingLevelChanged(event)
         return
+      case 'queue_update':
+        if (this.steerLedger.update(event.steering, event.followUp) === 'unexplained') {
+          console.error(`[${AGENT_NAME}] [${this.sessionId}] steer ledger: no append, landing or clear explains Pi's queue update; its ACP steers are taken as lost`)
+        }
+        return
       // Deliberately ignored.
       case 'entry_appended':
-      case 'queue_update':
+        return
+      case 'message_start':
+        // Pi takes a queued message off its queue just before this frame.
+        if ('role' in event.message && event.message.role === 'user') this.steerLedger.userMessageStarted()
+        this.activeTurn?.handleEvent(event)
         return
       // Turn-scoped arms forwarded to the active turn (§2 batch C).
       case 'agent_start':
@@ -421,7 +439,6 @@ export class SessionConnection {
       case 'agent_settled':
       case 'turn_start':
       case 'turn_end':
-      case 'message_start':
       case 'message_update':
       case 'message_end':
       case 'tool_execution_start':
@@ -490,7 +507,7 @@ export class SessionConnection {
   async runPrompt(
     prompt: FlattenedPrompt,
     signal: AbortSignal,
-    onUserMessage?: (insertion: PromptInsertion) => void,
+    onUserMessage?: UserMessageHook,
   ): Promise<PromptOutcome> {
     return await this.whileBusy(async () => {
       if (this.dormant && (signal.aborted || !(await this.awaitWake(signal)))) return CANCELLED_OUTCOME
@@ -506,7 +523,7 @@ export class SessionConnection {
   private async runLivePrompt(
     prompt: FlattenedPrompt,
     signal: AbortSignal,
-    onUserMessage: ((insertion: PromptInsertion) => void) | undefined,
+    onUserMessage: UserMessageHook | undefined,
   ): Promise<PromptOutcome> {
     const client = this.liveClient()
     if (this.activeTurn !== null) {
@@ -530,7 +547,7 @@ export class SessionConnection {
       onUpdate: (update) => this.track(update),
       onUserMessage: (message) => {
         this.lastReportedUserMessage = message
-        onUserMessage?.('stored')
+        onUserMessage?.('stored', this.steerLedger.takeLanded())
       },
     })
     this.activeTurn = turn
@@ -549,7 +566,7 @@ export class SessionConnection {
           { timeoutMs: PROMPT_ACK_TIMEOUT_MS },
         )
         // Before `acknowledge`, which settles a handled turn at once.
-        if (ack.data.disposition === 'handled') onUserMessage?.('unstored')
+        if (ack.data.disposition === 'handled') onUserMessage?.('unstored', undefined)
         turn.acknowledge(ack.data.disposition)
       } catch (ackFailure) {
         // A close during preflight rejects the in-flight ack through the
@@ -587,14 +604,14 @@ export class SessionConnection {
     client: PiClientLike,
     command: BuiltinCommand,
     signal: AbortSignal,
-    onUserMessage: ((insertion: PromptInsertion) => void) | undefined,
+    onUserMessage: UserMessageHook | undefined,
   ): Promise<PromptOutcome> {
     const run = new BuiltinCommandRun()
     this.activeTurn = run
     const onAbort = (): void => this.cancel()
     signal.addEventListener('abort', onAbort, { once: true })
     try {
-      onUserMessage?.('unstored')
+      onUserMessage?.('unstored', undefined)
       run.track(this.executeBuiltinCommand(client, command, run))
       const stopReason = await run.settled
       return { stopReason, usage: run.usage }
@@ -861,26 +878,34 @@ export class SessionConnection {
   }
 
   /** `cancel`, with Pi's queue emptied first: `abort` alone still inserts a
-   * queued steer. Resolves with the steering messages Pi removed. */
-  cancelClearingQueue(): Promise<readonly string[]> {
+   * queued steer. Resolves with the steers Pi removed. */
+  cancelClearingQueue(): Promise<SteerOwner[]> {
     const cleared = this.clearQueue()
     this.cancel()
     return cleared
   }
 
   /** Queues a prompt into the running turn with Pi's `steer`; Pi reports it as a
-   * user message at a later turn boundary. Rejects with a `PiRpcError` when Pi
-   * refuses it, as it does an extension command. */
-  async steer(prompt: FlattenedPrompt): Promise<SteerDisposition> {
-    const response = await this.liveClient().request({ type: 'steer', message: prompt.message, images: prompt.images })
-    return response.data.disposition
+   * user message at a later turn boundary, handing `owner` to that report's hook.
+   * Rejects with a `PiRpcError` when Pi refuses it, as it does an extension command. */
+  async steer(prompt: FlattenedPrompt, owner: SteerOwner): Promise<SteerDisposition> {
+    const client = this.liveClient()
+    this.steerLedger.send(owner, prompt.message)
+    try {
+      const response = await client.request({ type: 'steer', message: prompt.message, images: prompt.images })
+      this.steerLedger.acked(owner, response.data.disposition)
+      return response.data.disposition
+    } catch (error) {
+      this.steerLedger.failed(owner)
+      throw error
+    }
   }
 
-  /** Empties Pi's steering and follow-up queues; resolves with the steering
-   * messages removed. The command is written before this returns. */
-  async clearQueue(): Promise<readonly string[]> {
+  /** Empties Pi's steering and follow-up queues; resolves with the steers it
+   * removed. The command is written before this returns. */
+  async clearQueue(): Promise<SteerOwner[]> {
     const response = await this.liveClient().request({ type: 'clear_queue' })
-    return response.data.steering
+    return this.steerLedger.cleared(response.data.steering, response.data.followUp)
   }
 
   private requestAbort(): void {
@@ -895,6 +920,7 @@ export class SessionConnection {
       return
     }
     if (this.exitError === null) this.exitError = error
+    this.steerLedger.reset()
     this.activeTurn?.fail(error)
   }
 
@@ -907,6 +933,7 @@ export class SessionConnection {
     this.clearIdleTimer()
     this.cancel()
     this.activeTurn?.abandon()
+    this.steerLedger.reset()
     await this.settleIdleWork()
     await this.piClient?.stop()
   }
@@ -971,6 +998,7 @@ export class SessionConnection {
     this.clearIdleTimer()
     this.dormant = true
     this.piClient = null
+    this.steerLedger.reset()
     this.teardown = client.stop().catch((error: unknown) => {
       console.error(idleTeardownLogLine(this.sessionId, `failed to stop the idle Pi subprocess: ${asMessage(error)}`))
     })
