@@ -565,18 +565,20 @@ export class PiAcpV2Agent {
     }
   }
 
-  /** Takes back the steered prompts Pi still queues after the run, which would
-   * land in the next one. Pi reports a steered message before it answers a later
-   * command, so one neither reported nor removed is lost. */
+  /** Takes back the steered prompts Pi still queues after the run, or all of them
+   * once a teardown stopped the subprocess with its queue. Pi reports a steered
+   * message before it answers a later command, so one neither reported nor removed is lost. */
   private async reclaimLeftSteers(sessionId: string, session: SessionPrompts, run: Run): Promise<void> {
     try {
-      reclaim(session, (await run.connection.clearQueue()).length)
+      reclaim(session, run.connection.isDormant ? session.steered.length : (await run.connection.clearQueue()).length)
     } catch (error) {
       console.error(lifecycleLogLine(sessionId, `failed to clear Pi's queue after the run: ${asMessage(error)}`))
     }
     for (const steered of session.steered.splice(0)) {
       steered.pending.refuse(
-        new acpV2.RequestError(JSONRPC_INTERNAL_ERROR, `${PROMPT_METHOD}: the steered prompt was neither inserted nor taken back from Pi's queue`),
+        steered.covered
+          ? cancelledBeforeInsertion()
+          : new acpV2.RequestError(JSONRPC_INTERNAL_ERROR, `${PROMPT_METHOD}: the steered prompt was neither inserted nor taken back from Pi's queue`),
       )
     }
   }

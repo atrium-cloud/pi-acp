@@ -6,6 +6,7 @@ import {
   AGENT_TITLE,
   AGENT_VERSION,
   ENV_MCP_SERVERS,
+  LAUNCH_ENV_METHOD,
   MCP_EXPOSURE,
   PROMPT_KEY_COMMAND,
   PROMPT_KEY_ENTRY_TYPE,
@@ -767,6 +768,53 @@ describe('ACP v2 agent', () => {
       ])
     })
 
+    it('holds a permission request until after a resume that begins while its requires_action goes out', async () => {
+      let entriesReads = 0
+      let releaseHistory = (): void => undefined
+      const historyHeld = new Promise<void>((resolve) => {
+        releaseHistory = resolve
+      })
+      const opened = await createAcpV2TestFixture({
+        messages: [USER_ENTRY.message],
+        entries: [USER_ENTRY],
+        onPrompt: startTurn,
+        onEntries: () => (entriesReads++ === 0 ? Promise.resolve() : historyHeld),
+      })
+      fixture = opened
+      opened.answerRequests(() => ({ outcome: { outcome: 'selected', optionId: 'allow_once' } }))
+      const sessionId = await opened.newSession()
+      await opened.request(METHOD.prompt, { sessionId, prompt: PROMPT })
+      const sendState = V2ClientSink.prototype.sendState
+      vi.spyOn(V2ClientSink.prototype, 'sendState').mockImplementation(async function (this: V2ClientSink, id, state) {
+        const sent = sendState.call(this, id, state)
+        if (state.state === 'requires_action') {
+          opened.send(METHOD.resume, { sessionId, cwd: opened.cwd, replayFrom: REPLAY_FROM_START })
+          await vi.waitFor(() => expect(entriesReads).toBe(2))
+        }
+        await sent
+      })
+      const start = opened.frames.length
+
+      opened.fake.emit(toolStart('tc1', 'bash', { command: 'ls' }))
+      const gate = opened.fake.requestUi(sentinelSelect('tc1', 'bash'))
+      await vi.waitFor(() => expect(entriesReads).toBe(2))
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(opened.kinds(start)).not.toContain('request:session/request_permission')
+      releaseHistory()
+      await expect(gate).resolves.toMatchObject({ value: 'allow_once' })
+      await vi.waitFor(() => expect(opened.kinds(start)).toContain('update:state_update:running'))
+
+      expect(withoutAnnouncement(opened.kinds(start)).filter((kind) => kind !== 'response:session/resume')).toEqual([
+        'update:tool_call_update',
+        'update:state_update:requires_action',
+        'update:user_message',
+        'update:replay_complete',
+        'update:state_update:requires_action',
+        'request:session/request_permission',
+        'update:state_update:running',
+      ])
+    })
+
     it('answers a resume whose history read fails with an error and no replay_complete, then lets held output out', async () => {
       let entriesReads = 0
       let failHistory = (_error: Error): void => undefined
@@ -1025,6 +1073,39 @@ describe('ACP v2 agent', () => {
         'update:usage_update',
         'update:state_update:idle',
       ])
+    })
+
+    it('runs a steered prompt next on a relaunched Pi when a launch env request stops the subprocess as the turn ends', async () => {
+      const sessionId = await openWithToolCall()
+      const opened = requireFixture()
+
+      const id = opened.send(METHOD.prompt, { sessionId, prompt: textPrompt(FOLLOW_UP) })
+      await steersAcked(1)
+      await opened.request(LAUNCH_ENV_METHOD, { env: {}, unset: ['DEEPSEEK_API_KEY'], hideProviders: [] })
+      finishTool()
+      endTurn('Done')
+      await vi.waitFor(() => expect(opened.fake.calls.filter((call) => call['type'] === 'prompt')).toHaveLength(2))
+      endTurn('Checked')
+      await vi.waitFor(() => expect(opened.frames.filter(isState('idle'))).toHaveLength(2))
+
+      expect(opened.fake.spawns).toHaveLength(2)
+      expect(callTypes()).not.toContain('clear_queue')
+      expect(opened.frames.find(isResponseTo(id))?.['result']).toEqual({ messageId: 'entry-u2' })
+    })
+
+    it("answers -32800 to a cancelled steered prompt that no clear of Pi's queue accounts for", async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const sessionId = await openWithToolCall({ failOn: 'clear_queue' })
+      const opened = requireFixture()
+
+      const steered = opened.send(METHOD.prompt, { sessionId, prompt: textPrompt(FOLLOW_UP) })
+      await steersAcked(1)
+      await opened.notify(METHOD.cancel, { sessionId })
+      await vi.waitFor(() => expect(callTypes()).toContain('abort'))
+      opened.fake.emit(settled(true))
+
+      expect((await opened.waitForFrame(isResponseTo(steered)))['error']).toMatchObject(CANCELLED)
+      await opened.waitForFrame(isState('idle'))
     })
 
     it('cancels a steered and a held prompt with -32800, clearing Pi\'s queue just ahead of the abort', async () => {

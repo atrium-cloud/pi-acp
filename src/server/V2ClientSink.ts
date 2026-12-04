@@ -127,10 +127,13 @@ export class V2ClientSink implements ClientSink {
     else cancellationSignal.addEventListener('abort', forwardAbort, { once: true })
     try {
       // A turn's requests, like its updates, wait for its user message and for
-      // a resume's replay.
-      await untilSendable(channel)
-      permission.controller.signal.throwIfAborted()
-      if (channel.state === 'running') await this.sendState(sessionId, { state: 'requires_action' })
+      // a resume's replay, which can begin while `requires_action` goes out.
+      for (;;) {
+        await untilSendable(channel)
+        permission.controller.signal.throwIfAborted()
+        if (channel.state !== 'running') break
+        await this.sendState(sessionId, { state: 'requires_action' })
+      }
       const response = await this.client.request(acpV2.methods.client.session.requestPermission, request, {
         cancellationSignal: permission.controller.signal,
         stopWaitingOnCancel: true,

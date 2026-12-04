@@ -573,6 +573,26 @@ describe('prompt keys and user message entry ids', () => {
     fake.emit({ type: 'agent_settled', aborted: false } as never)
     await turn
   })
+
+  it('names no entry when the read predates the reported message, rather than the last user entry', async () => {
+    let failure: Promise<unknown> | undefined
+    const { fake, connection } = await connect({
+      ...baseSpec((emit) => {
+        emit({ type: 'agent_start' } as never)
+        emit({ type: 'message_end', message: { role: 'user', content: 'hi', timestamp: 2 } } as never)
+      }),
+      entries: [userAt('u1', null, 'hi', 1), assistantEntry('a1', 'u1')],
+    })
+
+    const turn = connection.runPrompt(HELLO, new AbortController().signal, () => {
+      failure ??= connection.reportedUserEntryId().catch((error: unknown) => error)
+    })
+    await vi.waitFor(() => expect(failure).toBeDefined())
+    expect(await failure).toMatchObject({ message: "user entry id read: no single entry on Pi's branch stores the user message Pi reported last" })
+    fake.emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop' } } as never)
+    fake.emit({ type: 'agent_settled', aborted: false } as never)
+    await turn
+  })
 })
 
 describe('session/prompt over the wire', () => {

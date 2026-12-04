@@ -201,8 +201,6 @@ export class SessionConnection {
    * before then waits in `pendingNotices`, since the client could not route it. */
   private announced = false
   private pendingNotices: SessionUpdate[] = []
-  /** User messages Pi has reported on this session, across turns and subprocesses. */
-  private userMessagesReported = 0
   /** The user message Pi reported last, as Pi stores it. */
   private lastReportedUserMessage: unknown = undefined
 
@@ -252,6 +250,11 @@ export class SessionConnection {
 
   get dead(): Error | null {
     return this.exitError
+  }
+
+  /** True from a teardown until a wake: Pi's queues went with the stopped subprocess. */
+  get isDormant(): boolean {
+    return this.dormant
   }
 
   get availableCommands(): AvailableCommand[] {
@@ -526,7 +529,6 @@ export class SessionConnection {
       mintMessageId: this.chunkMessageIds ? uuidv7 : undefined,
       onUpdate: (update) => this.track(update),
       onUserMessage: (message) => {
-        this.userMessagesReported++
         this.lastReportedUserMessage = message
         onUserMessage?.('stored')
       },
@@ -714,18 +716,15 @@ export class SessionConnection {
     return entryId
   }
 
-  /** The id of the entry storing exactly the user message Pi reported last as of
-   * this call. When none or several do, the read holds every message reported
-   * before it returns, and those reported since the call are counted off the end. */
+  /** The id of the one entry on Pi's branch storing exactly the user message Pi
+   * reported last as of this call. */
   async reportedUserEntryId(): Promise<string> {
-    const reportedAtCall = this.userMessagesReported
     const message = this.lastReportedUserMessage
     const tree = (await this.requireClient().request({ type: 'get_entries' })).data
-    const matched = branchUserEntryMatcher(tree.entries, tree.leafId)(message)
-    if (matched !== undefined) return matched
-    const reportedSince = this.userMessagesReported - reportedAtCall
-    const entryId = branchUserEntryIds(tree.entries, tree.leafId).at(-1 - reportedSince)
-    if (entryId === undefined) throw new Error(`the session tree holds no user message entry ${reportedSince} before its last`)
+    const entryId = branchUserEntryMatcher(tree.entries, tree.leafId)(message)
+    if (entryId === undefined) {
+      throw new Error("user entry id read: no single entry on Pi's branch stores the user message Pi reported last")
+    }
     return entryId
   }
 
