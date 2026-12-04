@@ -316,7 +316,8 @@ describe('prompt cursors', () => {
 
     expect(second.stopReason).toBe('cancelled')
     expect(cursorUpdates(notify)).toEqual([])
-    expect(fake.calls.map((call) => call['type'])).not.toContain('get_entries')
+    // The one lookup is the first prompt's.
+    expect(fake.calls.filter((call) => call['type'] === 'get_entries')).toHaveLength(1)
   })
 
   it('withholds the cursor of a prompt that follows one cancelled before any output', async () => {
@@ -353,8 +354,9 @@ describe('prompt cursors', () => {
 
     expect(second).toEqual({ stopReason: 'end_turn', usage: DEFAULT_TURN_USAGE })
     expect(cursorUpdates(notify)).toEqual([])
-    expect(errorLog).toHaveBeenCalledTimes(1)
-    expect(String(errorLog.mock.calls[0]?.[0])).toMatch(/failed to announce the prompt's cursor: fake pi: get_entries failed/)
+    // One line per prompt, since each lookup failed.
+    expect(errorLog).toHaveBeenCalledTimes(2)
+    expect(String(errorLog.mock.calls[1]?.[0])).toMatch(/failed to resolve the prompt's cursor: fake pi: get_entries failed/)
   })
 })
 

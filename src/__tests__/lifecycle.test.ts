@@ -724,6 +724,41 @@ describe('session/fork', () => {
     await expect(server.closeSession({ params: { sessionId: response.sessionId } })).resolves.toEqual({})
   })
 
+  it('returns the cursor id before the prompt just stored on its response, and forks at it', async () => {
+    // The client holds nothing of the earlier turn, so no cursor_update can anchor.
+    const storedTree = [FIRST_PROMPT, FIRST_ANSWER, treeMessage('u2', 'a1', 'user', 'in flight')]
+    const parentPath = writeSession(CWD, SESSION_ID, storedTree)
+    const spec = makeSpec({
+      sessionIdFromSessionFile: true,
+      entries: storedTree,
+      onPrompt: (emit) => {
+        emit({ type: 'agent_start' } as never)
+        reportPrompt(emit)
+        emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop' } } as never)
+        emit({ type: 'agent_settled', aborted: false } as never)
+      },
+    })
+    const { fake, server, sink } = makeServer({ ...spec, state: { ...spec.state, sessionFile: parentPath } })
+    server.initialize(CURSORS_INIT_REQUEST)
+    await startSession(server, sink)
+
+    const response = await server.prompt({ params: { sessionId: SESSION_ID, prompt: HELLO_PROMPT }, signal: new AbortController().signal, sink })
+    expect(response._meta).toEqual({ acpStack: { promptCursorId: `${CURSOR_ID_PREFIX}u2` } })
+
+    await forkAt(server, sink, `${CURSOR_ID_PREFIX}u2`)
+    expect(readEntries(forkSpawn(fake, 1).path).slice(1)).toEqual([FIRST_PROMPT, FIRST_ANSWER])
+  })
+
+  it('forks a cursor fork again at a prompt its parent announced', async () => {
+    writeSession(CWD, SESSION_ID, [...PARENT_TREE, treeMessage('u4', 'a3', 'user', 'fourth'), treeMessage('a4', 'u4', 'assistant', 'answer four')])
+    const { fake, server, sink } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
+
+    const child = await forkAt(server, sink, `${CURSOR_ID_PREFIX}u4`)
+    await server.forkSession({ params: { sessionId: child.sessionId, cwd: CWD, cursorId: `${CURSOR_ID_PREFIX}u3` }, sink })
+
+    expect(readEntries(forkSpawn(fake, 1).path).slice(1)).toEqual([FIRST_PROMPT, FIRST_ANSWER])
+  })
+
   it.each([
     ['names no entry', `${CURSOR_ID_PREFIX}absent`],
     ['lacks the cursor prefix', 'u3'],

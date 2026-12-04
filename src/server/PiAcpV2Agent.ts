@@ -8,8 +8,8 @@ import {
   JSONRPC_INVALID_PARAMS,
   JSONRPC_RESOURCE_NOT_FOUND,
   LAUNCH_ENV_METHOD,
+  META_KEY_ACP_STACK_NAMESPACE,
   META_KEY_LAUNCH_ENV,
-  META_KEY_LAUNCH_ENV_NAMESPACE,
 } from '../constants.js'
 import { PiRpcError } from '../pi/errors.js'
 import type { SteerDisposition } from '../pi/types.js'
@@ -177,7 +177,7 @@ export class PiAcpV2Agent {
       capabilities: {
         // Text and resource links are baseline; audio is not supported.
         session: { prompt: { image: {}, embeddedContext: {} }, mcp: MCP_CAPABILITIES, delete: {} },
-        _meta: { [META_KEY_LAUNCH_ENV_NAMESPACE]: { [META_KEY_LAUNCH_ENV]: {} } },
+        _meta: { [META_KEY_ACP_STACK_NAMESPACE]: { [META_KEY_LAUNCH_ENV]: {} } },
       },
     }
   }

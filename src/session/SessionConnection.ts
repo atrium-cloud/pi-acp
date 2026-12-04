@@ -53,7 +53,7 @@ import { asMessage } from '../server/errors.js'
 import { buildConfigOptions, type ModelChoice, resolveModelSelection, toModelChoices } from '../turn/configOptions.js'
 import { configOptionUpdate, sessionInfoUpdate, toolKind, toolTitle, turnUsage, usageUpdate } from '../turn/mappers.js'
 import type { FlattenedPrompt } from '../turn/promptContent.js'
-import { type CursorEntity, cursorEntityOf, forkCursorUpdate } from '../turn/cursors.js'
+import { type CursorEntity, cursorEntityOf, cursorIdForEntry, forkCursorUpdate } from '../turn/cursors.js'
 import { type AnnouncedToolCall, type TurnEventSink, TurnHandler } from '../turn/TurnHandler.js'
 import { type BuiltinCommand, BuiltinCommandRun, formatSessionInfo, parseBuiltinCommand } from './builtinCommands.js'
 import { type ReplayIds, replayUpdates } from './replay.js'
@@ -142,6 +142,8 @@ interface WakeWaiter {
 export interface PromptOutcome {
   readonly stopReason: StopReason
   readonly usage: Usage | undefined
+  /** The cursor before this prompt, once Pi stored it, for a client that handles cursors. */
+  readonly promptCursorId?: string
 }
 
 const CANCELLED_OUTCOME: PromptOutcome = { stopReason: 'cancelled', usage: undefined }
@@ -608,10 +610,11 @@ export class SessionConnection {
       const usage = await this.reportEndOfTurnUsage(client, await before)
       // Only a reported user message is in Pi's tree; before that report the last
       // user entry is the previous prompt's.
-      if (turn.reportedUserMessage && entityBeforePrompt !== undefined) {
-        await this.announcePromptCursor(entityBeforePrompt)
-      }
-      return { stopReason: reason, usage }
+      const entryId = turn.reportedUserMessage ? await this.promptEntryId() : undefined
+      if (entryId === undefined) return { stopReason: reason, usage }
+      // v1 never reports a prompt to its sender, hence the anchor after the entity before it.
+      if (entityBeforePrompt !== undefined) this.emit(forkCursorUpdate(entryId, entityBeforePrompt, 'after'))
+      return { stopReason: reason, usage, promptCursorId: cursorIdForEntry(entryId) }
     } finally {
       signal.removeEventListener('abort', onAbort)
       this.activeTurn = null
@@ -735,17 +738,17 @@ export class SessionConnection {
     }
   }
 
-  /** Announces the fork cursor before the prompt this turn just ran. Called once
-   * Pi has reported the turn's user message, which it appends before the report
-   * reaches stdout, so the prompt is the last user message on the branch. v1
-   * never reports a prompt to its sender, hence the anchor after `entity`. A
-   * failure costs the cursor until the next replay, never the turn. */
-  private async announcePromptCursor(entity: CursorEntity): Promise<void> {
-    if (!this.clientSupportsCursors || this.sessionFile === undefined) return
+  /** The Pi entry id of the prompt this turn just ran, for a client that handles
+   * cursors. Called once Pi has reported the turn's user message, which it
+   * appends before the report reaches stdout, so the prompt is the last user
+   * message on the branch. A failure costs the cursor, never the turn. */
+  private async promptEntryId(): Promise<string | undefined> {
+    if (!this.clientSupportsCursors || this.sessionFile === undefined) return undefined
     try {
-      this.emit(forkCursorUpdate(await this.lastUserEntryId(), entity, 'after'))
+      return await this.lastUserEntryId()
     } catch (error) {
-      console.error(`[${AGENT_NAME}] [${this.sessionId}] failed to announce the prompt's cursor: ${asMessage(error)}`)
+      console.error(`[${AGENT_NAME}] [${this.sessionId}] failed to resolve the prompt's cursor: ${asMessage(error)}`)
+      return undefined
     }
   }
 

@@ -339,23 +339,29 @@ describeE2E('pi live session lifecycle', () => {
   )
 
   it(
-    'forks a parent at the cursor announced for an earlier prompt',
+    'forks a parent at the cursor ids its prompt responses carry, the first prompt included',
     async () => {
       const agent = live()
       const parentId = await openPinnedSession(agent)
 
-      // The first prompt follows nothing the client holds, so it has no cursor.
-      expect((await promptOn(parentId, CUT_PROMPT_FIRST)).stopReason).toBe('end_turn')
+      // The first prompt follows nothing the client holds, so only its response carries its cursor.
+      const first = await promptOn(parentId, CUT_PROMPT_FIRST)
+      expect(first.stopReason).toBe('end_turn')
       expect(cursorUpdates(agent, parentId)).toEqual([])
+      const parentPath = sessionFilePath(agent.sessionDir, parentId)
+      const firstCursorId = cursorIdForEntry(entryId(storedEntries(parentPath).find(isUserMessageEntry), parentPath))
+      expect(first._meta).toEqual({ acpStack: { promptCursorId: firstCursorId } })
 
       // The second is announced after the first turn's last entity.
-      expect((await promptOn(parentId, CUT_PROMPT_SECOND)).stopReason).toBe('end_turn')
+      const second = await promptOn(parentId, CUT_PROMPT_SECOND)
+      expect(second.stopReason).toBe('end_turn')
       await agent.waitForUpdate(parentId, (update) => update.sessionUpdate === 'cursor_update', E2E_TURN_TIMEOUT_MS)
       const [cursor, ...others] = cursorUpdates(agent, parentId)
       expect(others).toEqual([])
       expect(cursor?.capabilities).toEqual({ fork: {} })
       expect(cursor?.anchor).toMatchObject({ position: 'after' })
       if (cursor === undefined) throw new Error('e2e: the second prompt announced no cursor')
+      expect(second._meta).toEqual({ acpStack: { promptCursorId: cursor.cursorId } })
 
       const forked = await agent.agent.request(acp.methods.agent.session.fork, {
         sessionId: parentId,
@@ -367,7 +373,6 @@ describeE2E('pi live session lifecycle', () => {
 
       // The cut is exclusive, so the fork's file ends on the entry before the
       // second prompt; that entry is what Pi adopts as the fork's leaf.
-      const parentPath = sessionFilePath(agent.sessionDir, parentId)
       const cutLeafId = entryId(entryBeforeSecondUserMessage(parentPath), parentPath)
       const forkPath = sessionFilePath(agent.sessionDir, forked.sessionId)
       const cutEntries = storedEntries(forkPath)
@@ -390,6 +395,19 @@ describeE2E('pi live session lifecycle', () => {
       expect(cursorUpdates(agent, forked.sessionId).map((update) => update.anchor)).toEqual([
         { type: 'user_message', messageId: replayedUserMessageId, position: 'before' },
       ])
+
+      // A fork before the first prompt holds no conversation.
+      const beforeFirst = await agent.agent.request(acp.methods.agent.session.fork, {
+        sessionId: parentId,
+        cwd: agent.workspace,
+        cursorId: firstCursorId,
+      })
+      await agent.agent.request(acp.methods.agent.session.load, {
+        sessionId: beforeFirst.sessionId,
+        cwd: agent.workspace,
+        mcpServers: [],
+      })
+      expect(agent.sessionUpdates(beforeFirst.sessionId).filter((update) => update.sessionUpdate === 'user_message_chunk')).toEqual([])
 
       // Both sessions stay live, and the parent keeps the turn the fork dropped.
       expect((await promptOn(forked.sessionId, CUT_PROMPT_THIRD)).stopReason).toBe('end_turn')

@@ -41,8 +41,9 @@ import {
   LAUNCH_ENV_METHOD,
   LAUNCH_ENV_NAME_PATTERN,
   LAUNCH_ENV_VALUE_PATTERN,
+  META_KEY_ACP_STACK_NAMESPACE,
   META_KEY_LAUNCH_ENV,
-  META_KEY_LAUNCH_ENV_NAMESPACE,
+  META_KEY_PROMPT_CURSOR_ID,
   parseManualSessionTitles,
   parseProviderModels,
   PROTOCOL_VERSION,
@@ -272,7 +273,7 @@ export class PiAcpServer {
           close: {},
           delete: {},
         },
-        _meta: { [META_KEY_LAUNCH_ENV_NAMESPACE]: { [META_KEY_LAUNCH_ENV]: {} } },
+        _meta: { [META_KEY_ACP_STACK_NAMESPACE]: { [META_KEY_LAUNCH_ENV]: {} } },
       },
     }
   }
@@ -448,8 +449,14 @@ export class PiAcpServer {
     // Before the flatten, so an unknown session is refused ahead of its content.
     this.registeredSession(sessionId)
     const prompt = flattenPromptContent(context.params.prompt)
-    const { stopReason, usage } = await this.promptSession({ sessionId, prompt, signal: context.signal, sink: context.sink })
-    return { stopReason, ...(usage === undefined ? {} : { usage }) }
+    const { stopReason, usage, promptCursorId } = await this.promptSession({ sessionId, prompt, signal: context.signal, sink: context.sink })
+    return {
+      stopReason,
+      ...(usage === undefined ? {} : { usage }),
+      ...(promptCursorId === undefined
+        ? {}
+        : { _meta: { [META_KEY_ACP_STACK_NAMESPACE]: { [META_KEY_PROMPT_CURSOR_ID]: promptCursorId } } }),
+    }
   }
 
   /** Runs one prompt on a registered session, whatever protocol carried it. */

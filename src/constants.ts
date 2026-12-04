@@ -373,13 +373,17 @@ export const SESSION_INFO_LOAD_CONCURRENCY = 10
 
 /** A cursor id is this prefix plus the Pi entry id of the user message it lies before. */
 export const CURSOR_ID_PREFIX = 'before:'
+/** The cursor id before the prompt a `session/prompt` ran, returned as
+ * `_meta.acpStack.promptCursorId` on its response. */
+export const META_KEY_PROMPT_CURSOR_ID = 'promptCursorId'
 
 // ── Launch env (extension request) ────────────────────────────────────────────
 //
 // A parent process replaces the provider env every later Pi launch takes, without
 // restarting the adapter. Advertised as `agentCapabilities._meta.acpStack.launchEnv`.
 
-export const META_KEY_LAUNCH_ENV_NAMESPACE = 'acpStack'
+/** The `_meta` namespace of every acp-stack extension field. */
+export const META_KEY_ACP_STACK_NAMESPACE = 'acpStack'
 export const META_KEY_LAUNCH_ENV = 'launchEnv'
 export const LAUNCH_ENV_METHOD = '_acpStack/launch_env'
 // Node's spawn refuses a NUL byte with an error that quotes the value, so a name
