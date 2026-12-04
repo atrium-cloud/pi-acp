@@ -40,7 +40,7 @@
 ## Known limits
 
 - No fs proxying or ACP terminal methods: Pi does its own file IO and command execution in-process.
-- No steering: ACP v1 has no steering method; Pi's `steer` / `follow_up` stay typed but unused until an ACP surface exists.
+- Steering is served on ACP v2 only, through Pi's `steer`. ACP v1 has no steering method, so a v1 prompt sent during a turn is refused. Pi's `follow_up` stays typed and unused.
 - Adapter shutdown is driven by stdin EOF / connection close; ACP v1 defines no `exit` notification, so a client that expects process death before closing stdin gets it only when it closes the pipe.
 - The stdio transport has passed end-to-end against the ACP SDK client driving `dist/index.js` (the live e2e tier under Delivered); no editor client has been exercised yet.
 - An extension command whose handler calls `ctx.newSession`, `ctx.switchSession` or `ctx.fork` replaces the session inside the Pi subprocess, so the adapter's `sessionId` silently stops matching the session Pi is now running. `ctx.navigateTree` keeps the session but moves it to another branch, which the adapter does not report. Nothing on the wire reports it, and a command's metadata says nothing about what its handler does, so there is nothing to filter on.
@@ -70,16 +70,30 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - An `idempotencyKey` is stored with its message as a custom session entry, written by a pi-acp-owned Pi extension.
     - Phases
         - [x] Seam: the session and turn layers send through a sink interface and report message insertion and turn settlement; v1 transcripts unchanged.
-        - [ ] Baseline for an idle session: `initialize`, `session/new`, `session/list`, `session/close`, `session/delete`, `session/set_config_option`, `session/prompt`, `session/cancel`, `state_update`, tool-call upserts, permission requests.
-        - [ ] `session/resume` with `replayFrom`, `replay_complete` and the state snapshot.
-        - [ ] Prompts during active work, and `idempotencyKey`.
+        - [x] Baseline for an idle session: `initialize`, `session/new`, `session/list`, `session/close`, `session/delete`, `session/set_config_option`, `session/prompt`, `session/cancel`, `state_update` with usage on `idle`, tool-call upserts, permission requests.
+        - [x] `session/resume` with `replayFrom`, `replay_complete` and the state snapshot.
+        - [x] Prompts during active work, and `idempotencyKey`.
         - [ ] `terminal_update` / `terminal_output_chunk` and v2 diffs.
-        - [ ] Unstable v2: `session/fork`, cursors, `session/set_title`, usage on the idle `state_update`.
+        - [ ] Unstable v2: `session/fork`, cursors, `session/set_title`.
         - [ ] A v2 live tier, docs, and `auto` as the `PI_ACP_PROTOCOL` default.
+            - [ ] Validate every v2 frame in tests against the SDK's v2 JSON schema.
+            - [ ] Settle when a parent process sends `_acpStack/launch_env`: through the router, a request ahead of `initialize` is answered `-32600`.
+            - [ ] Under `v2` and `auto`, report a transport error that arrives before `initialize`.
     - Release gate
         - v2 is served only when `PI_ACP_PROTOCOL` is `v2` or `auto`; the default is `v1`.
-        - The baseline phase advertises `capabilities.session` ahead of three things that capability requires: `session/resume`, prompts during active work, and `idempotencyKey` retries.
-        - User docs, the changelog and the `auto` default wait for the `session/resume` and active-work phases.
+        - `capabilities.session` is backed in full: `session/resume`, prompts during active work, and `idempotencyKey` retries are served.
+        - User docs, the changelog and the `auto` default arrive with the live tier phase.
+    - Accepted limits
+        - A resume during a run replays stored messages and running tool calls; the message Pi is streaming at that moment starts at its next chunk.
+        - A changed MCP server list on a resume of a live session takes effect when the session is next idle, since Pi takes its servers at launch.
+        - A steered prompt is matched to its Pi user message by queue position, since Pi's `steer` returns no id (see `docs/caveats.md`).
+        - A session opened by a resume accepts prompts while its replay is being sent.
+        - A prompt key is held in memory only, until the session closes, in four cases:
+            - The prompt is a built-in command or one an extension handles, so no Pi entry stores it.
+            - The adapter stops between Pi storing the message and the key entry.
+            - The key entry write fails; the failure is logged.
+            - The read of the message's Pi entry id fails; the prompt is answered with a minted id, and the failure is logged.
+        - Under `auto`, v1 sessions load the prompt key extension too; its command stays hidden.
     - v1 retirement
         - The clock starts on the day the ACP v2 schema is released as stable.
         - 60 days after that release, the removal of v1 code begins.

@@ -38,6 +38,12 @@ An extension command whose handler calls `ctx.newSession`, `switchSession` or `f
 
 A tool that calls other tools through Pi's `ctx.executeTool` (the `codemode` tool, when a Pi setting or a user's `mcp.json` activates it) emits nested `tool_execution_*` events with ids of the form `<parent>/<n>` and a `parentToolCallId`. ACP v1 has no parent field, so a client sees them as flat sibling tool calls, and since Pi keeps nested calls only as a bounded `nestedCalls` record on the parent's result, with no entries or results of their own, `session/load` replays the parent call only. The permission gate prompts for a nested mutating or MCP call as for a top-level one, never for the orchestrating tool itself.
 
+## Steered prompts are matched to Pi's messages by queue position
+
+On ACP v2 a prompt sent during a turn goes to Pi's `steer`, and its response carries the Pi entry id of the user message it becomes. Pi's `steer` ack returns no id, and the landed user message names no queued entry, so the adapter tracks ownership itself: it mirrors Pi's steering and follow-up queues from `queue_update` events and takes the entry removed just before a user message as that message. A message an extension queued with `pi.sendUserMessage` is recognized as foreign and answers no ACP prompt.
+
+One window stays open. An entry that joins the queue while an ACP steer is unacked is taken as that steer's; where two join in that window, the one whose text equals the prompt wins. A prompt whose text Pi expands (a skill or prompt template) loses that tiebreak, so an extension message queued in the same instant can be taken for it. The adapter carries this until Pi's `steer` returns an id that the landed message repeats.
+
 ## Warm spare sessions start early
 
 With `PI_ACP_WARM_SPARE_MAX_AGE_MS` set, a `session/new` that matches the spare's cwd and MCP servers gets a Pi subprocess started up to that long before. Until it is taken or reaches that age, the spare is one more Pi subprocess (about 130 MB resident) with its MCP servers connected. Its session header timestamp is the spare's start, and Pi's settings, `AGENTS.md`, skills and prompt templates are as Pi read them then; only the models and thinking levels are re-read at the take. There is one spare, refilled after a prompt with that session's cwd and MCP servers, so a host that alternates between cwds mostly misses it. A spare that is never taken leaves no session file, since Pi writes the file on the first prompt.
