@@ -4,7 +4,7 @@
  * client parses frames leniently, so the test side speaks raw JSON-RPC instead.
  */
 
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -15,6 +15,7 @@ import { vi } from 'vitest'
 import { AGENT_NAME, ZED_TERMINAL_META_KEYS } from '../constants.js'
 import { PiAcpServer } from '../server/PiAcpServer.js'
 import { PiAcpV2Agent } from '../server/PiAcpV2Agent.js'
+import { sessionDirForCwd } from '../session/sessionDirectory.js'
 import { defaultFakePiSpec } from './acpTestFixture.js'
 import { type FakePiClient, type FakePiSpec, makeFakePiClient } from './fixtures/fakePiClient.js'
 
@@ -30,6 +31,9 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 const SESSION_UPDATE_METHOD = acpV2.methods.client.session.update
 const CANCEL_REQUEST_METHOD = acpV2.methods.protocol.cancelRequest
 const FAIL_CLOSED_PERMISSION = { outcome: { outcome: 'cancelled' } }
+const STORED_HEADER_TIME = '2026-01-01T00:00:00.000Z'
+const STORED_FILE_TIMESTAMP = '2026-01-01T00-00-00-000Z'
+const MESSAGE_UPDATE_KINDS = ['agent_message_chunk', 'agent_thought_chunk', 'user_message', 'agent_message', 'agent_thought']
 
 /** One frame as it crossed the wire: plain JSON, no SDK parsing. */
 export type Frame = Record<string, unknown>
@@ -42,6 +46,8 @@ export interface AcpV2TestFixture {
   readonly fake: FakePiClient
   readonly server: PiAcpServer
   readonly agent: PiAcpV2Agent
+  /** The cwd every session of the fixture is opened at. */
+  readonly cwd: string
   /** Every frame the agent wrote, oldest first. */
   readonly frames: readonly Frame[]
   /** Spec violations found in `session/update` frames so far. */
@@ -56,6 +62,9 @@ export interface AcpV2TestFixture {
   answerRequests(answer: RequestAnswer): void
   /** Opens a session and lets its deferred command announcement go out. */
   newSession(): Promise<string>
+  /** Writes a Pi session file for `sessionId` at the fixture's cwd, so a resume
+   * finds it in the store; the fake answers its history reads from the spec. */
+  storeSession(sessionId: string): void
   /** The frames as a compact kind sequence: `update:<kind>[:<state>]`,
    * `response:<method>`, `error:<method>`, `request:<method>`, `notify:<method>`. */
   kinds(from?: number): string[]
@@ -173,6 +182,7 @@ export async function createAcpV2TestFixture(
     fake,
     server,
     agent,
+    cwd: sessionRoot,
     frames,
     violations,
     request,
@@ -188,6 +198,12 @@ export async function createAcpV2TestFixture(
       if (typeof sessionId !== 'string') throw new Error(`acp v2 test fixture: session/new failed: ${JSON.stringify(created)}`)
       await waitForFrame((frame) => updateKind(frame) === 'available_commands_update')
       return sessionId
+    },
+    storeSession(sessionId) {
+      const dir = sessionDirForCwd(sessionRoot, sessionRoot)
+      mkdirSync(dir, { recursive: true })
+      const header = { type: 'session', version: 3, id: sessionId, timestamp: STORED_HEADER_TIME, cwd: sessionRoot }
+      writeFileSync(join(dir, `${STORED_FILE_TIMESTAMP}_${sessionId}.jsonl`), `${JSON.stringify(header)}\n`)
     },
     kinds(from = 0) {
       return frames.slice(from).map((frame) => frameKind(frame, methodsById))
@@ -242,14 +258,14 @@ const STANDARD_UPDATE_GUARDS = Object.entries(acpV2.SessionUpdate)
   .map(([, guard]) => guard as (value: acpV2.SessionUpdate) => boolean)
 
 /** What a v2 client must never see: an update no standard v2 variant parses, a
- * v1 `tool_call`, a chunk without an id, Zed terminal `_meta`, or a v1 diff. */
+ * v1 `tool_call`, a message or chunk without an id, Zed terminal `_meta`, or a v1 diff. */
 function sessionUpdateViolations(frame: Frame): string[] {
   const update = updateOf(frame)
   const kind = String(update['sessionUpdate'])
   const found: string[] = []
   if (!STANDARD_UPDATE_GUARDS.some((guard) => guard(update as acpV2.SessionUpdate))) found.push(`${kind}: matches no v2 variant`)
   if (kind === 'tool_call') found.push('tool_call: v1-only tag')
-  if ((kind === 'agent_message_chunk' || kind === 'agent_thought_chunk') && !(typeof update['messageId'] === 'string' && update['messageId'] !== '')) {
+  if (MESSAGE_UPDATE_KINDS.includes(kind) && !(typeof update['messageId'] === 'string' && update['messageId'] !== '')) {
     found.push(`${kind}: no messageId`)
   }
   const meta = update['_meta']

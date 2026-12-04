@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest'
 
 import { BUILTIN_COMMANDS, ZED_TERMINAL_META_KEYS } from '../constants.js'
 import { buildPermissionOptions } from '../permissions/gate.js'
+import { type ReplayMessage, replayUpdates } from '../session/replay.js'
 import { buildConfigOptions } from '../turn/configOptions.js'
 import { forkCursorUpdate } from '../turn/cursors.js'
 import {
@@ -16,7 +17,7 @@ import {
   toolTitle,
   usageUpdate,
 } from '../turn/mappers.js'
-import { toV1PermissionResponse, toV2PermissionRequest, toV2Update } from '../turn/v2Mappers.js'
+import { toV1PermissionResponse, toV2PermissionRequest, toV2Replay, toV2Update } from '../turn/v2Mappers.js'
 
 const CWD = '/repo'
 const KNOWN_GUARDS = Object.entries(acpV2.SessionUpdate).filter(([name]) => name !== 'isCustom')
@@ -168,6 +169,99 @@ describe('toV2Update session state', () => {
   it('throws for a kind with no translation yet', () => {
     const cursor = forkCursorUpdate('e1', { type: 'tool_call', toolCallId: 't1' }, 'after')
     expect(() => toV2Update(cursor)).toThrow('v2 mapping: no translation for session update "cursor_update"')
+  })
+})
+
+describe('toV2Replay', () => {
+  const stored = (message: Record<string, unknown>): ReplayMessage => message as unknown as ReplayMessage
+  const prompt = stored({ role: 'user', content: 'look at a.ts', timestamp: 1 })
+  const rewritten = stored({
+    role: 'user',
+    content: [
+      { type: 'text', text: 'and this' },
+      { type: 'image', data: 'YmFzZTY0', mimeType: 'image/png' },
+    ],
+    timestamp: 4,
+  })
+  const editArgs = { path: '/repo/a.ts', edits: [{ oldText: 'a', newText: 'b' }] }
+  const TRANSCRIPT = [
+    prompt,
+    stored({
+      role: 'assistant',
+      content: [
+        { type: 'thinking', thinking: 'pondering' },
+        { type: 'text', text: 'Reading it.' },
+        { type: 'toolCall', id: 't1', name: 'read', arguments: { path: '/repo/a.ts' } },
+        { type: 'text', text: 'Then editing.' },
+      ],
+      timestamp: 2,
+    }),
+    stored({ role: 'toolResult', toolCallId: 't1', toolName: 'read', content: [{ type: 'text', text: 'body' }], isError: false, timestamp: 3 }),
+    rewritten,
+    stored({ role: 'assistant', content: [{ type: 'toolCall', id: 'e1', name: 'edit', arguments: editArgs }], timestamp: 5 }),
+    stored({ role: 'toolResult', toolCallId: 'e1', toolName: 'edit', content: [{ type: 'text', text: 'edited' }], isError: false, timestamp: 6 }),
+  ]
+
+  /** The v1 replay of TRANSCRIPT as a client with message ids gets it: only `prompt` has a Pi entry. */
+  function replayed(): SessionUpdate[] {
+    let minted = 0
+    return replayUpdates(TRANSCRIPT, CWD, {
+      userEntryId: (message) => (message === prompt ? 'u1' : undefined),
+      mintMessageId: () => `msg-${++minted}`,
+    })
+  }
+
+  function translateReplay(updates: readonly SessionUpdate[]): acpV2.SessionUpdate[] {
+    let minted = 0
+    const translated = toV2Replay(updates, () => `user-${++minted}`)
+    for (const update of translated) expect(KNOWN_GUARDS.some(([, guard]) => guard(update))).toBe(true)
+    return translated
+  }
+
+  it('upserts each message whole under its id, the Pi entry id for a stored prompt, and translates tool calls as live', () => {
+    const updates = replayed()
+    expect(updates.map((update) => update.sessionUpdate)).toContain('cursor_update')
+
+    expect(translateReplay(updates)).toEqual([
+      { sessionUpdate: 'user_message', messageId: 'u1', content: [{ type: 'text', text: 'look at a.ts' }] },
+      { sessionUpdate: 'agent_thought', messageId: 'msg-1', content: [{ type: 'text', text: 'pondering' }] },
+      // Both text blocks share one id around the tool call, so one upsert carries both.
+      {
+        sessionUpdate: 'agent_message',
+        messageId: 'msg-2',
+        content: [
+          { type: 'text', text: 'Reading it.' },
+          { type: 'text', text: 'Then editing.' },
+        ],
+      },
+      toV2Update(toolCallStarted({ toolCallId: 't1', toolName: 'read', args: { path: '/repo/a.ts' } }, CWD)),
+      {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 't1',
+        status: 'completed',
+        rawOutput: { content: [{ type: 'text', text: 'body' }] },
+        content: [{ type: 'content', content: { type: 'text', text: 'body' } }],
+      },
+      {
+        sessionUpdate: 'user_message',
+        messageId: 'user-1',
+        content: [
+          { type: 'text', text: 'and this' },
+          { type: 'image', data: 'YmFzZTY0', mimeType: 'image/png' },
+        ],
+      },
+      toV2Update(toolCallStarted({ toolCallId: 'e1', toolName: 'edit', args: editArgs }, CWD)),
+      // The edit's diff has no v2 form, as live.
+      { sessionUpdate: 'tool_call_update', toolCallId: 'e1', status: 'completed', rawOutput: { content: [{ type: 'text', text: 'edited' }] } },
+    ])
+  })
+
+  it('drops cursors and throws for a kind that is no replayed history', () => {
+    const cursor = forkCursorUpdate('u1', { type: 'user_message', messageId: 'u1' }, 'before')
+    expect(translateReplay([cursor])).toEqual([])
+    expect(() => toV2Replay([usageUpdate(1, 2, 0)], () => 'unused')).toThrow(
+      'v2 mapping: no replay translation for session update "usage_update"',
+    )
   })
 })
 

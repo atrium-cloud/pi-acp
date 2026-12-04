@@ -20,6 +20,8 @@ export type ForegroundState =
 
 interface QueuedUpdate {
   readonly update: acpV2.SessionUpdate
+  /** Set on a state update, recorded once the update is delivered. */
+  readonly state?: ForegroundState['state']
   readonly resolve: () => void
   readonly reject: (error: unknown) => void
 }
@@ -30,6 +32,25 @@ interface Hold {
   readonly release: () => void
 }
 
+/** Holds every frame of a session while resumes of it replay and synchronize. */
+interface Gate {
+  /** Resumes in flight; the last to end opens the gate. */
+  resumes: number
+  readonly queue: QueuedUpdate[]
+  readonly opened: Promise<void>
+  readonly open: () => void
+}
+
+/** One resume's way past its session's gate. */
+export interface ResumeGate {
+  /** Sends a replayed or current-state frame ahead of everything held. */
+  send(update: acpV2.SessionUpdate): Promise<void>
+  /** Sends the foreground state the client last received, never one still held. */
+  sendStateSnapshot(): Promise<void>
+  /** Ends this resume's part of the gate; idempotent. */
+  open(): void
+}
+
 interface OpenPermission {
   readonly controller: AbortController
   cancelledBySession: boolean
@@ -37,7 +58,8 @@ interface OpenPermission {
 
 interface SessionChannel {
   hold: Hold | null
-  /** The foreground state last sent; a permission request blocks only running work. */
+  gate: Gate | null
+  /** The foreground state last delivered; a permission request blocks only running work. */
   state: ForegroundState['state']
   /** Tool calls announced and not yet given a final status. */
   readonly openToolCalls: Set<string>
@@ -90,8 +112,9 @@ export class V2ClientSink implements ClientSink {
     if (cancellationSignal.aborted) forwardAbort()
     else cancellationSignal.addEventListener('abort', forwardAbort, { once: true })
     try {
-      // A turn's requests, like its updates, wait for its user message.
-      await channel.hold?.released
+      // A turn's requests, like its updates, wait for its user message and for
+      // a resume's replay.
+      await untilSendable(channel)
       permission.controller.signal.throwIfAborted()
       if (channel.state === 'running') await this.sendState(sessionId, { state: 'requires_action' })
       const response = await this.client.request(acpV2.methods.client.session.requestPermission, request, {
@@ -135,15 +158,47 @@ export class V2ClientSink implements ClientSink {
     hold.release()
   }
 
-  /** Reports an inserted prompt, past any hold. */
+  /** Reports an inserted prompt, past any prompt hold. */
   sendUserMessage(sessionId: string, messageId: string, content: acpV2.ContentBlock[]): Promise<void> {
     return this.send(sessionId, { sessionUpdate: 'user_message', messageId, content })
   }
 
-  /** Sends a foreground state snapshot past any hold, and remembers it. */
+  /** Sends a foreground state past any prompt hold; it counts once delivered. */
   sendState(sessionId: string, state: ForegroundState): Promise<void> {
-    this.channel(sessionId).state = state.state
-    return this.send(sessionId, { sessionUpdate: 'state_update', ...state })
+    return this.send(sessionId, { sessionUpdate: 'state_update', ...state }, state.state)
+  }
+
+  /** Holds every later frame of the session, prompt lifecycle and permission
+   * requests included, until the returned gate opens. Independent of the
+   * prompt hold, which drains into it. */
+  beginResume(sessionId: string): ResumeGate {
+    const channel = this.channel(sessionId)
+    if (channel.gate === null) {
+      let open = (): void => undefined
+      const opened = new Promise<void>((resolve) => {
+        open = resolve
+      })
+      channel.gate = { resumes: 0, queue: [], opened, open }
+    }
+    const gate = channel.gate
+    gate.resumes++
+    let ended = false
+    // A resume that outlives a `forget` sends nothing more for the session.
+    const current = (): boolean => this.channels.get(sessionId) === channel
+    return {
+      send: (update) => (current() ? this.deliver(sessionId, update) : Promise.resolve()),
+      sendStateSnapshot: () =>
+        current() ? this.deliver(sessionId, { sessionUpdate: 'state_update', ...snapshotOf(channel.state) }) : Promise.resolve(),
+      open: () => {
+        if (ended) return
+        ended = true
+        gate.resumes--
+        if (gate.resumes > 0 || channel.gate !== gate) return
+        channel.gate = null
+        this.flush(sessionId, gate.queue)
+        gate.open()
+      },
+    }
   }
 
   /** Gives every tool call still open a final status, ahead of `idle`. */
@@ -175,21 +230,71 @@ export class V2ClientSink implements ClientSink {
     const channel = this.channels.get(sessionId)
     if (channel === undefined) return
     this.channels.delete(sessionId)
-    for (const queued of channel.hold?.queue ?? []) queued.resolve()
-    channel.hold?.release()
+    const { hold, gate } = channel
+    channel.hold = null
+    channel.gate = null
+    for (const queued of [...(hold?.queue ?? []), ...(gate?.queue ?? [])]) queued.resolve()
+    hold?.release()
+    gate?.open()
+  }
+
+  /** Drops the channel of a session with nothing held, open or in flight, such
+   * as the one a refused resume of an unknown session made. */
+  forgetIfUnused(sessionId: string): void {
+    const channel = this.channels.get(sessionId)
+    if (channel === undefined || channel.hold !== null || channel.gate !== null) return
+    if (channel.permissions.size > 0 || channel.openToolCalls.size > 0) return
+    this.channels.delete(sessionId)
   }
 
   private channel(sessionId: string): SessionChannel {
     let channel = this.channels.get(sessionId)
     if (channel === undefined) {
-      channel = { hold: null, state: 'idle', openToolCalls: new Set(), permissions: new Set(), cancelling: false }
+      channel = { hold: null, gate: null, state: 'idle', openToolCalls: new Set(), permissions: new Set(), cancelling: false }
       this.channels.set(sessionId, channel)
     }
     return channel
   }
 
-  private send(sessionId: string, update: acpV2.SessionUpdate): Promise<void> {
+  /** The lowest send level: a resume's gate holds everything that reaches it. */
+  private send(sessionId: string, update: acpV2.SessionUpdate, state?: ForegroundState['state']): Promise<void> {
+    const gate = this.channels.get(sessionId)?.gate ?? null
+    if (gate === null) return this.deliver(sessionId, update, state)
+    return new Promise<void>((resolve, reject) => {
+      gate.queue.push({ update, ...(state === undefined ? {} : { state }), resolve, reject })
+    })
+  }
+
+  /** One synchronous pass: the write queue keeps call order, so nothing sent
+   * later overtakes the queued updates. */
+  private flush(sessionId: string, queue: readonly QueuedUpdate[]): void {
+    for (const queued of queue) void this.deliver(sessionId, queued.update, queued.state).then(queued.resolve, queued.reject)
+  }
+
+  private deliver(sessionId: string, update: acpV2.SessionUpdate, state?: ForegroundState['state']): Promise<void> {
+    if (state !== undefined) this.channel(sessionId).state = state
     return this.client.notify(acpV2.methods.client.session.update, { sessionId, update })
+  }
+}
+
+/** A snapshot reports a state, never a completion, so an idle one has no stop reason. */
+function snapshotOf(state: ForegroundState['state']): ForegroundState {
+  switch (state) {
+    case 'running':
+      return { state: 'running' }
+    case 'requires_action':
+      return { state: 'requires_action' }
+    case 'idle':
+      return { state: 'idle' }
+  }
+}
+
+/** Resolves once neither a prompt hold nor a resume gate holds the session. */
+async function untilSendable(channel: SessionChannel): Promise<void> {
+  for (;;) {
+    const waiting = channel.hold?.released ?? channel.gate?.opened
+    if (waiting === undefined) return
+    await waiting
   }
 }
 

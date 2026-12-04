@@ -4,7 +4,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AGENT_NAME, AGENT_TITLE, AGENT_VERSION, ENV_MCP_SERVERS, MCP_EXPOSURE, resolveProtocol } from '../constants.js'
 import { encodeSentinelTitle } from '../permissions/gate.js'
 import type { RpcExtensionUIRequest } from '../pi/types.js'
-import { toV2ConfigOptions } from '../turn/v2Mappers.js'
+import { V2ClientSink } from '../server/V2ClientSink.js'
+import { toV2Commands, toV2ConfigOptions } from '../turn/v2Mappers.js'
+import { defaultFakePiSpec } from './acpTestFixture.js'
 import {
   type AcpV2TestFixture,
   anonymizeIds,
@@ -555,10 +557,232 @@ describe('ACP v2 agent', () => {
     expect(response['error']).toMatchObject({ code: -32_002, data: { sessionId: 'sess-unknown' } })
   })
 
-  it('answers session/resume with method not found until it is implemented', async () => {
-    fixture = await createAcpV2TestFixture()
-    const response = await fixture.request(METHOD.resume, { sessionId: 'sess-1', cwd: ABS_CWD })
-    expect(response['error']).toMatchObject({ code: -32_601 })
+  describe('session/resume', () => {
+    /** Pi's history: the stored prompt, a reply that reads a file, and a closing reply. */
+    const HISTORY = [
+      USER_ENTRY.message,
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'pondering' },
+          { type: 'text', text: 'Reading it.' },
+          { type: 'toolCall', id: 'tc1', name: 'read', arguments: { path: '/a.txt' } },
+        ],
+        timestamp: 2,
+      },
+      { role: 'toolResult', toolCallId: 'tc1', toolName: 'read', content: [{ type: 'text', text: 'contents' }], isError: false, timestamp: 3 },
+      { role: 'assistant', content: [{ type: 'text', text: 'Done' }], timestamp: 4 },
+    ]
+    const REPLAY_FROM_START = { type: 'start' }
+
+    /** The frames from `from` on without the core's deferred command announcement,
+     * whose timer can fire on either side of the response. */
+    const withoutAnnouncement = (kinds: string[]): string[] => kinds.filter((kind) => kind !== 'update:available_commands_update')
+
+    it('replays a stored session as whole messages, then replay_complete, title, idle snapshot and the response', async () => {
+      fixture = await createAcpV2TestFixture({
+        messages: HISTORY,
+        entries: [USER_ENTRY],
+        state: { ...defaultFakePiSpec().state, sessionName: 'Fix the parser' },
+      })
+      fixture.storeSession('sess-1')
+      const start = fixture.frames.length
+
+      await fixture.request(METHOD.resume, { sessionId: 'sess-1', cwd: fixture.cwd, mcpServers: [], replayFrom: REPLAY_FROM_START })
+
+      const connection = fixture.server.connectionOf('sess-1')
+      const frames = transcript(fixture, start) as Record<string, unknown>[]
+      expect(frames.filter((frame) => frame['sessionUpdate'] !== 'available_commands_update')).toEqual([
+        { sessionUpdate: 'user_message', messageId: USER_ENTRY_ID, content: PROMPT },
+        { sessionUpdate: 'agent_thought', messageId: '<uuid-1>', content: [{ type: 'text', text: 'pondering' }] },
+        { sessionUpdate: 'agent_message', messageId: '<uuid-2>', content: [{ type: 'text', text: 'Reading it.' }] },
+        {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'tc1',
+          title: 'read /a.txt',
+          name: 'read',
+          kind: 'read',
+          status: 'in_progress',
+          locations: [{ path: '/a.txt' }],
+          rawInput: { path: '/a.txt' },
+        },
+        {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'tc1',
+          status: 'completed',
+          rawOutput: { content: [{ type: 'text', text: 'contents' }] },
+          content: [{ type: 'content', content: { type: 'text', text: 'contents' } }],
+        },
+        { sessionUpdate: 'agent_message', messageId: '<uuid-3>', content: [{ type: 'text', text: 'Done' }] },
+        { sessionUpdate: 'replay_complete' },
+        { sessionUpdate: 'session_info_update', title: 'Fix the parser' },
+        { sessionUpdate: 'state_update', state: 'idle' },
+        {
+          result: {
+            configOptions: toV2ConfigOptions(connection?.configOptions ?? []),
+            availableCommands: toV2Commands(connection?.availableCommands ?? []),
+          },
+        },
+      ])
+      await fixture.waitForFrame(isUpdate('available_commands_update'))
+      const kinds = fixture.kinds(start)
+      expect(kinds.indexOf('update:available_commands_update')).toBeGreaterThan(kinds.indexOf('update:replay_complete'))
+      expect(kinds.filter((kind) => kind.endsWith('_chunk') || kind === 'update:cursor_update')).toEqual([])
+      expect(fixture.fake.spawns).toHaveLength(1)
+    })
+
+    it('resumes without replay with only the state snapshot ahead of the response', async () => {
+      fixture = await createAcpV2TestFixture({ messages: HISTORY, entries: [USER_ENTRY] })
+      const sessionId = await fixture.newSession()
+      const start = fixture.frames.length
+
+      const response = await fixture.request(METHOD.resume, { sessionId, cwd: fixture.cwd, replayFrom: null })
+
+      expect(response['result']).toMatchObject({ configOptions: expect.any(Array), availableCommands: expect.any(Array) })
+      expect(withoutAnnouncement(fixture.kinds(start))).toEqual(['update:state_update:idle', 'response:session/resume'])
+      expect(fixture.fake.calls.map((call) => call['type'])).not.toContain('get_messages')
+    })
+
+    it('sends replay_complete as the first update for an empty history', async () => {
+      fixture = await createAcpV2TestFixture()
+      const sessionId = await fixture.newSession()
+      const start = fixture.frames.length
+
+      await fixture.request(METHOD.resume, { sessionId, cwd: fixture.cwd, replayFrom: REPLAY_FROM_START })
+
+      expect(withoutAnnouncement(fixture.kinds(start))).toEqual([
+        'update:replay_complete',
+        'update:state_update:idle',
+        'response:session/resume',
+      ])
+    })
+
+    it('refuses an unsupported replay cursor with nothing sent, and an unknown session with -32002', async () => {
+      fixture = await createAcpV2TestFixture()
+      fixture.storeSession('sess-1')
+      const start = fixture.frames.length
+
+      const refused = await fixture.request(METHOD.resume, { sessionId: 'sess-1', cwd: fixture.cwd, replayFrom: { type: '_vendor/turn' } })
+      const unknown = await fixture.request(METHOD.resume, { sessionId: 'sess-unknown', cwd: fixture.cwd, replayFrom: REPLAY_FROM_START })
+
+      expect(refused['error']).toMatchObject({ code: -32_602, message: expect.stringContaining('"_vendor/turn" cursor is not supported') })
+      expect(unknown['error']).toMatchObject({ code: -32_002, data: { sessionId: 'sess-unknown' } })
+      expect(fixture.kinds(start)).toEqual(['error:session/resume', 'error:session/resume'])
+      expect(fixture.fake.spawns).toHaveLength(0)
+    })
+
+    it('holds what a running turn sends during the replay until after replay_complete and a running snapshot', async () => {
+      const sendState = vi.spyOn(V2ClientSink.prototype, 'sendState')
+      let entriesReads = 0
+      let releaseHistory = (): void => undefined
+      const historyHeld = new Promise<void>((resolve) => {
+        releaseHistory = resolve
+      })
+      fixture = await createAcpV2TestFixture({
+        messages: [USER_ENTRY.message],
+        entries: [USER_ENTRY],
+        onPrompt: startTurn,
+        // The prompt reads its user message's id first; the resume's read is held.
+        onEntries: () => (entriesReads++ === 0 ? Promise.resolve() : historyHeld),
+      })
+      const sessionId = await fixture.newSession()
+      await fixture.request(METHOD.prompt, { sessionId, prompt: PROMPT })
+      const start = fixture.frames.length
+
+      const id = fixture.send(METHOD.resume, { sessionId, cwd: fixture.cwd, replayFrom: REPLAY_FROM_START })
+      await vi.waitFor(() => expect(entriesReads).toBe(2))
+      fixture.fake.emit(textDelta('Live'))
+      fixture.fake.emit(assistantEnd('stop'))
+      fixture.fake.emit(settled(false))
+      await vi.waitFor(() => expect(sendState).toHaveBeenCalledWith(sessionId, expect.objectContaining({ state: 'idle' })))
+      expect(fixture.frames.length).toBe(start)
+      releaseHistory()
+      await fixture.waitForFrame(isResponseTo(id))
+
+      expect(withoutAnnouncement(fixture.kinds(start))).toEqual([
+        'update:user_message',
+        'update:replay_complete',
+        'update:state_update:running',
+        'update:agent_message_chunk',
+        'update:usage_update',
+        'update:state_update:idle',
+        'response:session/resume',
+      ])
+      expect(updateOf(fixture.frames[start] ?? {})).toEqual({ sessionUpdate: 'user_message', messageId: USER_ENTRY_ID, content: PROMPT })
+    })
+
+    it('holds a permission request Pi raises during the replay until after the running snapshot', async () => {
+      let entriesReads = 0
+      let releaseHistory = (): void => undefined
+      const historyHeld = new Promise<void>((resolve) => {
+        releaseHistory = resolve
+      })
+      fixture = await createAcpV2TestFixture({
+        messages: [USER_ENTRY.message],
+        entries: [USER_ENTRY],
+        onPrompt: startTurn,
+        onEntries: () => (entriesReads++ === 0 ? Promise.resolve() : historyHeld),
+      })
+      fixture.answerRequests(() => ({ outcome: { outcome: 'selected', optionId: 'allow_once' } }))
+      const sessionId = await fixture.newSession()
+      await fixture.request(METHOD.prompt, { sessionId, prompt: PROMPT })
+      const start = fixture.frames.length
+
+      fixture.send(METHOD.resume, { sessionId, cwd: fixture.cwd, replayFrom: REPLAY_FROM_START })
+      await vi.waitFor(() => expect(entriesReads).toBe(2))
+      fixture.fake.emit(toolStart('tc1', 'bash', { command: 'ls' }))
+      const gate = fixture.fake.requestUi(sentinelSelect('tc1', 'bash'))
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(fixture.frames.length).toBe(start)
+      releaseHistory()
+      await expect(gate).resolves.toMatchObject({ value: 'allow_once' })
+      await vi.waitFor(() => expect(fixture?.kinds(start).filter((kind) => kind === 'update:state_update:running')).toHaveLength(2))
+
+      // The response goes out once the gate opens, on either side of the request.
+      expect(withoutAnnouncement(fixture.kinds(start)).filter((kind) => kind !== 'response:session/resume')).toEqual([
+        'update:user_message',
+        'update:replay_complete',
+        'update:state_update:running',
+        'update:tool_call_update',
+        'update:state_update:requires_action',
+        'request:session/request_permission',
+        'update:state_update:running',
+      ])
+    })
+
+    it('answers a resume whose history read fails with an error and no replay_complete, then lets held output out', async () => {
+      let entriesReads = 0
+      let failHistory = (_error: Error): void => undefined
+      const historyFails = new Promise<void>((_resolve, reject) => {
+        failHistory = reject
+      })
+      fixture = await createAcpV2TestFixture({
+        entries: [USER_ENTRY],
+        onPrompt: startTurn,
+        onEntries: () => (entriesReads++ === 0 ? Promise.resolve() : historyFails),
+      })
+      const sessionId = await fixture.newSession()
+      await fixture.request(METHOD.prompt, { sessionId, prompt: PROMPT })
+      const start = fixture.frames.length
+
+      const id = fixture.send(METHOD.resume, { sessionId, cwd: fixture.cwd, replayFrom: REPLAY_FROM_START })
+      await vi.waitFor(() => expect(entriesReads).toBe(2))
+      fixture.fake.emit(textDelta('Held'))
+      failHistory(new Error('fake pi: get_entries failed'))
+      const response = await fixture.waitForFrame(isResponseTo(id))
+      fixture.fake.emit(textDelta(' and live'))
+      await vi.waitFor(() => expect(fixture?.kinds(start).filter((kind) => kind === 'update:agent_message_chunk')).toHaveLength(2))
+
+      expect(response['error']).toMatchObject({
+        code: -32_603,
+        message: 'session/resume: replaying the history failed: fake pi: get_entries failed',
+      })
+      expect(withoutAnnouncement(fixture.kinds(start))).toEqual([
+        'update:agent_message_chunk',
+        'error:session/resume',
+        'update:agent_message_chunk',
+      ])
+    })
   })
 
   it('refuses a second prompt while a turn is active', async () => {

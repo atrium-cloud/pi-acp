@@ -383,6 +383,8 @@ export const LAUNCH_ENV_VALUE_PATTERN = /^[^\0]*$/
 export const JSONRPC_INVALID_REQUEST = -32_600
 export const JSONRPC_INVALID_PARAMS = -32_602
 export const JSONRPC_INTERNAL_ERROR = -32_603
+/** ACP's code for a missing resource or session (`RequestError.resourceNotFound`). */
+export const JSONRPC_RESOURCE_NOT_FOUND = -32_002
 
 // ── Composition edge (env → resolved config) ──────────────────────────────────
 //

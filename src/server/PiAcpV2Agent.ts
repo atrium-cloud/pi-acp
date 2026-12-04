@@ -7,6 +7,7 @@ import {
   JSONRPC_INTERNAL_ERROR,
   JSONRPC_INVALID_PARAMS,
   JSONRPC_INVALID_REQUEST,
+  JSONRPC_RESOURCE_NOT_FOUND,
   LAUNCH_ENV_METHOD,
   META_KEY_LAUNCH_ENV,
   META_KEY_LAUNCH_ENV_NAMESPACE,
@@ -14,13 +15,21 @@ import {
 import type { PromptInsertion, PromptOutcome, SessionConnection } from '../session/SessionConnection.js'
 import { uuidv7 } from '../session/uuidv7.js'
 import { flattenPromptContent } from '../turn/promptContent.js'
-import { toV1ContentBlocks, toV1McpServers, toV2Commands, toV2ConfigOptions, toV2SessionList } from '../turn/v2Mappers.js'
+import {
+  toV1ContentBlocks,
+  toV1McpServers,
+  toV2Commands,
+  toV2ConfigOptions,
+  toV2Replay,
+  toV2SessionList,
+} from '../turn/v2Mappers.js'
 import { asMessage, toRequestError } from './errors.js'
 import type { PiAcpServer } from './PiAcpServer.js'
-import { type ForegroundState, V2ClientSink } from './V2ClientSink.js'
+import { type ForegroundState, type ResumeGate, V2ClientSink } from './V2ClientSink.js'
 
 const PROMPT_METHOD = acpV2.methods.agent.session.prompt
 const NEW_SESSION_METHOD = acpV2.methods.agent.session.new
+const RESUME_SESSION_METHOD = acpV2.methods.agent.session.resume
 
 /** Unlike v1, v2 gates stdio behind a capability too; both are served. */
 const MCP_CAPABILITIES: acpV2.McpCapabilities = { stdio: {}, http: {} }
@@ -57,6 +66,7 @@ export class PiAcpV2Agent {
         })
         .onRequest(acpV2.methods.agent.initialize, () => this.initialize())
         .onRequest(acpV2.methods.agent.session.new, (context) => guard(() => this.newSession(context.params)))
+        .onRequest(acpV2.methods.agent.session.resume, (context) => guard(() => this.resumeSession(context.params)))
         .onRequest(acpV2.methods.agent.session.list, (context) => guard(() => this.listSessions(context.params)))
         .onRequest(acpV2.methods.agent.session.setConfigOption, (context) =>
           guard(() => this.setConfigOption(context.params)),
@@ -96,13 +106,7 @@ export class PiAcpV2Agent {
   }
 
   private async newSession(params: acpV2.NewSessionRequest): Promise<acpV2.NewSessionResponse> {
-    if (params.systemPrompt !== undefined && params.systemPrompt !== null) {
-      throw invalidParams(`${NEW_SESSION_METHOD}: systemPrompt is not supported`)
-    }
-    if (params.configOptions !== undefined && params.configOptions.length > 0) {
-      throw invalidParams(`${NEW_SESSION_METHOD}: initial configOptions are not supported`)
-    }
-    acpV2.assertSupportedMcpServers(params.mcpServers, MCP_CAPABILITIES)
+    assertSupportedSetup(NEW_SESSION_METHOD, params)
     const additionalDirectories = params.additionalDirectories
     const created = await this.server.newSession({
       params: {
@@ -119,6 +123,69 @@ export class PiAcpV2Agent {
     return {
       sessionId: created.sessionId,
       configOptions: toV2ConfigOptions(created.configOptions ?? []),
+      availableCommands: toV2Commands(connection.availableCommands),
+    }
+  }
+
+  /** Opens the session or reattaches a live one, replays its history when asked,
+   * and synchronizes its current state, all ahead of the response. From the
+   * request until the state snapshot, every other frame of the session waits. */
+  private async resumeSession(params: acpV2.ResumeSessionRequest): Promise<acpV2.ResumeSessionResponse> {
+    const replay = replayRequested(params.replayFrom)
+    assertSupportedSetup(RESUME_SESSION_METHOD, params)
+    const sessionId = params.sessionId
+    const sink = this.requireSink()
+    // No await before the gate: nothing of the session goes out between the request and it.
+    const gate = sink.beginResume(sessionId)
+    try {
+      return await this.resumeBehind(gate, params, replay)
+    } finally {
+      gate.open()
+      if (this.server.connectionOf(sessionId) === undefined) sink.forgetIfUnused(sessionId)
+    }
+  }
+
+  private async resumeBehind(
+    gate: ResumeGate,
+    params: acpV2.ResumeSessionRequest,
+    replay: boolean,
+  ): Promise<acpV2.ResumeSessionResponse> {
+    const sessionId = params.sessionId
+    const additionalDirectories = params.additionalDirectories
+    try {
+      await this.server.resumeSession({
+        params: {
+          sessionId,
+          cwd: params.cwd,
+          mcpServers: toV1McpServers(params.mcpServers),
+          ...(additionalDirectories === undefined ? {} : { additionalDirectories }),
+        },
+        sink: this.requireSink(),
+      })
+    } catch (error) {
+      // The core names a missing stored session in `data.uri`; v2 asks for `data.sessionId`.
+      if (error instanceof acpV2.RequestError && error.code === JSONRPC_RESOURCE_NOT_FOUND) {
+        throw acpV2.RequestError.sessionNotFound(sessionId)
+      }
+      throw error
+    }
+    const connection = this.server.connectionOf(sessionId)
+    if (connection === undefined) {
+      throw new acpV2.RequestError(JSONRPC_INTERNAL_ERROR, `${RESUME_SESSION_METHOD}: the resumed session is not registered`)
+    }
+    if (replay) {
+      try {
+        for (const update of toV2Replay(await connection.historyUpdates(), uuidv7)) await gate.send(update)
+      } catch (error) {
+        throw new acpV2.RequestError(JSONRPC_INTERNAL_ERROR, `${RESUME_SESSION_METHOD}: replaying the history failed: ${asMessage(error)}`)
+      }
+      await gate.send({ sessionUpdate: 'replay_complete' })
+    }
+    const title = connection.title
+    if (title !== undefined) await gate.send({ sessionUpdate: 'session_info_update', title })
+    await gate.sendStateSnapshot()
+    return {
+      configOptions: toV2ConfigOptions(connection.configOptions),
       availableCommands: toV2Commands(connection.availableCommands),
     }
   }
@@ -328,6 +395,28 @@ function idleOnError(error: unknown): ForegroundState {
       ...(requestError.data === undefined ? {} : { data: requestError.data }),
     },
   }
+}
+
+/** Refuses what `session/new` and `session/resume` may carry that this agent
+ * does not offer; `additionalDirectories` is the core's to refuse. */
+function assertSupportedSetup(
+  method: string,
+  params: Pick<acpV2.ResumeSessionRequest, 'systemPrompt' | 'configOptions' | 'mcpServers'>,
+): void {
+  if (params.systemPrompt !== undefined && params.systemPrompt !== null) {
+    throw invalidParams(`${method}: systemPrompt is not supported`)
+  }
+  if (params.configOptions !== undefined && params.configOptions.length > 0) {
+    throw invalidParams(`${method}: initial configOptions are not supported`)
+  }
+  acpV2.assertSupportedMcpServers(params.mcpServers, MCP_CAPABILITIES)
+}
+
+/** Whether a resume replays; only a replay from the start is served. */
+function replayRequested(replayFrom: acpV2.ReplayFrom | null | undefined): boolean {
+  if (replayFrom === undefined || replayFrom === null) return false
+  if (acpV2.ReplayFrom.isStart(replayFrom)) return true
+  throw invalidParams(`${RESUME_SESSION_METHOD}: replaying from a "${replayFrom.type}" cursor is not supported`)
 }
 
 /** The transport error mapping v1 handlers get from `PiAcpServer`. */

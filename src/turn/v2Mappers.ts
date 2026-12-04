@@ -90,6 +90,74 @@ export function toV2Update(update: SessionUpdate): acpV2.SessionUpdate {
   return unhandled
 }
 
+/** A replay's v1 updates as v2 upserts: an upsert replaces content, so one id's
+ * chunks all go into one, sent where the message starts. An id-less user message
+ * gets a minted id, its chunks grouped by adjacency. Cursors are left out. */
+export function toV2Replay(updates: readonly SessionUpdate[], mintMessageId: () => string): acpV2.SessionUpdate[] {
+  const replayed: acpV2.SessionUpdate[] = []
+  const contentByMessage = new Map<string, acpV2.ContentBlock[]>()
+  let unstoredUserContent: acpV2.ContentBlock[] | undefined
+  const upsert = (kind: MessageKind, messageId: string): acpV2.ContentBlock[] => {
+    const key = `${kind}:${messageId}`
+    let content = contentByMessage.get(key)
+    if (content === undefined) {
+      content = []
+      contentByMessage.set(key, content)
+      replayed.push(messageUpsert(kind, messageId, content))
+    }
+    return content
+  }
+  const translate = (update: SessionUpdate): void => {
+    switch (update.sessionUpdate) {
+      case 'user_message_chunk': {
+        const messageId = update.messageId
+        if (hasMessageId(messageId)) {
+          upsert('user_message', messageId).push(update.content)
+          return
+        }
+        unstoredUserContent ??= upsert('user_message', mintMessageId())
+        unstoredUserContent.push(update.content)
+        return
+      }
+      case 'agent_message_chunk':
+        upsert('agent_message', toV2Chunk(update).messageId).push(update.content)
+        return
+      case 'agent_thought_chunk':
+        upsert('agent_thought', toV2Chunk(update).messageId).push(update.content)
+        return
+      case 'tool_call':
+      case 'tool_call_update':
+        replayed.push(toV2Update(update))
+        return
+      case 'cursor_update':
+        return
+      case 'plan':
+      case 'plan_update':
+      case 'plan_removed':
+      case 'available_commands_update':
+      case 'current_mode_update':
+      case 'config_option_update':
+      case 'session_info_update':
+      case 'usage_update':
+      case 'notice':
+      case 'compaction_update':
+      case 'compaction_summary_chunk':
+      case 'prompt_suggestions_update':
+      case 'subagent_update':
+      case 'session_message':
+      case 'session_message_chunk':
+        throw mappingError(`no replay translation for session update "${update.sessionUpdate}"`)
+    }
+    const unhandled: never = update
+    void unhandled
+  }
+  for (const update of updates) {
+    if (update.sessionUpdate !== 'user_message_chunk' || hasMessageId(update.messageId)) unstoredUserContent = undefined
+    translate(update)
+  }
+  return replayed
+}
+
 export function toV2ConfigOptions(options: readonly SessionConfigOption[]): acpV2.SessionConfigOption[] {
   return options.map(toV2ConfigOption)
 }
@@ -198,10 +266,25 @@ function invalidParams(detail: string): acpV2.RequestError {
 /** The sink assigns message ids, so a chunk without one is a bug upstream. */
 function toV2Chunk(chunk: Extract<SessionUpdate, { sessionUpdate: 'agent_message_chunk' | 'agent_thought_chunk' }>): acpV2.ContentChunk {
   const messageId = chunk.messageId
-  if (messageId === null || messageId === undefined || messageId === '') {
-    throw mappingError(`${chunk.sessionUpdate} has no messageId`)
-  }
+  if (!hasMessageId(messageId)) throw mappingError(`${chunk.sessionUpdate} has no messageId`)
   return { messageId, content: chunk.content, ...present('_meta', chunk._meta) }
+}
+
+type MessageKind = 'user_message' | 'agent_message' | 'agent_thought'
+
+function messageUpsert(kind: MessageKind, messageId: string, content: acpV2.ContentBlock[]): acpV2.SessionUpdate {
+  switch (kind) {
+    case 'user_message':
+      return { sessionUpdate: 'user_message', messageId, content }
+    case 'agent_message':
+      return { sessionUpdate: 'agent_message', messageId, content }
+    case 'agent_thought':
+      return { sessionUpdate: 'agent_thought', messageId, content }
+  }
+}
+
+function hasMessageId(messageId: string | null | undefined): messageId is string {
+  return typeof messageId === 'string' && messageId !== ''
 }
 
 /** `{ [key]: value }`, or nothing for a value v1 left unset. */

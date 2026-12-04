@@ -44,15 +44,18 @@ interface RawV2Agent {
   request(method: string, params: unknown, timeoutMs: number): Promise<Frame>
   notify(method: string, params: unknown): void
   waitForFrame(matches: (frame: Frame) => boolean, timeoutMs: number): Promise<Frame>
-  /** The updates of one session from frame `from` on. */
-  updates(sessionId: string, from: number): Record<string, unknown>[]
+  /** The updates of one session from frame `from` on, up to frame `to` when given. */
+  updates(sessionId: string, from: number, to?: number): Record<string, unknown>[]
   stop(): Promise<void>
 }
 
+type ScratchPaths = ReturnType<typeof createScratchPaths>
+
 /** Spawns the built adapter on ACP v2 and initializes it. Every permission
- * request is allowed once, so a gated tool runs. */
-async function spawnRawV2Agent(): Promise<RawV2Agent> {
-  const scratch = createScratchPaths()
+ * request is allowed once, so a gated tool runs. A `shared` scratch is the
+ * caller's to remove, so a second process can open the same session store. */
+async function spawnRawV2Agent(shared?: ScratchPaths): Promise<RawV2Agent> {
+  const scratch = shared ?? createScratchPaths()
   const subprocess: ChildProcessWithoutNullStreams = spawnAgentProcess(scratch.sessionDir, scratch.workspace, {
     env: { [ENV_PROTOCOL]: 'v2' },
   })
@@ -107,9 +110,9 @@ async function spawnRawV2Agent(): Promise<RawV2Agent> {
     request,
     notify: (method, params) => write({ jsonrpc: '2.0', method, params }),
     waitForFrame,
-    updates: (sessionId, from) =>
+    updates: (sessionId, from, to) =>
       frames
-        .slice(from)
+        .slice(from, to)
         .filter((frame) => frame['method'] === acpV2.methods.client.session.update)
         .map((frame) => frame['params'] as { sessionId: string; update: Record<string, unknown> })
         .filter((params) => params.sessionId === sessionId)
@@ -117,7 +120,7 @@ async function spawnRawV2Agent(): Promise<RawV2Agent> {
     async stop() {
       subprocess.stdin.end()
       await stopChild(subprocess)
-      rmSync(scratch.root, { recursive: true, force: true })
+      if (shared === undefined) rmSync(scratch.root, { recursive: true, force: true })
     },
   }
 
@@ -171,10 +174,15 @@ const isIdleOf = (sessionId: string) => (frame: Frame): boolean => {
 
 describeE2E('pi live turns over ACP v2', () => {
   let agent: RawV2Agent | null = null
+  let sharedScratchRoot: string | null = null
 
   afterEach(async () => {
     await agent?.stop()
     agent = null
+    if (sharedScratchRoot !== null) {
+      rmSync(sharedScratchRoot, { recursive: true, force: true })
+      sharedScratchRoot = null
+    }
   })
 
   it(
@@ -239,5 +247,58 @@ describeE2E('pi live turns over ACP v2', () => {
       expect((idle['params'] as { update: unknown }).update).toMatchObject({ state: 'idle', stopReason: 'cancelled' })
     },
     E2E_BOOT_AND_TURN_TIMEOUT_MS,
+  )
+
+  it(
+    "replays another adapter process's prompt under its prompt response id, ahead of replay_complete, an idle snapshot and the response",
+    async () => {
+      // A resume on the process that ran the prompt reuses its live subprocess
+      // and proves nothing about persistence, so a second process opens the store.
+      const scratch = createScratchPaths()
+      sharedScratchRoot = scratch.root
+      const first = await spawnRawV2Agent(scratch)
+      let sessionId: string
+      let promptMessageId: unknown
+      try {
+        sessionId = await openPinnedV2Session(first)
+        const response = await first.request(
+          acpV2.methods.agent.session.prompt,
+          { sessionId, prompt: [{ type: 'text', text: ECHO_PROMPT }] },
+          E2E_TURN_TIMEOUT_MS,
+        )
+        promptMessageId = (response['result'] as { messageId?: unknown } | undefined)?.messageId
+        // The response comes at insertion; the turn is stored once it ends.
+        await first.waitForFrame(isIdleOf(sessionId), E2E_TURN_TIMEOUT_MS)
+      } finally {
+        await first.stop()
+      }
+
+      agent = await spawnRawV2Agent(scratch)
+      const start = agent.frames.length
+      const resumed = await agent.request(
+        acpV2.methods.agent.session.resume,
+        { sessionId, cwd: agent.workspace, mcpServers: [], replayFrom: { type: 'start' } },
+        E2E_SETUP_TIMEOUT_MS,
+      )
+
+      expect(resumed).toHaveProperty('result')
+      const sentBefore = agent.updates(sessionId, start, agent.frames.indexOf(resumed))
+      const kinds = sentBefore.map((update) => update['sessionUpdate'])
+      const complete = kinds.indexOf('replay_complete')
+      expect(promptMessageId).toMatch(PI_ENTRY_ID_PATTERN)
+      expect(sentBefore.find((update) => update['sessionUpdate'] === 'user_message')?.['messageId']).toBe(promptMessageId)
+      expect(complete).toBeGreaterThan(kinds.indexOf('user_message'))
+      expect(sentBefore.slice(complete + 1).filter((update) => update['sessionUpdate'] === 'state_update')).toEqual([
+        { sessionUpdate: 'state_update', state: 'idle' },
+      ])
+      const replayedText = sentBefore
+        .slice(0, complete)
+        .filter((update) => update['sessionUpdate'] === 'agent_message')
+        .flatMap((update) => (update['content'] as { text?: string }[]).map((block) => block.text ?? ''))
+        .join('')
+      expect(replayedText).toContain(ECHO_MARKER)
+    },
+    // Two adapter boots against one session store, plus the turn the first runs.
+    2 * E2E_SETUP_TIMEOUT_MS + E2E_TURN_TIMEOUT_MS,
   )
 })

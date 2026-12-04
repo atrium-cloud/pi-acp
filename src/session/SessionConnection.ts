@@ -246,6 +246,11 @@ export class SessionConnection {
     return [...this.commands]
   }
 
+  /** Pi's current name for the session, undefined while it has none. */
+  get title(): string | undefined {
+    return isUnnamed(this.sessionName) ? undefined : this.sessionName
+  }
+
   /** True while the store's tail is a turn Pi is still appending: from its report
    * of the turn's user message until the turn settles. A built-in never counts,
    * since its writes each land whole. */
@@ -278,16 +283,27 @@ export class SessionConnection {
    * fired and forgotten, and a failure fails the load. */
   async replayHistory(): Promise<void> {
     await this.whileBusy(async () => {
-      const client = await this.awakeClient()
-      const history = await client.request({ type: 'get_messages' })
-      const ids = this.clientSupportsCursors ? await this.replayIds(client) : undefined
+      const updates = await this.readHistory()
       // The replay rebuilds what the client holds, so its anchors start over.
       this.lastEntity = undefined
-      for (const update of replayUpdates(history.data.messages, this.cwd, ids)) {
+      for (const update of updates) {
         this.track(update)
         await this.sink.update(this.sessionId, update)
       }
     })
+  }
+
+  /** The stored transcript as the updates a replay of it sends, for a caller
+   * that sends them itself. Wakes a dormant session. */
+  async historyUpdates(): Promise<SessionUpdate[]> {
+    return await this.whileBusy(() => this.readHistory())
+  }
+
+  private async readHistory(): Promise<SessionUpdate[]> {
+    const client = await this.awakeClient()
+    const history = await client.request({ type: 'get_messages' })
+    const ids = this.chunkMessageIds ? await this.replayIds(client) : undefined
+    return replayUpdates(history.data.messages, this.cwd, ids)
   }
 
   private async replayIds(client: PiClientLike): Promise<ReplayIds> {
