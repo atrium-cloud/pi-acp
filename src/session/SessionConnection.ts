@@ -307,7 +307,7 @@ export class SessionConnection {
    * fired and forgotten, and a failure fails the load. */
   async replayHistory(): Promise<void> {
     await this.whileBusy(async () => {
-      const updates = await this.readHistory()
+      const updates = await this.readHistory(false)
       // The replay rebuilds what the client holds, so its anchors start over.
       this.lastEntity = undefined
       for (const update of updates) {
@@ -318,16 +318,19 @@ export class SessionConnection {
   }
 
   /** The stored transcript as the updates a replay of it sends, for a caller
-   * that sends them itself. Wakes a dormant session. */
+   * that sends them itself, with the tool calls still running, whose ends the
+   * live turn reports. Wakes a dormant session. */
   async historyUpdates(): Promise<SessionUpdate[]> {
-    return await this.whileBusy(() => this.readHistory())
+    return await this.whileBusy(() => this.readHistory(true))
   }
 
-  private async readHistory(): Promise<SessionUpdate[]> {
+  private async readHistory(withRunningToolCalls: boolean): Promise<SessionUpdate[]> {
     const client = await this.awakeClient()
     const history = await client.request({ type: 'get_messages' })
+    // Taken as the history lands: Pi answers after the events that wrote it.
+    const running = withRunningToolCalls && this.activeTurn instanceof TurnHandler ? this.activeTurn.runningToolCallIds() : undefined
     const ids = this.chunkMessageIds ? await this.replayIds(client) : undefined
-    return replayUpdates(history.data.messages, this.cwd, ids)
+    return replayUpdates(history.data.messages, this.cwd, ids, running)
   }
 
   private async replayIds(client: PiClientLike): Promise<ReplayIds> {

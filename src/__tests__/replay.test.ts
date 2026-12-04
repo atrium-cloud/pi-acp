@@ -166,6 +166,31 @@ describe('replayUpdates', () => {
     expect(updates).toEqual([{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'running' } }])
   })
 
+  it("replays a running call's start without a result, still omitting a dead run's dangling call", () => {
+    const updates = replayUpdatesIn(
+      [
+        assistant([{ type: 'toolCall', id: 'orphan', name: 'bash', arguments: { command: 'sleep 100' } }]),
+        user('check a.ts instead'),
+        assistant([{ type: 'toolCall', id: 'live', name: 'read', arguments: { path: '/repo/a.ts' } }]),
+      ],
+      CWD,
+      undefined,
+      new Set(['live']),
+    )
+    expect(updates.filter((update) => update.sessionUpdate !== 'user_message_chunk')).toEqual([
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'live',
+        title: 'read /repo/a.ts',
+        name: 'read',
+        kind: 'read',
+        status: 'in_progress',
+        rawInput: { path: '/repo/a.ts' },
+        locations: [{ path: '/repo/a.ts' }],
+      },
+    ])
+  })
+
   it('omits a result whose call is gone', () => {
     const updates = replayUpdates([
       toolResult({ toolCallId: 'lost', toolName: 'edit', content: [{ type: 'text', text: 'edited' }] }),

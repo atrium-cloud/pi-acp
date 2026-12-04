@@ -260,6 +260,11 @@ export class TurnHandler implements TurnEventSink {
     return this.announcedToolCalls.get(toolCallId)
   }
 
+  /** The tool calls announced and not ended yet. */
+  runningToolCallIds(): ReadonlySet<string> {
+    return new Set(this.announcedToolCalls.keys())
+  }
+
   /** Only `text_*`/`thinking_*`/`toolcall_*` sub-events ride a `message_update`;
    * the union's `start`/`done`/`error` are hoisted to `message_start`/`message_end`
    * by the agent loop and never reach here (hence no arms for them). */

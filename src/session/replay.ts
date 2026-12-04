@@ -22,8 +22,14 @@ export interface ReplayIds {
  * sent. History keeps messages, not events, so only what a message preserves is
  * reproducible: no deltas (each block is one whole chunk) and no mid-run tool
  * progress. A replayed shell call is the same terminal entry the live turn sent,
- * rooted at the session cwd. */
-export function replayUpdates(messages: readonly ReplayMessage[], cwd: string, ids?: ReplayIds): SessionUpdate[] {
+ * rooted at the session cwd. A call with no result is replayed only when it is
+ * one of `runningToolCallIds`, whose end the live turn still reports. */
+export function replayUpdates(
+  messages: readonly ReplayMessage[],
+  cwd: string,
+  ids?: ReplayIds,
+  runningToolCallIds: ReadonlySet<string> = new Set(),
+): SessionUpdate[] {
   const resultIds = new Set<string>()
   for (const message of messages) {
     if (message.role === 'toolResult') resultIds.add(message.toolCallId)
@@ -60,9 +66,9 @@ export function replayUpdates(messages: readonly ReplayMessage[], cwd: string, i
               break
             case 'toolCall':
               toolCallArgs.set(block.id, block.arguments)
-              // A call whose result the history doesn't hold never finished, and ACP
-              // has no terminal state for that, so the call is left out entirely.
-              if (resultIds.has(block.id)) {
+              // A call with no result in the history that is not running never
+              // finished, and ACP has no terminal state for that, so it is left out.
+              if (resultIds.has(block.id) || runningToolCallIds.has(block.id)) {
                 updates.push(toolCallStarted({ toolCallId: block.id, toolName: block.name, args: block.arguments }, cwd))
               }
               break

@@ -729,6 +729,40 @@ describe('ACP v2 agent', () => {
       expect(updateOf(fixture.frames[start] ?? {})).toEqual({ sessionUpdate: 'user_message', messageId: USER_ENTRY_ID, content: PROMPT })
     })
 
+    it('replays a tool call still running as an in-progress upsert that its live completion then ends', async () => {
+      const call = { type: 'toolCall', id: 'tc1', name: 'read', arguments: { path: '/a.txt' } }
+      fixture = await createAcpV2TestFixture({
+        messages: [USER_ENTRY.message, { role: 'assistant', content: [call], timestamp: 2 }],
+        entries: [USER_ENTRY],
+        onPrompt: startTurn,
+      })
+      const sessionId = await fixture.newSession()
+      await fixture.request(METHOD.prompt, { sessionId, prompt: PROMPT })
+      fixture.fake.emit(toolStart('tc1', 'read', { path: '/a.txt' }))
+      await fixture.waitForFrame(isUpdate('tool_call_update'))
+      const start = fixture.frames.length
+
+      await fixture.request(METHOD.resume, { sessionId, cwd: fixture.cwd, replayFrom: REPLAY_FROM_START })
+      fixture.fake.emit({ type: 'tool_execution_end', toolCallId: 'tc1', toolName: 'read', result: { content: [] }, isError: false } as never)
+      await vi.waitFor(() => expect(fixture?.frames.slice(start).filter(isUpdate('tool_call_update'))).toHaveLength(2))
+
+      expect(fixture.frames.slice(start).filter(isUpdate('tool_call_update')).map(updateOf)).toEqual([
+        {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'tc1',
+          title: 'read /a.txt',
+          name: 'read',
+          kind: 'read',
+          status: 'in_progress',
+          locations: [{ path: '/a.txt' }],
+          rawInput: { path: '/a.txt' },
+        },
+        { sessionUpdate: 'tool_call_update', toolCallId: 'tc1', status: 'completed', rawOutput: { content: [] } },
+      ])
+      const kinds = fixture.kinds(start)
+      expect(kinds.indexOf('update:replay_complete')).toBeGreaterThan(kinds.indexOf('update:tool_call_update'))
+    })
+
     it('holds a permission request Pi raises during the replay until after the running snapshot', async () => {
       let entriesReads = 0
       let releaseHistory = (): void => undefined
