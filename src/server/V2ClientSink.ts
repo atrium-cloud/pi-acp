@@ -26,10 +26,24 @@ interface QueuedUpdate {
   readonly reject: (error: unknown) => void
 }
 
+/** Where an inserted prompt's frames go once its message id is known. */
+interface InsertionSlot {
+  frames: QueuedUpdate[] | undefined
+}
+
 interface Hold {
-  readonly queue: QueuedUpdate[]
+  readonly queue: (QueuedUpdate | InsertionSlot)[]
   readonly released: Promise<void>
   readonly release: () => void
+}
+
+/** One prompt insertion's place in its session's frames. */
+export interface InsertionHold {
+  /** Sends the inserted message, and `state` when given, in this place, then what
+   * was held behind it up to the next insertion still open. */
+  insert(messageId: string, content: acpV2.ContentBlock[], state?: ForegroundState): Promise<void>
+  /** Lets what was held behind this place out with nothing inserted. */
+  release(): void
 }
 
 /** Holds every frame of a session while resumes of it replay and synchronize. */
@@ -64,8 +78,8 @@ interface SessionChannel {
   /** Tool calls announced and not yet given a final status. */
   readonly openToolCalls: Set<string>
   readonly permissions: Set<OpenPermission>
-  /** From a cancel until the next prompt: a permission request Pi raises before
-   * its abort lands belongs to cancelled work and is denied unsent. */
+  /** From a cancel until the next run starts: a permission request Pi raises
+   * before its abort lands belongs to cancelled work and is denied unsent. */
   cancelling: boolean
 }
 
@@ -135,32 +149,66 @@ export class V2ClientSink implements ClientSink {
     }
   }
 
-  /** Queues the session's later updates until `release`. */
-  hold(sessionId: string): void {
+  /** Starts a run's frames: lifts the cancel of earlier work and holds what
+   * follows until the run's prompt is inserted. */
+  beginRun(sessionId: string): InsertionHold {
+    this.channel(sessionId).cancelling = false
+    return this.holdInsertion(sessionId)
+  }
+
+  /** Holds the session's later frames behind an insertion whose message id is
+   * still being read. */
+  holdInsertion(sessionId: string): InsertionHold {
     const channel = this.channel(sessionId)
-    channel.cancelling = false
-    if (channel.hold !== null) return
-    let release = (): void => undefined
-    const released = new Promise<void>((resolve) => {
-      release = resolve
-    })
-    channel.hold = { queue: [], released, release }
+    if (channel.hold === null) {
+      let release = (): void => undefined
+      const released = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      channel.hold = { queue: [], released, release }
+    }
+    const hold = channel.hold
+    const slot: InsertionSlot = { frames: undefined }
+    hold.queue.push(slot)
+    const fill = (frames: QueuedUpdate[]): void => {
+      if (slot.frames !== undefined) return
+      slot.frames = frames
+      // A forgotten session sends nothing more.
+      if (this.channels.get(sessionId) !== channel || channel.hold !== hold) {
+        for (const queued of frames) queued.resolve()
+        return
+      }
+      this.drain(sessionId, channel, hold)
+    }
+    return {
+      insert: (messageId, content, state) => {
+        const updates: { update: acpV2.SessionUpdate; state?: ForegroundState['state'] }[] = [
+          { update: { sessionUpdate: 'user_message', messageId, content } },
+        ]
+        if (state !== undefined) updates.push({ update: { sessionUpdate: 'state_update', ...state }, state: state.state })
+        const frames: QueuedUpdate[] = []
+        const sent = updates.map(
+          (entry) => new Promise<void>((resolve, reject) => frames.push({ ...entry, resolve, reject })),
+        )
+        fill(frames)
+        return Promise.all(sent).then(() => undefined)
+      },
+      release: () => fill([]),
+    }
   }
 
-  /** Sends the queued updates in order and resumes direct sending. One synchronous
-   * pass: the write queue keeps call order, so nothing sent later overtakes them. */
-  release(sessionId: string): void {
-    const channel = this.channels.get(sessionId)
-    const hold = channel?.hold ?? null
-    if (channel === undefined || hold === null) return
+  /** Sends the hold's frames in order up to the first insertion still open, and
+   * resumes direct sending once none is. One synchronous pass: the write queue
+   * keeps call order, so nothing sent later overtakes them. */
+  private drain(sessionId: string, channel: SessionChannel, hold: Hold): void {
+    for (let head = hold.queue[0]; head !== undefined; head = hold.queue[0]) {
+      const queued = 'update' in head ? [head] : head.frames
+      if (queued === undefined) return
+      hold.queue.shift()
+      for (const frame of queued) void this.send(sessionId, frame.update, frame.state).then(frame.resolve, frame.reject)
+    }
     channel.hold = null
-    for (const queued of hold.queue) void this.send(sessionId, queued.update).then(queued.resolve, queued.reject)
     hold.release()
-  }
-
-  /** Reports an inserted prompt, past any prompt hold. */
-  sendUserMessage(sessionId: string, messageId: string, content: acpV2.ContentBlock[]): Promise<void> {
-    return this.send(sessionId, { sessionUpdate: 'user_message', messageId, content })
   }
 
   /** Sends a foreground state past any prompt hold; it counts once delivered. */
@@ -233,7 +281,8 @@ export class V2ClientSink implements ClientSink {
     const { hold, gate } = channel
     channel.hold = null
     channel.gate = null
-    for (const queued of [...(hold?.queue ?? []), ...(gate?.queue ?? [])]) queued.resolve()
+    const held = (hold?.queue ?? []).flatMap((item) => ('update' in item ? [item] : (item.frames ?? [])))
+    for (const queued of [...held, ...(gate?.queue ?? [])]) queued.resolve()
     hold?.release()
     gate?.open()
   }

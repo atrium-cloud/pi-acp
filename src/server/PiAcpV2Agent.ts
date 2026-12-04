@@ -6,15 +6,17 @@ import {
   AGENT_VERSION,
   JSONRPC_INTERNAL_ERROR,
   JSONRPC_INVALID_PARAMS,
-  JSONRPC_INVALID_REQUEST,
   JSONRPC_RESOURCE_NOT_FOUND,
   LAUNCH_ENV_METHOD,
   META_KEY_LAUNCH_ENV,
   META_KEY_LAUNCH_ENV_NAMESPACE,
 } from '../constants.js'
+import { PiRpcError } from '../pi/errors.js'
+import type { SteerDisposition } from '../pi/types.js'
+import { parseBuiltinCommand } from '../session/builtinCommands.js'
 import type { PromptInsertion, PromptOutcome, SessionConnection } from '../session/SessionConnection.js'
 import { uuidv7 } from '../session/uuidv7.js'
-import { flattenPromptContent } from '../turn/promptContent.js'
+import { type FlattenedPrompt, flattenPromptContent } from '../turn/promptContent.js'
 import {
   toV1ContentBlocks,
   toV1McpServers,
@@ -25,7 +27,7 @@ import {
 } from '../turn/v2Mappers.js'
 import { asMessage, toRequestError } from './errors.js'
 import type { PiAcpServer } from './PiAcpServer.js'
-import { type ForegroundState, type ResumeGate, V2ClientSink } from './V2ClientSink.js'
+import { type ForegroundState, type InsertionHold, type ResumeGate, V2ClientSink } from './V2ClientSink.js'
 
 const PROMPT_METHOD = acpV2.methods.agent.session.prompt
 const NEW_SESSION_METHOD = acpV2.methods.agent.session.new
@@ -34,13 +36,54 @@ const RESUME_SESSION_METHOD = acpV2.methods.agent.session.resume
 /** Unlike v1, v2 gates stdio behind a capability too; both are served. */
 const MCP_CAPABILITIES: acpV2.McpCapabilities = { stdio: {}, http: {} }
 
-/** The one prompt a session runs at a time. */
-interface ActivePrompt {
-  /** Set once Pi reports the user message; resolves with its id after the
-   * message and `running` are sent and the hold is released. Never rejects. */
-  inserted: Promise<string> | undefined
-  /** Resolves once the turn's final frames are sent. Never rejects. */
+/** Where a prompt not answered yet stands, which decides what its `$/cancel_request` does. */
+type PromptPlace =
+  | { readonly kind: 'held' }
+  | { readonly kind: 'steered' }
+  | { readonly kind: 'running'; readonly abort: AbortController }
+  | { readonly kind: 'inserted' }
+
+/** A `session/prompt` until it is answered. */
+interface PendingPrompt {
+  readonly content: acpV2.ContentBlock[]
+  readonly prompt: FlattenedPrompt
+  readonly signal: AbortSignal
+  place: PromptPlace
+  readonly answer: (messageId: string) => void
+  readonly refuse: (error: unknown) => void
+}
+
+/** A prompt sent to Pi with `steer` that Pi has not reported as a user message. */
+interface SteeredPrompt {
+  readonly pending: PendingPrompt
+  /** Pi acked the steer as queued. */
+  acked: boolean
+  /** A `session/cancel` came after it, so it is answered -32800 if Pi gives it back. */
+  covered: boolean
+}
+
+/** The foreground run in flight, started by one prompt. */
+interface Run {
+  readonly connection: SessionConnection
+  /** Set once Pi reports the run's own prompt as inserted. */
+  inserted: boolean
+  /** Every insertion reported during the run. Never reject. */
+  readonly insertions: Promise<void>[]
+  /** Set by `session/cancel`; no prompt steers into cancelled work. */
+  cancelled: boolean
+  /** Resolves once the run's final frames are sent. Never rejects. */
   settled: Promise<void>
+}
+
+/** A session's prompts: at most one run in flight, plus prompts not inserted yet. */
+interface SessionPrompts {
+  run: Run | undefined
+  /** Prompts waiting for the run in flight to end, in the order received. */
+  readonly held: PendingPrompt[]
+  /** Oldest first: Pi reports steered messages in the order it queued them. */
+  readonly steered: SteeredPrompt[]
+  /** Steer acks and queue clears in flight. Never rejects. */
+  queueWork: Promise<void>
 }
 
 type TurnEnding = { readonly outcome: PromptOutcome } | { readonly error: unknown }
@@ -51,7 +94,7 @@ type TurnEnding = { readonly outcome: PromptOutcome } | { readonly error: unknow
 export class PiAcpV2Agent {
   private readonly server: PiAcpServer
   private sink: V2ClientSink | undefined
-  private readonly prompts = new Map<string, ActivePrompt>()
+  private readonly prompts = new Map<string, SessionPrompts>()
 
   constructor(server: PiAcpServer) {
     this.server = server
@@ -87,9 +130,15 @@ export class PiAcpV2Agent {
     )
   }
 
-  /** Resolves once the session's active prompt, if any, has sent its final frames. */
-  promptSettled(sessionId: string): Promise<void> {
-    return this.prompts.get(sessionId)?.settled ?? Promise.resolve()
+  /** Resolves once the session has no run in flight and the answers to its
+   * prompts are on the wire. Runs follow one another from held prompts, so each
+   * is awaited until none starts. */
+  async promptSettled(sessionId: string): Promise<void> {
+    for (let run = this.prompts.get(sessionId)?.run; run !== undefined; run = this.prompts.get(sessionId)?.run) {
+      await run.settled
+    }
+    // An answer is written a few promise hops after the prompt is answered.
+    await new Promise<void>((resolve) => setImmediate(resolve))
   }
 
   private initialize(): acpV2.InitializeResponse {
@@ -211,84 +260,205 @@ export class PiAcpV2Agent {
 
   private async prompt(context: acpV2.AgentRequestContext<acpV2.PromptRequest>): Promise<acpV2.PromptResponse> {
     const { sessionId, prompt: content } = context.params
-    // Captured once: a close drops the session from the server before its turn settles.
+    // Captured once: a close drops the session from the server before its run settles.
     const connection = this.server.connectionOf(sessionId)
     if (connection === undefined) throw acpV2.RequestError.sessionNotFound(sessionId)
     const prompt = flattenPromptContent(toV1ContentBlocks(content))
-    if (this.prompts.has(sessionId)) {
-      throw new acpV2.RequestError(JSONRPC_INVALID_REQUEST, `${PROMPT_METHOD}: a turn is already in progress for session "${sessionId}"`)
+    let session = this.prompts.get(sessionId)
+    if (session === undefined) {
+      session = { run: undefined, held: [], steered: [], queueWork: Promise.resolve() }
+      this.prompts.set(sessionId, session)
     }
-    const sink = this.requireSink()
-    sink.hold(sessionId)
-    // The request signal goes inert once the response is written, so it only
-    // cancels a prompt that is not inserted yet.
-    const abort = new AbortController()
-    const forwardAbort = (): void => abort.abort()
-    if (context.signal.aborted) abort.abort()
-    else context.signal.addEventListener('abort', forwardAbort, { once: true })
-
+    const prompts = session
+    const signal = context.signal
     return await new Promise<acpV2.PromptResponse>((resolve, reject) => {
-      const active: ActivePrompt = { inserted: undefined, settled: Promise.resolve() }
-      const onUserMessage = (insertion: PromptInsertion): void => {
-        if (active.inserted !== undefined) return
-        // From insertion on, only `session/cancel` stops the work.
-        context.signal.removeEventListener('abort', forwardAbort)
-        const inserted = this.insert({ sessionId, insertion, connection, content, sink })
-        active.inserted = inserted
-        void inserted.then((messageId) => resolve({ messageId }))
+      // The request signal goes inert once the response is written.
+      const onCancelRequest = (): void => this.cancelRequest(prompts, pending)
+      const done = (): void => {
+        pending.place = { kind: 'inserted' }
+        signal.removeEventListener('abort', onCancelRequest)
       }
-      const run = this.server.promptSession({ sessionId, prompt, signal: abort.signal, sink, onUserMessage })
-      this.prompts.set(sessionId, active)
-      active.settled = this.settle(sessionId, run, active, reject)
+      const pending: PendingPrompt = {
+        content,
+        prompt,
+        signal,
+        place: { kind: 'held' },
+        answer: (messageId) => {
+          done()
+          resolve({ messageId })
+        },
+        refuse: (error) => {
+          done()
+          reject(error)
+        },
+      }
+      signal.addEventListener('abort', onCancelRequest, { once: true })
+      this.accept(sessionId, prompts, connection, pending)
     })
   }
 
-  /** Reports the inserted message and `running`, then lets the held turn output
-   * follow. An inserted prompt is never answered with an error, so a failed id
-   * read falls back to a minted id. */
-  private async insert(turn: {
-    readonly sessionId: string
-    readonly insertion: PromptInsertion
-    readonly connection: SessionConnection
-    readonly content: acpV2.ContentBlock[]
-    readonly sink: V2ClientSink
-  }): Promise<string> {
-    const { sessionId, sink } = turn
-    const messageId = turn.insertion === 'stored' ? await storedMessageId(sessionId, turn.connection) : uuidv7()
-    const sent = [
-      sink.sendUserMessage(sessionId, messageId, turn.content),
-      sink.sendState(sessionId, { state: 'running' }),
-    ]
-    sink.release(sessionId)
-    for (const result of await Promise.allSettled(sent)) {
-      if (result.status === 'rejected') console.error(lifecycleLogLine(sessionId, `failed to report the inserted prompt: ${asMessage(result.reason)}`))
+  /** Starts a run with the prompt, steers it into the run in flight, or holds it. */
+  private accept(sessionId: string, session: SessionPrompts, connection: SessionConnection, pending: PendingPrompt): void {
+    if (pending.signal.aborted) {
+      pending.refuse(cancelledBeforeInsertion())
+      return
     }
-    return messageId
+    const run = session.run
+    if (run === undefined) this.startRun(sessionId, session, connection, pending)
+    else if (canSteer(session, run, pending)) this.steer(sessionId, session, run, pending)
+    else holdPrompts(session, [pending], 'back')
   }
 
-  /** Answers a prompt that never got inserted, or reports the inserted turn's end. */
-  private async settle(
+  private startRun(sessionId: string, session: SessionPrompts, connection: SessionConnection, pending: PendingPrompt): void {
+    const sink = this.requireSink()
+    const hold = sink.beginRun(sessionId)
+    const abort = new AbortController()
+    if (pending.signal.aborted) abort.abort()
+    pending.place = { kind: 'running', abort }
+    const run: Run = { connection, inserted: false, insertions: [], cancelled: false, settled: Promise.resolve() }
+    session.run = run
+    const onUserMessage = (insertion: PromptInsertion): void => {
+      if (!run.inserted) {
+        run.inserted = true
+        // From insertion on, only `session/cancel` stops the work.
+        pending.place = { kind: 'inserted' }
+        this.insert(sessionId, run, { pending, hold, stored: insertion === 'stored', state: { state: 'running' } })
+        return
+      }
+      if (insertion === 'stored') this.insertSteered(sessionId, session, run)
+    }
+    const outcome = this.server.promptSession({ sessionId, prompt: pending.prompt, signal: abort.signal, sink, onUserMessage })
+    run.settled = this.settle({ sessionId, session, run, outcome, pending, hold })
+  }
+
+  /** Reports an inserted prompt in its hold's place, then answers it. An inserted
+   * prompt is never answered with an error, so a failed id read falls back to a
+   * minted id. The id read starts here, while Pi's report is the latest. */
+  private insert(
     sessionId: string,
-    run: Promise<PromptOutcome>,
-    active: ActivePrompt,
-    reject: (error: unknown) => void,
-  ): Promise<void> {
+    run: Run,
+    insertion: { pending: PendingPrompt; hold: InsertionHold; stored: boolean; state?: ForegroundState },
+  ): void {
+    const { pending, hold, state } = insertion
+    const messageId = insertion.stored ? storedMessageId(sessionId, run.connection) : Promise.resolve(uuidv7())
+    run.insertions.push(
+      messageId.then(async (id) => {
+        try {
+          await hold.insert(id, pending.content, state)
+        } catch (error) {
+          console.error(lifecycleLogLine(sessionId, `failed to report the inserted prompt: ${asMessage(error)}`))
+        }
+        pending.answer(id)
+      }),
+    )
+  }
+
+  /** Pi reported a user message after the run's own: the oldest steered prompt landed. */
+  private insertSteered(sessionId: string, session: SessionPrompts, run: Run): void {
+    const steered = session.steered.shift()
+    if (steered === undefined) {
+      console.error(lifecycleLogLine(sessionId, 'ignoring a user message Pi reported that no steered prompt accounts for'))
+      return
+    }
+    steered.pending.place = { kind: 'inserted' }
+    // No state goes with it: the run already reports one, `requires_action` included.
+    this.insert(sessionId, run, { pending: steered.pending, hold: this.requireSink().holdInsertion(sessionId), stored: true })
+  }
+
+  private steer(sessionId: string, session: SessionPrompts, run: Run, pending: PendingPrompt): void {
+    const steered: SteeredPrompt = { pending, acked: false, covered: false }
+    pending.place = { kind: 'steered' }
+    session.steered.push(steered)
+    const acked = run.connection.steer(pending.prompt).then(
+      (disposition) => this.steerAcked(sessionId, session, run, steered, disposition),
+      (error: unknown) => this.steerFailed(sessionId, session, steered, error),
+    )
+    trackQueueWork(session, acked)
+  }
+
+  private steerAcked(
+    sessionId: string,
+    session: SessionPrompts,
+    run: Run,
+    steered: SteeredPrompt,
+    disposition: SteerDisposition,
+  ): void {
+    switch (disposition) {
+      case 'queued':
+        steered.acked = true
+        return
+      case 'handled':
+        // An extension's input handler consumed it, so it is inserted unstored, like a handled prompt.
+        if (!withdraw(session.steered, steered)) return
+        steered.pending.place = { kind: 'inserted' }
+        this.insert(sessionId, run, { pending: steered.pending, hold: this.requireSink().holdInsertion(sessionId), stored: false })
+        return
+    }
+  }
+
+  /** Only Pi's own refusal says the prompt never queued; after any other failure it may have. */
+  private steerFailed(sessionId: string, session: SessionPrompts, steered: SteeredPrompt, error: unknown): void {
+    if (!withdraw(session.steered, steered)) return
+    if (!(error instanceof PiRpcError)) {
+      // A close stops the transport under a steer in flight; that prompt was dropped, not failed.
+      const closed = this.server.connectionOf(sessionId) === undefined
+      steered.pending.refuse(closed ? cancelledBeforeInsertion() : toRequestError(error))
+      return
+    }
+    if (steered.covered) {
+      steered.pending.refuse(cancelledBeforeInsertion())
+      return
+    }
+    console.error(lifecycleLogLine(sessionId, 'Pi refused to steer a prompt into the running turn; holding it'))
+    holdPrompts(session, [steered.pending], 'front')
+  }
+
+  /** `$/cancel_request` withdraws a held prompt and cancels a run its prompt
+   * started until insertion. A steered prompt is in Pi's queue and stays there. */
+  private cancelRequest(session: SessionPrompts, pending: PendingPrompt): void {
+    switch (pending.place.kind) {
+      case 'held':
+        withdraw(session.held, pending)
+        pending.refuse(cancelledBeforeInsertion())
+        return
+      case 'running':
+        pending.place.abort.abort()
+        return
+      case 'steered':
+      case 'inserted':
+        return
+    }
+  }
+
+  /** Answers a run's prompt that never got inserted, or reports the run's end,
+   * then hands the session to its next held prompt. */
+  private async settle(turn: {
+    readonly sessionId: string
+    readonly session: SessionPrompts
+    readonly run: Run
+    readonly outcome: Promise<PromptOutcome>
+    readonly pending: PendingPrompt
+    readonly hold: InsertionHold
+  }): Promise<void> {
+    const { sessionId, session, run } = turn
     const sink = this.requireSink()
     let ending: TurnEnding
     try {
-      ending = { outcome: await run }
+      ending = { outcome: await turn.outcome }
     } catch (error) {
       ending = { error }
     }
     try {
-      if (active.inserted === undefined) {
-        sink.release(sessionId)
-        reject(notInsertedError(ending))
+      await queueSettled(session)
+      if (session.steered.length > 0 && this.isLive(sessionId, run)) await this.reclaimLeftSteers(sessionId, session, run)
+      if (!run.inserted) {
+        turn.hold.release()
+        turn.pending.refuse(notInsertedError(ending))
         return
       }
-      await active.inserted
-      // The prompt response is written a few promise hops after insertion
-      // resolves it; one macrotask puts it on the wire ahead of these frames.
+      await Promise.all(run.insertions)
+      // A prompt response is written a few promise hops after its insertion
+      // answers it; one macrotask puts it on the wire ahead of these frames.
       await new Promise<void>((resolve) => setImmediate(resolve))
       if ('error' in ending) {
         // A failed turn can leave a permission request open at the client.
@@ -302,33 +472,91 @@ export class PiAcpV2Agent {
     } catch (error) {
       console.error(lifecycleLogLine(sessionId, `failed to report the end of the turn: ${asMessage(error)}`))
     } finally {
-      if (this.prompts.get(sessionId) === active) this.prompts.delete(sessionId)
+      if (session.run === run) session.run = undefined
+      this.startNext(sessionId, session, run)
     }
   }
 
-  private cancel(sessionId: string): void {
-    if (this.prompts.has(sessionId)) this.sink?.cancelPermissions(sessionId)
-    this.server.cancel({ sessionId })
+  /** Takes back the steered prompts Pi still queues after the run, which would
+   * land in the next one. Pi reports a steered message before it answers a later
+   * command, so one neither reported nor removed is lost. */
+  private async reclaimLeftSteers(sessionId: string, session: SessionPrompts, run: Run): Promise<void> {
+    try {
+      reclaim(session, (await run.connection.clearQueue()).length)
+    } catch (error) {
+      console.error(lifecycleLogLine(sessionId, `failed to clear Pi's queue after the run: ${asMessage(error)}`))
+    }
+    for (const steered of session.steered.splice(0)) {
+      steered.pending.refuse(
+        new acpV2.RequestError(JSONRPC_INTERNAL_ERROR, `${PROMPT_METHOD}: the steered prompt was neither inserted nor taken back from Pi's queue`),
+      )
+    }
   }
 
-  /** The core close abandons the turn; its `idle` goes out before the response,
-   * and nothing for the session after it. */
+  /** Starts the next held prompt; once the session is closed or its subprocess
+   * died, answers every prompt left instead. */
+  private startNext(sessionId: string, session: SessionPrompts, run: Run): void {
+    const connection = this.server.connectionOf(sessionId)
+    const dead = run.connection.dead
+    if (connection !== run.connection || dead !== null) {
+      const error = dead === null ? cancelledBeforeInsertion() : toRequestError(dead)
+      const left = [...session.held.splice(0), ...session.steered.splice(0).map((steered) => steered.pending)]
+      for (const pending of left) pending.refuse(error)
+    }
+    const next = session.held.shift()
+    if (next !== undefined && connection !== undefined) this.startRun(sessionId, session, connection, next)
+    else if (session.run === undefined && this.prompts.get(sessionId) === session) this.prompts.delete(sessionId)
+  }
+
+  private isLive(sessionId: string, run: Run): boolean {
+    return this.server.connectionOf(sessionId) === run.connection && run.connection.dead === null
+  }
+
+  /** Answers every prompt not inserted yet -32800 and stops the run. Pi's queue
+   * is cleared just ahead of the abort, so each steered prompt either lands
+   * first or comes back. */
+  private cancel(sessionId: string): void {
+    const session = this.prompts.get(sessionId)
+    const run = session?.run
+    if (session === undefined || run === undefined) {
+      this.server.cancel({ sessionId })
+      return
+    }
+    this.sink?.cancelPermissions(sessionId)
+    run.cancelled = true
+    for (const pending of session.held.splice(0)) pending.refuse(cancelledBeforeInsertion())
+    if (session.steered.length === 0) {
+      this.server.cancel({ sessionId })
+      return
+    }
+    for (const steered of session.steered) steered.covered = true
+    const cleared = run.connection.cancelClearingQueue().then(
+      (removed) => reclaim(session, removed.length),
+      (error: unknown) => {
+        console.error(lifecycleLogLine(sessionId, `failed to clear Pi's queue on cancel: ${asMessage(error)}`))
+      },
+    )
+    trackQueueWork(session, cleared)
+  }
+
+  /** The core close abandons the run; its `idle` goes out and every prompt not
+   * inserted is answered -32800 before the response, and nothing of the
+   * session after it. */
   private async closeSession(sessionId: string): Promise<acpV2.CloseSessionResponse> {
-    const settled = this.promptSettled(sessionId)
     if (this.server.connectionOf(sessionId) === undefined) {
-      // An earlier close may still be sending the turn's final frames.
-      await settled
+      // An earlier close may still be sending the run's final frames.
+      await this.promptSettled(sessionId)
       return {}
     }
     const sink = this.requireSink()
     sink.cancelPermissions(sessionId)
     await this.server.closeSession({ params: { sessionId } })
-    await settled
+    await this.promptSettled(sessionId)
     sink.forget(sessionId)
     return {}
   }
 
-  /** The core delete closes a live session first, which settles its turn like a close. */
+  /** The core delete closes a live session first, which settles its run like a close. */
   private async deleteSession(sessionId: string): Promise<acpV2.DeleteSessionResponse> {
     const sink = this.requireSink()
     sink.cancelPermissions(sessionId)
@@ -347,9 +575,71 @@ export class PiAcpV2Agent {
   }
 }
 
+/** Only into a Pi turn that reported its own prompt and still runs, and behind
+ * no held prompt or unacked steer, so prompts are inserted in the order received. */
+function canSteer(session: SessionPrompts, run: Run, pending: PendingPrompt): boolean {
+  return (
+    !run.cancelled &&
+    run.connection.hasUnsettledTurnInStore &&
+    session.held.length === 0 &&
+    session.steered.every((steered) => steered.acked) &&
+    parseBuiltinCommand(pending.prompt.message) === undefined
+  )
+}
+
+/** Holds prompts until the run in flight ends; one whose request was cancelled meanwhile is answered -32800. */
+function holdPrompts(session: SessionPrompts, prompts: readonly PendingPrompt[], end: 'front' | 'back'): void {
+  const kept = prompts.filter((pending) => {
+    if (!pending.signal.aborted) return true
+    pending.refuse(cancelledBeforeInsertion())
+    return false
+  })
+  for (const pending of kept) pending.place = { kind: 'held' }
+  if (end === 'front') session.held.unshift(...kept)
+  else session.held.push(...kept)
+}
+
+/** Takes back the `removed` newest acked steered prompts Pi dropped from its
+ * queue: one a cancel covered is answered -32800, the rest are held ahead of
+ * everything held, since they were received first. */
+function reclaim(session: SessionPrompts, removed: number): void {
+  const acked = session.steered.filter((steered) => steered.acked)
+  const reclaimed = acked.slice(Math.max(0, acked.length - removed))
+  for (const steered of reclaimed) {
+    withdraw(session.steered, steered)
+    if (steered.covered) steered.pending.refuse(cancelledBeforeInsertion())
+  }
+  const requeued = reclaimed.filter((steered) => !steered.covered).map((steered) => steered.pending)
+  holdPrompts(session, requeued, 'front')
+}
+
+function trackQueueWork(session: SessionPrompts, work: Promise<void>): void {
+  session.queueWork = Promise.all([session.queueWork, work]).then(() => undefined)
+}
+
+/** Waits out Pi queue work, including any a cancel adds meanwhile. */
+async function queueSettled(session: SessionPrompts): Promise<void> {
+  for (let work = session.queueWork; ; work = session.queueWork) {
+    await work
+    if (work === session.queueWork) return
+  }
+}
+
+/** Removes `item` from `list`; false when it was no longer there. */
+function withdraw<T>(list: T[], item: T): boolean {
+  const index = list.indexOf(item)
+  if (index === -1) return false
+  list.splice(index, 1)
+  return true
+}
+
+function cancelledBeforeInsertion(): acpV2.RequestError {
+  return acpV2.RequestError.requestCancelled(undefined, `${PROMPT_METHOD} was cancelled before its user message was inserted`)
+}
+
 async function storedMessageId(sessionId: string, connection: SessionConnection): Promise<string> {
   try {
-    return await connection.lastUserEntryId()
+    return await connection.reportedUserEntryId()
   } catch (error) {
     console.error(lifecycleLogLine(sessionId, `failed to read the user message's Pi entry id, minting one: ${asMessage(error)}`))
     return uuidv7()
@@ -359,9 +649,7 @@ async function storedMessageId(sessionId: string, connection: SessionConnection)
 function notInsertedError(ending: TurnEnding): acpV2.RequestError {
   if ('error' in ending) return toRequestError(ending.error)
   const stopReason = ending.outcome.stopReason
-  if (stopReason === 'cancelled') {
-    return acpV2.RequestError.requestCancelled(undefined, `${PROMPT_METHOD} was cancelled before its user message was inserted`)
-  }
+  if (stopReason === 'cancelled') return cancelledBeforeInsertion()
   return new acpV2.RequestError(
     JSONRPC_INTERNAL_ERROR,
     `${PROMPT_METHOD}: the turn ended "${stopReason}" without reporting its user message`,

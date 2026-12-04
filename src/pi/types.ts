@@ -15,3 +15,6 @@ export type {
 
 /** Pi's `PromptDisposition`, which the package root does not re-export. */
 export type PromptDisposition = Extract<RpcResponse, { command: 'prompt'; success: true }>['data']['disposition']
+
+/** How Pi took a `steer`: queued into the running turn, or consumed by an extension's input handler. */
+export type SteerDisposition = Extract<RpcResponse, { command: 'steer'; success: true }>['data']['disposition']

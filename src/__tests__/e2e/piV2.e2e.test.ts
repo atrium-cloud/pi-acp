@@ -30,6 +30,11 @@ const ECHO_MARKER = 'pi-e2e-ok'
 const ECHO_PROMPT = `Reply with exactly ${ECHO_MARKER} and nothing else.`
 /** A turn that stays inside a running tool for as long as the cancel needs to land. */
 const SLEEP_PROMPT = 'Use your bash tool to run `sleep 30` and tell me when it finishes.'
+/** A turn whose tool runs long enough for a second prompt to arrive, then ends on its own. */
+const SHORT_SLEEP_PROMPT = 'Use your bash tool to run `sleep 5` and tell me when it finishes.'
+const STEERED_PROMPT = 'Also tell me the current year.'
+/** How long the session stays quiet after its idle, so a second run would have shown. */
+const AFTER_IDLE_QUIET_MS = 1_000
 const POLL_INTERVAL_MS = 50
 /** Pi's own entry ids; an id the adapter minted in their place is a UUID. */
 const PI_ENTRY_ID_PATTERN = /^[0-9a-f]{8}$/
@@ -245,6 +250,48 @@ describeE2E('pi live turns over ACP v2', () => {
 
       const idle = await agent.waitForFrame(isIdleOf(sessionId), E2E_TURN_TIMEOUT_MS)
       expect((idle['params'] as { update: unknown }).update).toMatchObject({ state: 'idle', stopReason: 'cancelled' })
+    },
+    E2E_BOOT_AND_TURN_TIMEOUT_MS,
+  )
+
+  it(
+    'steers a prompt sent during a slow shell tool into the turn under its own entry id, and ends idle end_turn once',
+    async () => {
+      agent = await spawnRawV2Agent()
+      const sessionId = await openPinnedV2Session(agent)
+      const start = agent.frames.length
+
+      const first = await agent.request(
+        acpV2.methods.agent.session.prompt,
+        { sessionId, prompt: [{ type: 'text', text: SHORT_SLEEP_PROMPT }] },
+        E2E_TURN_TIMEOUT_MS,
+      )
+      // `running` after `requires_action`: the shell was allowed and is running.
+      await vi.waitFor(
+        () => {
+          const states = (agent?.updates(sessionId, start) ?? []).filter((update) => update['sessionUpdate'] === 'state_update')
+          expect(states.map((update) => update['state']).slice(-2)).toEqual(['requires_action', 'running'])
+        },
+        { timeout: E2E_TURN_TIMEOUT_MS, interval: POLL_INTERVAL_MS },
+      )
+      const second = await agent.request(
+        acpV2.methods.agent.session.prompt,
+        { sessionId, prompt: [{ type: 'text', text: STEERED_PROMPT }] },
+        E2E_TURN_TIMEOUT_MS,
+      )
+      const idle = await agent.waitForFrame(isIdleOf(sessionId), E2E_TURN_TIMEOUT_MS)
+      await new Promise((resolve) => setTimeout(resolve, AFTER_IDLE_QUIET_MS))
+
+      const firstId = (first['result'] as { messageId?: unknown } | undefined)?.messageId
+      const secondId = (second['result'] as { messageId?: unknown } | undefined)?.messageId
+      expect(firstId).toMatch(PI_ENTRY_ID_PATTERN)
+      expect(secondId).toMatch(PI_ENTRY_ID_PATTERN)
+      expect(secondId).not.toBe(firstId)
+      const updates = agent.updates(sessionId, start)
+      const userMessages = updates.filter((update) => update['sessionUpdate'] === 'user_message')
+      expect(userMessages.map((update) => update['messageId'])).toEqual([firstId, secondId])
+      expect(updates.filter((update) => update['sessionUpdate'] === 'state_update' && update['state'] === 'idle')).toHaveLength(1)
+      expect((idle['params'] as { update: unknown }).update).toMatchObject({ state: 'idle', stopReason: 'end_turn' })
     },
     E2E_BOOT_AND_TURN_TIMEOUT_MS,
   )

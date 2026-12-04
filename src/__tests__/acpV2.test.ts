@@ -1,5 +1,5 @@
 import * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { AGENT_NAME, AGENT_TITLE, AGENT_VERSION, ENV_MCP_SERVERS, MCP_EXPOSURE, resolveProtocol } from '../constants.js'
 import { encodeSentinelTitle } from '../permissions/gate.js'
@@ -15,7 +15,7 @@ import {
   updateKind,
   updateOf,
 } from './acpV2TestFixture.js'
-import { DEFAULT_TURN_USAGE, type FakePiSpec } from './fixtures/fakePiClient.js'
+import { DEFAULT_TURN_USAGE, type FakePiSpec, UNREAD_SOURCE_INFO } from './fixtures/fakePiClient.js'
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -23,6 +23,9 @@ const ABS_CWD = '/tmp/pi-acp-session'
 const PROMPT = [{ type: 'text', text: 'hi' }]
 const USER_ENTRY_ID = 'entry-u1'
 const USER_ENTRY = { type: 'message', id: USER_ENTRY_ID, parentId: null, message: { role: 'user', content: 'hi' } }
+const FOLLOW_UP = 'also check b.txt'
+const IMAGE = { type: 'image', data: 'aGk=', mimeType: 'image/png' }
+const CANCELLED = { code: -32_800 }
 const METHOD = {
   new: acpV2.methods.agent.session.new,
   prompt: acpV2.methods.agent.session.prompt,
@@ -67,6 +70,11 @@ const isUpdate = (kind: string) => (frame: Frame): boolean => updateKind(frame) 
 const isState = (state: string) => (frame: Frame): boolean =>
   updateKind(frame) === 'state_update' && updateOf(frame)['state'] === state
 const isResponseTo = (id: number) => (frame: Frame): boolean => frame['id'] === id && !('method' in frame)
+
+/** A transcript's updates alone, for where responses have no fixed place. */
+function updatesOf(frames: unknown): unknown[] {
+  return (frames as Record<string, unknown>[]).filter((frame) => 'sessionUpdate' in frame)
+}
 
 /** The frames from `from` on as a readable transcript: each update, each
  * response's result or error, each agent request's method. */
@@ -785,17 +793,325 @@ describe('ACP v2 agent', () => {
     })
   })
 
-  it('refuses a second prompt while a turn is active', async () => {
-    fixture = await createAcpV2TestFixture({ entries: [USER_ENTRY], onPrompt: startTurn })
-    const sessionId = await fixture.newSession()
+  describe('prompts during active work', () => {
+    /** Pi's session tree: each stored user message is the child of the one before. */
+    let tree: { type: 'message'; id: string; parentId: string | null; message: unknown }[] = []
 
-    await fixture.request(METHOD.prompt, { sessionId, prompt: PROMPT })
-    const second = await fixture.request(METHOD.prompt, { sessionId, prompt: PROMPT })
-    fixture.fake.emit(assistantEnd('stop'))
-    fixture.fake.emit(settled(false))
-    await fixture.waitForFrame(isState('idle'))
+    const requireFixture = (): AcpV2TestFixture => {
+      if (fixture === undefined) throw new Error('acp v2 test: no fixture')
+      return fixture
+    }
+    const textPrompt = (text: string): unknown[] => [{ type: 'text', text }]
+    const callTypes = (): unknown[] => requireFixture().fake.calls.map((call) => call['type'])
+    const storeAndReport = (emit: Emit, text: string): void => {
+      tree.push({ type: 'message', id: `entry-u${tree.length + 1}`, parentId: tree.at(-1)?.id ?? null, message: { role: 'user', content: text } })
+      emit({ type: 'message_start', message: { role: 'user', content: text } } as never)
+      emit({ type: 'message_end', message: { role: 'user', content: text } } as never)
+    }
+    /** Pi starts a run for each prompt, then stores and reports its user message. */
+    const runEachPrompt = (emit: Emit): void => {
+      const message = String(requireFixture().fake.calls.at(-1)?.['message'])
+      emit({ type: 'agent_start' } as never)
+      storeAndReport(emit, message)
+    }
+    /** Pi lands its oldest steered message at a turn boundary. */
+    const landSteer = (): void => {
+      const { fake } = requireFixture()
+      const message = fake.steering.shift()
+      if (message === undefined) throw new Error('acp v2 test: nothing is steered')
+      storeAndReport(fake.emit, message)
+    }
+    const endTurn = (text: string): void => {
+      const { fake } = requireFixture()
+      fake.emit({ type: 'message_start', message: { role: 'assistant' } } as never)
+      fake.emit(textDelta(text))
+      fake.emit(assistantEnd('stop'))
+      fake.emit(settled(false))
+    }
+    /** Waits until Pi queued `count` steers and the adapter has read the acks. */
+    const steersAcked = async (count: number): Promise<void> => {
+      await vi.waitFor(() => expect(requireFixture().fake.steering).toHaveLength(count))
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    /** Opens a session whose first prompt is inserted and running a read tool. */
+    const openWithToolCall = async (spec: Partial<FakePiSpec> = {}): Promise<string> => {
+      fixture = await createAcpV2TestFixture({ entries: () => tree, onPrompt: runEachPrompt, ...spec })
+      const sessionId = await fixture.newSession()
+      await fixture.request(METHOD.prompt, { sessionId, prompt: PROMPT })
+      fixture.fake.emit(toolStart('tc1', 'read', { path: '/a.txt' }))
+      await fixture.waitForFrame(isUpdate('tool_call_update'))
+      return sessionId
+    }
+    const finishTool = (): void => {
+      requireFixture().fake.emit({ type: 'tool_execution_end', toolCallId: 'tc1', toolName: 'read', result: { content: [] }, isError: false } as never)
+    }
 
-    expect(second['error']).toMatchObject({ code: -32_600, message: expect.stringContaining('session/prompt: a turn is already in progress') })
+    beforeEach(() => {
+      tree = []
+    })
+
+    it('steers a prompt sent during a tool call into the turn and answers it with its own entry id', async () => {
+      const sessionId = await openWithToolCall()
+      const opened = requireFixture()
+      const start = opened.frames.length
+      const content = [{ type: 'text', text: FOLLOW_UP }, IMAGE]
+
+      const id = opened.send(METHOD.prompt, { sessionId, prompt: content })
+      await steersAcked(1)
+      finishTool()
+      landSteer()
+      endTurn('Checked both')
+      await opened.waitForFrame(isState('idle'))
+
+      expect(opened.fake.calls.find((call) => call['type'] === 'steer')).toEqual({ type: 'steer', message: FOLLOW_UP, images: [IMAGE] })
+      // After the first prompt and its id read: the steer, the second id read, then the end-of-turn title and usage.
+      expect(callTypes().slice(callTypes().indexOf('steer'))).toEqual(['steer', 'get_entries', 'set_session_name', 'get_session_stats'])
+      expect(opened.frames.find(isResponseTo(id))?.['result']).toEqual({ messageId: 'entry-u2' })
+      // The response may go out anywhere after its user message.
+      expect(updatesOf(transcript(opened, start))).toEqual([
+        { sessionUpdate: 'tool_call_update', toolCallId: 'tc1', status: 'completed', rawOutput: { content: [] } },
+        { sessionUpdate: 'user_message', messageId: 'entry-u2', content },
+        { sessionUpdate: 'agent_message_chunk', messageId: '<uuid-1>', content: { type: 'text', text: 'Checked both' } },
+        { sessionUpdate: 'usage_update', used: 1234, size: 200_000, cost: { amount: 0.05, currency: 'USD' } },
+        { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn', usage: DEFAULT_TURN_USAGE },
+      ])
+      const kinds = opened.kinds(start)
+      expect(kinds.indexOf('response:session/prompt')).toBeGreaterThan(kinds.indexOf('update:user_message'))
+      expect(callTypes()).not.toContain('clear_queue')
+    })
+
+    it('answers two steered prompts with their own entry ids when both land before the first id read returns', async () => {
+      let entriesHeld = false
+      let releaseEntries = (): void => undefined
+      const heldEntries = new Promise<void>((resolve) => {
+        releaseEntries = resolve
+      })
+      let landOnSteer = false
+      const sessionId = await openWithToolCall({
+        onEntries: () => (entriesHeld ? heldEntries : Promise.resolve()),
+        // Pi can report a steered message in the same stdout chunk as the steer's ack.
+        onSteer: () => {
+          if (landOnSteer) landSteer()
+        },
+      })
+      const opened = requireFixture()
+      const start = opened.frames.length
+      entriesHeld = true
+      finishTool()
+
+      landOnSteer = true
+      const first = opened.send(METHOD.prompt, { sessionId, prompt: textPrompt('first follow-up') })
+      await vi.waitFor(() => expect(callTypes()).toContain('steer'))
+      await new Promise((resolve) => setImmediate(resolve))
+      landOnSteer = false
+      const second = opened.send(METHOD.prompt, { sessionId, prompt: textPrompt('second follow-up') })
+      await steersAcked(1)
+      landSteer()
+      endTurn('Done')
+      releaseEntries()
+      await opened.waitForFrame(isState('idle'))
+
+      expect(opened.frames.find(isResponseTo(first))?.['result']).toEqual({ messageId: 'entry-u2' })
+      expect(opened.frames.find(isResponseTo(second))?.['result']).toEqual({ messageId: 'entry-u3' })
+      const messages = opened.frames.slice(start).filter(isUpdate('user_message')).map(updateOf)
+      expect(messages.map((message) => message['messageId'])).toEqual(['entry-u2', 'entry-u3'])
+      expect(opened.kinds(start).filter((kind) => kind.startsWith('update:'))).toEqual([
+        'update:tool_call_update',
+        'update:user_message',
+        'update:user_message',
+        'update:agent_message_chunk',
+        'update:usage_update',
+        'update:state_update:idle',
+      ])
+    })
+
+    it('holds a built-in command and every prompt after it, then runs each as its own run in order', async () => {
+      const sessionId = await openWithToolCall()
+      const opened = requireFixture()
+      const start = opened.frames.length
+
+      const command = opened.send(METHOD.prompt, { sessionId, prompt: textPrompt('/session') })
+      const after = opened.send(METHOD.prompt, { sessionId, prompt: textPrompt(FOLLOW_UP) })
+      await new Promise((resolve) => setImmediate(resolve))
+      finishTool()
+      endTurn('Done')
+      await vi.waitFor(() => expect(opened.fake.calls.filter((call) => call['type'] === 'prompt')).toHaveLength(2))
+      endTurn('Checked')
+      await vi.waitFor(() => expect(opened.frames.filter(isState('idle'))).toHaveLength(3))
+
+      expect(callTypes()).not.toContain('steer')
+      expect(opened.fake.calls.filter((call) => call['type'] === 'prompt').map((call) => call['message'])).toEqual(['hi', FOLLOW_UP])
+      const kinds = opened.kinds(start)
+      expect(kinds.filter((kind) => kind.startsWith('update:'))).toEqual([
+        'update:tool_call_update',
+        'update:agent_message_chunk',
+        'update:usage_update',
+        'update:state_update:idle',
+        'update:user_message',
+        'update:state_update:running',
+        'update:agent_message_chunk',
+        'update:state_update:idle',
+        'update:user_message',
+        'update:state_update:running',
+        'update:agent_message_chunk',
+        'update:usage_update',
+        'update:state_update:idle',
+      ])
+      // Each held prompt is answered within its own run.
+      const idles = kinds.flatMap((kind, index) => (kind === 'update:state_update:idle' ? [index] : []))
+      const answered = [command, after].map((id) => opened.frames.indexOf(opened.frames.find(isResponseTo(id)) ?? {}) - start)
+      expect(answered[0]).toBeGreaterThan(idles[0] ?? Infinity)
+      expect(answered[0]).toBeLessThan(idles[1] ?? -1)
+      expect(answered[1]).toBeGreaterThan(idles[1] ?? Infinity)
+      expect(opened.frames.find(isResponseTo(after))?.['result']).toEqual({ messageId: 'entry-u2' })
+      expect(opened.frames.find(isResponseTo(command))?.['result']).toMatchObject({ messageId: expect.any(String) })
+    })
+
+    it('holds a prompt Pi refuses to steer and runs it once the turn ends', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const sessionId = await openWithToolCall({
+        commands: [...defaultFakePiSpec().commands, { name: 'deploy', source: 'extension', sourceInfo: UNREAD_SOURCE_INFO }],
+        promptDisposition: (message) => (message.startsWith('/deploy') ? 'handled' : 'started'),
+        onPrompt: (emit) => {
+          if (!String(requireFixture().fake.calls.at(-1)?.['message']).startsWith('/deploy')) runEachPrompt(emit)
+        },
+      })
+      const opened = requireFixture()
+
+      const id = opened.send(METHOD.prompt, { sessionId, prompt: textPrompt('/deploy now') })
+      await vi.waitFor(() => expect(callTypes()).toContain('steer'))
+      finishTool()
+      endTurn('Done')
+      const response = await opened.waitForFrame(isResponseTo(id))
+      await vi.waitFor(() => expect(opened.frames.filter(isState('idle'))).toHaveLength(2))
+
+      expect(response['result']).toMatchObject({ messageId: expect.any(String) })
+      expect(opened.fake.calls.filter((call) => call['type'] === 'prompt').map((call) => call['message'])).toEqual(['hi', '/deploy now'])
+      expect(opened.fake.steering).toEqual([])
+    })
+
+    it('takes a steered prompt back from Pi when the turn ends before it lands, and runs it next', async () => {
+      const sessionId = await openWithToolCall()
+      const opened = requireFixture()
+      const start = opened.frames.length
+
+      const id = opened.send(METHOD.prompt, { sessionId, prompt: textPrompt(FOLLOW_UP) })
+      await steersAcked(1)
+      finishTool()
+      endTurn('Done')
+      await vi.waitFor(() => expect(opened.fake.calls.filter((call) => call['type'] === 'prompt')).toHaveLength(2))
+      endTurn('Checked')
+      await vi.waitFor(() => expect(opened.frames.filter(isState('idle'))).toHaveLength(2))
+
+      const types = callTypes()
+      expect(types.indexOf('clear_queue')).toBeGreaterThan(types.indexOf('steer'))
+      expect(types.lastIndexOf('prompt')).toBeGreaterThan(types.indexOf('clear_queue'))
+      expect(opened.frames.find(isResponseTo(id))?.['result']).toEqual({ messageId: 'entry-u2' })
+      expect(opened.kinds(start).slice(3)).toEqual([
+        'update:state_update:idle',
+        'update:user_message',
+        'update:state_update:running',
+        'response:session/prompt',
+        'update:agent_message_chunk',
+        'update:usage_update',
+        'update:state_update:idle',
+      ])
+    })
+
+    it('cancels a steered and a held prompt with -32800, clearing Pi\'s queue just ahead of the abort', async () => {
+      const sessionId = await openWithToolCall()
+      const opened = requireFixture()
+
+      const callsBefore = opened.fake.calls.length
+      const steered = opened.send(METHOD.prompt, { sessionId, prompt: textPrompt(FOLLOW_UP) })
+      await steersAcked(1)
+      const held = opened.send(METHOD.prompt, { sessionId, prompt: textPrompt('/session') })
+      await new Promise((resolve) => setImmediate(resolve))
+      await opened.notify(METHOD.cancel, { sessionId })
+      const responses = await Promise.all([opened.waitForFrame(isResponseTo(steered)), opened.waitForFrame(isResponseTo(held))])
+      opened.fake.emit(settled(true))
+      await opened.waitForFrame(isState('idle'))
+      await new Promise((resolve) => setImmediate(resolve))
+
+      // The cancelled turn still reads its title and usage; nothing runs after it.
+      expect(callTypes().slice(callsBefore)).toEqual(['steer', 'clear_queue', 'abort', 'set_session_name', 'get_session_stats'])
+      expect(responses.map((response) => response['error'])).toEqual([
+        expect.objectContaining(CANCELLED),
+        expect.objectContaining(CANCELLED),
+      ])
+      expect(updateOf(opened.frames.at(-1) ?? {})).toMatchObject({ state: 'idle', stopReason: 'cancelled' })
+      expect(opened.fake.calls.filter((call) => call['type'] === 'prompt')).toHaveLength(1)
+    })
+
+    it('answers every pending prompt -32800 on close, with idle cancelled ahead of the close response and nothing after it', async () => {
+      const sessionId = await openWithToolCall()
+      const opened = requireFixture()
+
+      const steered = opened.send(METHOD.prompt, { sessionId, prompt: textPrompt(FOLLOW_UP) })
+      await steersAcked(1)
+      const held = opened.send(METHOD.prompt, { sessionId, prompt: textPrompt('/session') })
+      await new Promise((resolve) => setImmediate(resolve))
+      const start = opened.frames.length
+      const closed = await opened.request(METHOD.close, { sessionId })
+      await new Promise((resolve) => setTimeout(resolve, 0))
+
+      expect(closed['result']).toEqual({})
+      expect(opened.kinds(start)).toEqual([
+        'update:tool_call_update',
+        'update:state_update:idle',
+        'error:session/prompt',
+        'error:session/prompt',
+        'response:session/close',
+      ])
+      expect([opened.frames.find(isResponseTo(steered))?.['error'], opened.frames.find(isResponseTo(held))?.['error']]).toEqual([
+        expect.objectContaining(CANCELLED),
+        expect.objectContaining(CANCELLED),
+      ])
+      expect(callTypes()).not.toContain('clear_queue')
+    })
+
+    it('honours $/cancel_request for a held prompt, and for a steered one neither withdraws it nor aborts the turn', async () => {
+      const sessionId = await openWithToolCall()
+      const opened = requireFixture()
+
+      const steered = opened.send(METHOD.prompt, { sessionId, prompt: textPrompt(FOLLOW_UP) })
+      await steersAcked(1)
+      const held = opened.send(METHOD.prompt, { sessionId, prompt: textPrompt('/session') })
+      await new Promise((resolve) => setImmediate(resolve))
+      await opened.notify(acpV2.methods.protocol.cancelRequest, { requestId: held })
+      await opened.notify(acpV2.methods.protocol.cancelRequest, { requestId: steered })
+      const heldResponse = await opened.waitForFrame(isResponseTo(held))
+      finishTool()
+      landSteer()
+      endTurn('Done')
+      await opened.waitForFrame(isState('idle'))
+      await new Promise((resolve) => setImmediate(resolve))
+
+      expect(heldResponse['error']).toMatchObject(CANCELLED)
+      expect(opened.frames.find(isResponseTo(steered))?.['result']).toEqual({ messageId: 'entry-u2' })
+      expect(callTypes()).not.toContain('abort')
+      expect(opened.frames.filter(isState('idle'))).toHaveLength(1)
+      expect(opened.fake.calls.filter((call) => call['type'] === 'prompt')).toHaveLength(1)
+    })
+
+    it('answers every pending prompt with the error when the subprocess dies', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const sessionId = await openWithToolCall()
+      const opened = requireFixture()
+
+      const steered = opened.send(METHOD.prompt, { sessionId, prompt: textPrompt(FOLLOW_UP) })
+      await steersAcked(1)
+      const held = opened.send(METHOD.prompt, { sessionId, prompt: textPrompt('/session') })
+      await new Promise((resolve) => setImmediate(resolve))
+      opened.fake.exit(new Error('fake pi: the subprocess exited'))
+      const responses = await Promise.all([opened.waitForFrame(isResponseTo(steered)), opened.waitForFrame(isResponseTo(held))])
+      await opened.waitForFrame(isState('idle'))
+
+      const exited = { code: -32_603, message: 'fake pi: the subprocess exited' }
+      expect(responses.map((response) => response['error'])).toEqual([expect.objectContaining(exited), expect.objectContaining(exited)])
+      expect(updateOf(opened.frames.filter(isState('idle')).at(-1) ?? {})).toMatchObject({ stopReason: 'error' })
+      expect(callTypes()).not.toContain('clear_queue')
+    })
   })
 })
 

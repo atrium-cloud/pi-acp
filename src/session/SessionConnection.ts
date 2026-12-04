@@ -40,6 +40,7 @@ import type {
   RpcExtensionUIResponse,
   RpcSessionState,
   SessionStats,
+  SteerDisposition,
 } from '../pi/types.js'
 import type { ClientSink } from '../server/clientSink.js'
 import { asMessage } from '../server/errors.js'
@@ -194,6 +195,8 @@ export class SessionConnection {
    * before then waits in `pendingNotices`, since the client could not route it. */
   private announced = false
   private pendingNotices: SessionUpdate[] = []
+  /** User messages Pi has reported on this session, across turns and subprocesses. */
+  private userMessagesReported = 0
 
   constructor(init: {
     sink: ClientSink
@@ -513,7 +516,10 @@ export class SessionConnection {
       requestAbort: () => this.requestAbort(),
       mintMessageId: this.chunkMessageIds ? uuidv7 : undefined,
       onUpdate: (update) => this.track(update),
-      onUserMessage: () => onUserMessage?.('stored'),
+      onUserMessage: () => {
+        this.userMessagesReported++
+        onUserMessage?.('stored')
+      },
     })
     this.activeTurn = turn
     const onAbort = (): void => this.cancel()
@@ -691,10 +697,22 @@ export class SessionConnection {
   }
 
   /** The id of the last user message entry on Pi's current branch. */
-  async lastUserEntryId(): Promise<string> {
+  private async lastUserEntryId(): Promise<string> {
     const tree = (await this.requireClient().request({ type: 'get_entries' })).data
     const entryId = branchUserEntryIds(tree.entries, tree.leafId).at(-1)
     if (entryId === undefined) throw new Error('the session tree holds no user message entry')
+    return entryId
+  }
+
+  /** The entry id of the user message Pi reported last as of this call. Pi
+   * answers in stream order, so the read holds every message reported before it
+   * returns; those reported since the call are counted off the end. */
+  async reportedUserEntryId(): Promise<string> {
+    const reportedAtCall = this.userMessagesReported
+    const tree = (await this.requireClient().request({ type: 'get_entries' })).data
+    const reportedSince = this.userMessagesReported - reportedAtCall
+    const entryId = branchUserEntryIds(tree.entries, tree.leafId).at(-1 - reportedSince)
+    if (entryId === undefined) throw new Error(`the session tree holds no user message entry ${reportedSince} before its last`)
     return entryId
   }
 
@@ -804,6 +822,29 @@ export class SessionConnection {
     if (this.activeTurn === null) return
     this.activeTurn.cancel()
     this.requestAbort()
+  }
+
+  /** `cancel`, with Pi's queue emptied first: `abort` alone still inserts a
+   * queued steer. Resolves with the steering messages Pi removed. */
+  cancelClearingQueue(): Promise<readonly string[]> {
+    const cleared = this.clearQueue()
+    this.cancel()
+    return cleared
+  }
+
+  /** Queues a prompt into the running turn with Pi's `steer`; Pi reports it as a
+   * user message at a later turn boundary. Rejects with a `PiRpcError` when Pi
+   * refuses it, as it does an extension command. */
+  async steer(prompt: FlattenedPrompt): Promise<SteerDisposition> {
+    const response = await this.liveClient().request({ type: 'steer', message: prompt.message, images: prompt.images })
+    return response.data.disposition
+  }
+
+  /** Empties Pi's steering and follow-up queues; resolves with the steering
+   * messages removed. The command is written before this returns. */
+  async clearQueue(): Promise<readonly string[]> {
+    const response = await this.liveClient().request({ type: 'clear_queue' })
+    return response.data.steering
   }
 
   private requestAbort(): void {

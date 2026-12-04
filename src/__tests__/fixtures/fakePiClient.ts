@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import type { Usage } from '@agentclientprotocol/sdk/unstable'
 
 import { PI_SESSION_ARG } from '../../constants.js'
+import { PiRpcError } from '../../pi/errors.js'
 import type { RpcNotifyRequest, StartupTiming } from '../../pi/PiRpcClient.js'
 import type { PromptDisposition, RpcExtensionUIRequest, RpcExtensionUIResponse } from '../../pi/types.js'
 import type { CreatePiClient, PiClientLike } from '../../session/SessionConnection.js'
@@ -101,11 +102,14 @@ export interface FakePiSpec {
   failOnce?: string
   /** Makes a `prompt` command reject as a failed preflight. */
   preflightFails?: boolean
-  /** How the `prompt` ack says Pi dispatched it; `started` when unset. */
-  promptDisposition?: PromptDisposition
+  /** How the `prompt` ack says Pi dispatched it; `started` when unset. A function
+   * decides per prompt message. */
+  promptDisposition?: PromptDisposition | ((message: string) => PromptDisposition)
   /** Emits events synchronously while the `prompt` request is in flight (before
    * the ack resolves), to exercise subscribe-before-send ordering. */
   onPrompt?: (emit: (event: JsonAgentSessionEvent) => void) => void
+  /** Runs while a `steer` is in flight, after it is queued, before the ack. */
+  onSteer?: (emit: (event: JsonAgentSessionEvent) => void) => void
   /** The level a `set_model` moves the session to, which the fake stores and then
    * announces before it answers, the way Pi applies the new model's level. */
   setModelLevel?: string
@@ -144,6 +148,9 @@ export interface FakePiClient {
   requestUi: (request: RpcExtensionUIRequest) => Promise<RpcExtensionUIResponse>
   /** Drives an extension notify through the wired `onNotify`. */
   notify: (request: RpcNotifyRequest) => void
+  /** Pi's steering queue: messages a `steer` queued, oldest first, until a test
+   * lands one or `clear_queue` removes them. */
+  steering: string[]
 }
 
 function readHeaderSessionId(sessionFile: string | undefined): string {
@@ -156,6 +163,7 @@ function readHeaderSessionId(sessionFile: string | undefined): string {
 
 export function makeFakePiClient(spec: FakePiSpec): FakePiClient {
   const calls: Array<Record<string, unknown>> = []
+  const steering: string[] = []
   const failedOnce = new Set<string>()
   let state = spec.state
   let tokens = DEFAULT_STATS.tokens
@@ -242,11 +250,27 @@ export function makeFakePiClient(spec: FakePiSpec): FakePiClient {
       }
       case 'prompt': {
         if (spec.preflightFails) throw new Error('fake pi: prompt preflight failed')
-        const disposition = spec.promptDisposition ?? 'started'
+        const scripted = spec.promptDisposition ?? 'started'
+        const disposition = typeof scripted === 'function' ? scripted(command['message'] as string) : scripted
         if (disposition === 'started') addTurnTokens()
         spec.onPrompt?.(emit)
         return { type: 'response', command: 'prompt', success: true, data: { disposition } }
       }
+      case 'steer': {
+        // Pi's own rule: an extension command cannot be queued.
+        const message = command['message'] as string
+        const extensionCommand = spec.commands.find(
+          (candidate) => candidate.source === 'extension' && (message === `/${candidate.name}` || message.startsWith(`/${candidate.name} `)),
+        )
+        if (extensionCommand !== undefined) {
+          throw new PiRpcError('steer', `Extension command "/${extensionCommand.name}" cannot be queued.`)
+        }
+        steering.push(message)
+        spec.onSteer?.(emit)
+        return { type: 'response', command: 'steer', success: true, data: { disposition: 'queued' } }
+      }
+      case 'clear_queue':
+        return { type: 'response', command: 'clear_queue', success: true, data: { steering: steering.splice(0), followUp: [] } }
       case 'abort':
         return { type: 'response', command: 'abort', success: true }
       default:
@@ -297,5 +321,6 @@ export function makeFakePiClient(spec: FakePiSpec): FakePiClient {
       return onExtensionUiRequest(request)
     },
     notify,
+    steering,
   }
 }
