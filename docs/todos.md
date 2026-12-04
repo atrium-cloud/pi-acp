@@ -316,10 +316,11 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
             - Every cursor carries `capabilities.fork`.
         - A `session/load` replay sends each user message with its Pi entry id as `messageId`, then that message's cursor anchored `before` it.
             - A replayed user message is matched to the branch entry that stores exactly it; one Pi's context rewrote, or one stored twice alike, goes out with no id and no cursor.
-        - A live prompt is never reported to the client that sent it, so its cursor is anchored `after` the last message or tool call the client holds, announced once the turn settles.
-            - A session's first live prompt, and the first prompt after a `session/resume`, follow nothing the client holds and get no cursor until a replay.
+        - For that client, a live prompt's `session/prompt` response carries its cursor id as `_meta.acpStack.promptCursorId` once the turn settles, a private extension the acp-stack client reads, whatever entities the client holds.
+        - A live prompt is never reported to the client that sent it, so its `cursor_update` is anchored `after` the last message or tool call the client holds, announced once the turn settles.
+            - A session's first live prompt, and the first prompt after a `session/resume`, follow nothing the client holds, so the announcement has no anchor there and the prompt response carries the cursor id.
             - A prompt cancelled after Pi reported its user message still gets its cursor; one cancelled before that report gets none.
-            - A stored prompt whose turn showed the client no message or tool call leaves the next prompt nothing to anchor to, so that next prompt gets no cursor until a replay.
+            - A stored prompt whose turn showed the client no message or tool call leaves the next prompt nothing to anchor to, so that next prompt gets no announcement and the prompt response carries the cursor id.
             - A failed `get_entries` costs that prompt its cursor until the next replay; the turn still resolves, and one stderr line names the failure.
         - The cut is the ancestor path of the cursor's user entry, exclusive: the fork's last entry is that entry's parent, which Pi adopts as the leaf.
         - Abandoned branches and labels off that path are dropped, unlike the whole-session copy, which takes the whole tree.

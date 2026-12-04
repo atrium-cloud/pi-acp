@@ -14,7 +14,7 @@
     - Generated types: `node_modules/@agentclientprotocol/sdk/dist/v1/unstable/schema/types.gen.d.ts`
     - Authoritative method list: `dist/v1/methods.d.ts` `methods`, which `dist/v1/acp.d.ts` and `dist/v1/unstable/acp.d.ts` re-export
     - The connection reads one incoming message per event-loop task, so a message takes effect before the next is dispatched (`dist/core/jsonrpc.js` `nextTask`)
-    - `session/fork` (unstable): the whole session by default, or cut at the `cursorId` of a `cursor_update` (unstable, `clientCapabilities.session.cursors`; docs/todos.md, the Fork entry under Delivered)
+    - `session/fork` (unstable): the whole session by default, or cut at a `cursorId` from a `cursor_update` (unstable, `clientCapabilities.session.cursors`) or from the `_meta.acpStack.promptCursorId` extension field of a `session/prompt` response (docs/todos.md, the Fork entry under Delivered)
     - `_acpStack/launch_env`: an extension request, registered with the SDK's custom-method `onRequest` and advertised as `agentCapabilities._meta.acpStack.launchEnv` (docs/todos.md, the Launch env entry under Delivered)
     - `SessionConfigOptionCategory` includes `thought_level` (docs/todos.md, the Config options entry under Delivered)
     - `notice` session update (stable since schema v1.25.0): sent only to a client that advertises `clientCapabilities.session.notices` (docs/todos.md, the Other extension UI requests entry)
