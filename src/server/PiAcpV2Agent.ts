@@ -108,6 +108,8 @@ interface SessionPrompts {
   readonly steered: SteeredPrompt[]
   /** Steer acks and queue clears in flight. Never rejects. */
   queueWork: Promise<void>
+  /** Steers sent and not acked; a steer can land, and leave `steered`, before its ack. */
+  unackedSteers: number
 }
 
 type TurnEnding = { readonly outcome: PromptOutcome } | { readonly error: unknown }
@@ -340,7 +342,7 @@ export class PiAcpV2Agent {
   ): Promise<acpV2.PromptResponse> {
     let session = this.prompts.get(sessionId)
     if (session === undefined) {
-      session = { run: undefined, held: [], steered: [], queueWork: Promise.resolve() }
+      session = { run: undefined, held: [], steered: [], queueWork: Promise.resolve(), unackedSteers: 0 }
       this.prompts.set(sessionId, session)
     }
     const prompts = session
@@ -455,9 +457,16 @@ export class PiAcpV2Agent {
     const steered: SteeredPrompt = { pending, acked: false, covered: false }
     pending.place = { kind: 'steered' }
     session.steered.push(steered)
+    session.unackedSteers++
     const acked = run.connection.steer(pending.prompt, steered).then(
-      (disposition) => this.steerAcked(sessionId, session, run, steered, disposition),
-      (error: unknown) => this.steerFailed(sessionId, session, steered, error),
+      (disposition) => {
+        session.unackedSteers--
+        this.steerAcked(sessionId, session, run, steered, disposition)
+      },
+      (error: unknown) => {
+        session.unackedSteers--
+        this.steerFailed(sessionId, session, steered, error)
+      },
     )
     trackQueueWork(session, acked)
   }
@@ -674,7 +683,7 @@ function canSteer(session: SessionPrompts, run: Run, pending: PendingPrompt): bo
     !run.cancelled &&
     run.connection.hasUnsettledTurnInStore &&
     session.held.length === 0 &&
-    session.steered.every((steered) => steered.acked) &&
+    session.unackedSteers === 0 &&
     parseBuiltinCommand(pending.prompt.message) === undefined
   )
 }
