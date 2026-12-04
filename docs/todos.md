@@ -373,7 +373,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
 - [x] E2E harness (`src/__tests__/e2e/`): the built `dist/index.js` driven as a real ACP client against a real Pi.
     - Uses the host's own Pi credentials; only the session store is redirected to scratch (`PI_CODING_AGENT_SESSION_DIR`).
     - `RUN_PI_E2E=true` (`pnpm run test:e2e`); model `openrouter/deepseek/deepseek-v4.1-flash` (moved from `deepseek-v4-flash-0731` on 2026-09-30, at a third of the output price).
-    - 31 cases across turns, config, lifecycle, fork, permissions, prompt content, MCP stdio, extension commands, prompt template hints, built-in commands, notices, warm spare, idle teardown, catalog refresh. 31/31 live against Pi 1.8.0 and ACP SDK 2.12.0 (2026-12-03).
+    - 31 cases across turns, config, lifecycle, fork, permissions, prompt content, MCP stdio, extension commands, prompt template hints, built-in commands, notices, warm spare, idle teardown, catalog refresh. 31/31 live against Pi 1.8.0 and ACP SDK 2.12.1 (2026-12-04).
     - The catalog refresh cases are hermetic: the adapter inherits no host environment beyond `PATH` and `TMPDIR`, gets a scratch agent dir as its home, a fake key, and a local forward proxy that terminates TLS for the hosts they use under a certificate only the child trusts and refuses any other, so they spend no tokens and reach no vendor host.
     - The three cancel cases hold the turn open with a `sleep 30` bash call and cancel on the `tool_call` update: a long streamed reply can arrive from the provider as one burst with the settle right behind it, which is how they failed on 2026-09-21.
 - [x] Distribution: one `pi-acp.zip` (the `pi-acp` executable, a hashbang bundle, plus LICENSE and NOTICE) on GitHub Releases, no npm. Needs Node 22.19+ on PATH and `PI_ACP_PI_BIN`.
@@ -443,4 +443,6 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
 - [x] ACP SDK 2.6.0 → 2.12.0 on 2026-11-27 (schema v1.35.0; typecheck, 529 unit, 31/31 live against Pi 1.6.1), still ACP protocol version 1.
     - Stable v1 gains plans, subagents and child-session state updates, all gated on client capabilities; Pi has no counterpart.
     - The connection reads one incoming message per event-loop task, so the snapshot fixture's announcement flush waits a second timer turn.
+- [x] ACP SDK 2.12.0 → 2.12.1 on 2026-12-04 (schema v1.35.0, unchanged; typecheck, 639 unit, 37/37 live against Pi 1.8.0), still ACP protocol version 1.
+    - Only the SDK's HTTP stream transport changed, which the adapter does not use.
 - [x] docs/caveats.md holds the gaps that stay open by design (MCP startup status, Pi's own `mcp.json` servers, MCP OAuth, the MCP server environment, unforwarded extension notifications, advertised built-in commands, project trust, session-replacing commands, nested tool calls, warm spare sessions starting early, idle sessions stopping their subprocess), each with the reason.

@@ -5,7 +5,7 @@
 - Repo: https://github.com/agentclientprotocol/agent-client-protocol
 - Schema (latest release): https://github.com/agentclientprotocol/agent-client-protocol/releases/latest/download/schema.json
 - Protocol docs: https://agentclientprotocol.com/protocol
-- TypeScript SDK: `@agentclientprotocol/sdk` 2.12.0 (schema v1.35.0), imported from `@agentclientprotocol/sdk/unstable` everywhere
+- TypeScript SDK: `@agentclientprotocol/sdk` 2.12.1 (schema v1.35.0), imported from `@agentclientprotocol/sdk/unstable` everywhere
     - The default entrypoint carries stable v1 only (since 2.0.0); `/unstable` is the full v1 surface and still speaks protocol version 1
     - Unstable v1 surface the adapter uses: `session/fork`, `cursor_update`, `PromptResponse.usage`, `configOptions` on the `session/new`, `session/load` and `session/resume` responses
     - The SDK refuses every request that precedes a successful `initialize` with `invalid_request`, `_acpStack/launch_env` included (`dist/v1/bindings.js` `agentInitializationGate`)
