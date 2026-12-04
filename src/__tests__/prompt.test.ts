@@ -512,6 +512,14 @@ describe('prompt keys and user message entry ids', () => {
     expect(fake.calls.length).toBe(callsBefore)
   })
 
+  it('fails the key record when Pi acks the command handled without reporting its entry', async () => {
+    const tree: unknown[] = [userAt('u1', null, 'hi', 1)]
+    const { connection } = await connect({ ...baseSpec(), entries: () => tree, appendEntry: (entry) => tree.push(entry), keyCommandThrows: true })
+
+    await expect(connection.recordPromptKey(KEY, 'u1')).rejects.toThrow('prompt key record: Pi ran the key command without storing its entry')
+    expect(tree).toHaveLength(1)
+  })
+
   it('fails the key record when Pi does not handle the command as an extension command', async () => {
     const keyCommand = { name: PROMPT_KEY_COMMAND, source: 'extension', sourceInfo: UNREAD_SOURCE_INFO }
     const { connection } = await connect({ ...baseSpec(), commands: [keyCommand] })

@@ -33,6 +33,9 @@ const SLEEP_PROMPT = 'Use your bash tool to run `sleep 30` and tell me when it f
 /** A turn whose tool runs long enough for a second prompt to arrive, then ends on its own. */
 const SHORT_SLEEP_PROMPT = 'Use your bash tool to run `sleep 5` and tell me when it finishes.'
 const STEERED_PROMPT = 'Also tell me the current year.'
+const STEERED_IMAGE_PROMPT = 'Also tell me the color of the attached image.'
+/** A 1x1 PNG; Pi may append image hints to a queued message's text as it lands. */
+const PIXEL_PNG = { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=' }
 /** How long the session stays quiet after its idle, so a second run would have shown. */
 const AFTER_IDLE_QUIET_MS = 1_000
 const POLL_INTERVAL_MS = 50
@@ -293,6 +296,40 @@ describeE2E('pi live turns over ACP v2', () => {
       expect(userMessages.map((update) => update['messageId'])).toEqual([firstId, secondId])
       expect(updates.filter((update) => update['sessionUpdate'] === 'state_update' && update['state'] === 'idle')).toHaveLength(1)
       expect((idle['params'] as { update: unknown }).update).toMatchObject({ state: 'idle', stopReason: 'end_turn' })
+    },
+    E2E_BOOT_AND_TURN_TIMEOUT_MS,
+  )
+
+  it(
+    'answers an image-carrying prompt steered during a slow shell tool with its own Pi entry id',
+    async () => {
+      agent = await spawnRawV2Agent()
+      const sessionId = await openPinnedV2Session(agent)
+      const start = agent.frames.length
+
+      await agent.request(
+        acpV2.methods.agent.session.prompt,
+        { sessionId, prompt: [{ type: 'text', text: SHORT_SLEEP_PROMPT }] },
+        E2E_TURN_TIMEOUT_MS,
+      )
+      await vi.waitFor(
+        () => {
+          const states = (agent?.updates(sessionId, start) ?? []).filter((update) => update['sessionUpdate'] === 'state_update')
+          expect(states.map((update) => update['state']).slice(-2)).toEqual(['requires_action', 'running'])
+        },
+        { timeout: E2E_TURN_TIMEOUT_MS, interval: POLL_INTERVAL_MS },
+      )
+      const steered = await agent.request(
+        acpV2.methods.agent.session.prompt,
+        { sessionId, prompt: [{ type: 'text', text: STEERED_IMAGE_PROMPT }, PIXEL_PNG] },
+        E2E_TURN_TIMEOUT_MS,
+      )
+      await agent.waitForFrame(isIdleOf(sessionId), E2E_TURN_TIMEOUT_MS)
+
+      const messageId = (steered['result'] as { messageId?: unknown } | undefined)?.messageId
+      expect(messageId).toMatch(PI_ENTRY_ID_PATTERN)
+      const userMessages = agent.updates(sessionId, start).filter((update) => update['sessionUpdate'] === 'user_message')
+      expect(userMessages.at(-1)).toMatchObject({ messageId, content: [{ type: 'text', text: STEERED_IMAGE_PROMPT }, PIXEL_PNG] })
     },
     E2E_BOOT_AND_TURN_TIMEOUT_MS,
   )

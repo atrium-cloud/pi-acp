@@ -391,7 +391,10 @@ describe('establishSession', () => {
     const established = await establishSession({ cwd: ABS_CWD, mcpServers: [] }, makeDeps(fake))
     const notify = vi.mocked(stubNotifier.notify)
     notify.mockClear()
-    established.connection.routeEvent({ type: 'entry_appended' } as never)
+    established.connection.routeEvent({
+      type: 'entry_appended',
+      entry: { type: 'custom', customType: 'extension-state', data: {}, id: 'entry-c1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z' },
+    } as never)
     established.connection.routeEvent({ type: 'agent_start' } as never)
     expect(notify).not.toHaveBeenCalled()
   })

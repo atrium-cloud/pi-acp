@@ -1576,17 +1576,16 @@ describe('ACP v2 agent', () => {
       })
 
       it.each([
-        { failure: 'Pi does not list the key command', appendEntry: undefined, sent: [] },
+        { failure: 'Pi does not list the key command', keyExtension: {}, sent: [], logLine: 'Pi did not list the key command' },
         {
-          failure: "the key command's RPC rejects",
-          appendEntry: (): void => {
-            throw new Error('fake pi: the key command failed')
-          },
+          failure: "the key command's handler throws, which Pi still acks handled",
+          keyExtension: { appendEntry, keyCommandThrows: true },
           sent: [keyCommand('entry-u1')],
+          logLine: 'Pi ran the key command without storing its entry',
         },
-      ])('answers a keyed prompt with its entry id and recognizes a retry on the same connection when $failure', async ({ appendEntry: append, sent }) => {
+      ])('answers a keyed prompt with its entry id and recognizes a retry on the same connection when $failure', async ({ keyExtension, sent, logLine }) => {
         const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-        fixture = await createAcpV2TestFixture({ entries: () => tree, onPrompt: runEachPrompt, ...(append === undefined ? {} : { appendEntry: append }) })
+        fixture = await createAcpV2TestFixture({ entries: () => tree, onPrompt: runEachPrompt, ...keyExtension })
         const sessionId = await fixture.newSession()
 
         const response = await fixture.request(METHOD.prompt, keyed(sessionId))
@@ -1600,6 +1599,7 @@ describe('ACP v2 agent', () => {
         expect(userPrompts()).toEqual(['hi'])
         expect(retry['result']).toEqual({ messageId: 'entry-u1' })
         expect(fixture.fake.calls.length).toBe(callsBeforeRetry)
+        expect(JSON.stringify(logged.mock.calls)).toContain(logLine)
         expect(JSON.stringify(logged.mock.calls)).not.toContain(KEY)
       })
 

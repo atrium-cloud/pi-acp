@@ -128,10 +128,13 @@ export interface FakePiSpec {
   /** Emits events synchronously while the `prompt` request is in flight (before
    * the ack resolves), to exercise subscribe-before-send ordering. */
   onPrompt?: (emit: (event: JsonAgentSessionEvent) => void) => void
-  /** Loads the prompt key extension: `get_commands` lists its command, which acks
-   * `handled` and hands the custom entry, parented on the current leaf, to this
-   * hook to add to `entries`. A throw here rejects the command. */
+  /** Loads the prompt key extension: `get_commands` lists its command, which
+   * hands the custom entry, parented on the current leaf, to this hook to add to
+   * `entries`, reports it with `entry_appended`, then acks `handled`. */
   appendEntry?: (entry: FakeCustomEntry) => void
+  /** The key command's handler throws before it appends; Pi reports the error
+   * as an extension error and still acks `handled`. */
+  keyCommandThrows?: boolean
   /** Runs while a `steer` is in flight, after it is queued, before the ack. */
   onSteer?: (emit: (event: JsonAgentSessionEvent) => void) => void
   /** The level a `set_model` moves the session to, which the fake stores and then
@@ -300,16 +303,20 @@ export function makeFakePiClient(spec: FakePiSpec): FakePiClient {
         const message = command['message'] as string
         // Pi runs an extension command before any preflight, mid-turn too.
         if (spec.appendEntry !== undefined && message.startsWith(PROMPT_KEY_COMMAND_PREFIX)) {
-          const data: unknown = JSON.parse(message.slice(PROMPT_KEY_COMMAND_PREFIX.length))
-          const { entries, leafId } = readTree()
-          spec.appendEntry({
-            type: 'custom',
-            customType: PROMPT_KEY_ENTRY_TYPE,
-            data,
-            id: `entry-k${entries.length + 1}`,
-            parentId: leafId,
-            timestamp: CUSTOM_ENTRY_TIMESTAMP,
-          })
+          if (spec.keyCommandThrows !== true) {
+            const data: unknown = JSON.parse(message.slice(PROMPT_KEY_COMMAND_PREFIX.length))
+            const { entries, leafId } = readTree()
+            const entry: FakeCustomEntry = {
+              type: 'custom',
+              customType: PROMPT_KEY_ENTRY_TYPE,
+              data,
+              id: `entry-k${entries.length + 1}`,
+              parentId: leafId,
+              timestamp: CUSTOM_ENTRY_TIMESTAMP,
+            }
+            spec.appendEntry(entry)
+            emit({ type: 'entry_appended', entry } as never)
+          }
           return { type: 'response', command: 'prompt', success: true, data: { disposition: 'handled' } }
         }
         if (spec.preflightFails) throw new Error('fake pi: prompt preflight failed')

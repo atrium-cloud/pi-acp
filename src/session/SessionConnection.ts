@@ -32,6 +32,7 @@ import {
   PI_COMPACTION_CANCELLED,
   PROMPT_ACK_TIMEOUT_MS,
   PROMPT_KEY_COMMAND,
+  PROMPT_KEY_ENTRY_TYPE,
   type ProviderModels,
 } from '../constants.js'
 import type { McpServerSpec } from '../mcp/servers.js'
@@ -120,6 +121,14 @@ interface ConfigState {
   readonly currentModel: { readonly provider: string; readonly id: string } | undefined
   readonly currentLevel: ThinkingLevelValue
   readonly options: SessionConfigOption[]
+}
+
+/** A prompt key command in flight, and whether Pi reported its entry stored. */
+interface KeyRecord {
+  readonly key: string
+  readonly messageId: string
+  readonly sessionId: string
+  stored: boolean
 }
 
 /** A prompt waiting on a wake: a cancel answers it `cancelled`, a stop fails it. */
@@ -218,6 +227,8 @@ export class SessionConnection {
   /** The user message Pi reported last, as Pi stores it. */
   private lastReportedUserMessage: unknown = undefined
   private readonly steerLedger = new SteerLedger<SteerOwner>()
+  /** Key commands awaiting their ack; Pi reports a stored entry before it. */
+  private readonly keyRecords = new Set<KeyRecord>()
 
   constructor(init: {
     sink: ClientSink
@@ -438,8 +449,8 @@ export class SessionConnection {
           console.error(`[${AGENT_NAME}] [${this.sessionId}] steer ledger: no append, landing or clear explains Pi's queue update; its ACP steers are taken as lost`)
         }
         return
-      // Deliberately ignored.
       case 'entry_appended':
+        if (this.keyRecords.size > 0) this.noteAppendedEntry(event.entry)
         return
       case 'message_start':
         // Pi takes a queued message off its queue just before this frame.
@@ -760,16 +771,39 @@ export class SessionConnection {
 
   /** Stores a prompt key with its user message entry through the prompt key
    * extension's command, which Pi runs at once, mid-turn too. A Pi without the
-   * command would take it as a user prompt, so it is never sent one. */
+   * command would take it as a user prompt, so it is never sent one. Pi answers
+   * a handler that threw `handled` too, so only the entry's report proves it stored. */
   async recordPromptKey(key: string, messageId: string): Promise<void> {
     if (!this.promptKeyCommandListed) {
       throw new Error('prompt key record: Pi did not list the key command, so the prompt key extension is not loaded')
     }
-    const payload = { key, messageId, sessionId: this.sessionId }
-    const message = `${COMMAND_PREFIX}${PROMPT_KEY_COMMAND}${COMMAND_ARG_SEPARATOR}${JSON.stringify(payload)}`
-    const ack = await this.whileBusy(() => this.liveClient().request({ type: 'prompt', message }))
+    const record: KeyRecord = { key, messageId, sessionId: this.sessionId, stored: false }
+    const message = `${COMMAND_PREFIX}${PROMPT_KEY_COMMAND}${COMMAND_ARG_SEPARATOR}${JSON.stringify({ key, messageId, sessionId: record.sessionId })}`
+    const ack = await this.whileBusy(async () => {
+      const client = this.liveClient()
+      this.keyRecords.add(record)
+      try {
+        return await client.request({ type: 'prompt', message })
+      } finally {
+        this.keyRecords.delete(record)
+      }
+    })
     if (ack.data.disposition !== 'handled') {
       throw new Error(`prompt key record: Pi answered the key command "${ack.data.disposition}", so the prompt key extension is not loaded`)
+    }
+    if (!record.stored) throw new Error('prompt key record: Pi ran the key command without storing its entry')
+  }
+
+  /** Marks the key record an appended entry stores. */
+  private noteAppendedEntry(entry: Extract<JsonAgentSessionEvent, { type: 'entry_appended' }>['entry']): void {
+    if (entry.type !== 'custom' || entry.customType !== PROMPT_KEY_ENTRY_TYPE) return
+    const data: unknown = entry.data
+    if (typeof data !== 'object' || data === null) return
+    const stored = data as Record<string, unknown>
+    for (const record of this.keyRecords) {
+      if (stored['key'] === record.key && stored['messageId'] === record.messageId && stored['sessionId'] === record.sessionId) {
+        record.stored = true
+      }
     }
   }
 
