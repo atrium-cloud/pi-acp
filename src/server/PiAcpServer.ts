@@ -143,7 +143,7 @@ export interface ClientProfile {
  * request rides along so a warm spare refilled after a prompt starts like it. */
 interface LiveSession {
   readonly connection: SessionConnection
-  readonly setup: SessionSetupRequest
+  setup: SessionSetupRequest
 }
 
 export class PiAcpServer {
@@ -334,6 +334,14 @@ export class PiAcpServer {
     const session = await this.openSession(context.params, context.sink)
     session.connection.announceCommands()
     return { configOptions: session.connection.configOptions }
+  }
+
+  /** v2's resume of a live session: the request's MCP servers replace the
+   * session's. A changed list restarts Pi on it once the session's work ends. */
+  replaceMcpServers(sessionId: string, request: SessionSetupRequest): void {
+    const session = this.registeredSession(sessionId)
+    session.connection.replaceMcpServers(validateSessionRequest(request))
+    session.setup = { cwd: session.setup.cwd, mcpServers: request.mcpServers }
   }
 
   async loadSession(context: { params: LoadSessionRequest; sink: ClientSink }): Promise<LoadSessionResponse> {

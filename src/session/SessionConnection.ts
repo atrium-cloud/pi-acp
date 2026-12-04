@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs'
+import { isDeepStrictEqual } from 'node:util'
 
 import * as acp from '@agentclientprotocol/sdk/unstable'
 import type { AvailableCommand, SessionConfigOption, SessionUpdate, StopReason, Usage } from '@agentclientprotocol/sdk/unstable'
@@ -33,6 +34,7 @@ import {
   PROMPT_KEY_COMMAND,
   type ProviderModels,
 } from '../constants.js'
+import type { McpServerSpec } from '../mcp/servers.js'
 import { buildPermissionOptions, decodeSentinelTitle } from '../permissions/gate.js'
 import { PiRpcError } from '../pi/errors.js'
 import type { PiRpcClient, PiRpcClientOptions, RpcNotifyRequest, StartupTiming } from '../pi/PiRpcClient.js'
@@ -99,6 +101,8 @@ export interface LaunchedPi {
   /** Whether Pi listed the prompt key command, which `commands` never advertises. */
   readonly promptKeyCommandListed: boolean
   readonly environment: LaunchEnvironment
+  /** The MCP servers Pi registered at startup, its only chance to. */
+  readonly mcpServers: readonly McpServerSpec[]
 }
 
 /** Where a wake points Pi: the session's file once Pi has written one, else its
@@ -108,7 +112,7 @@ export type RelaunchTarget =
   | { readonly kind: 'id'; readonly sessionId: string }
 
 /** Launches a fresh subprocess for this session, wired to it like the first. */
-export type Relaunch = (target: RelaunchTarget) => Promise<LaunchedPi>
+export type Relaunch = (target: RelaunchTarget, mcpServers: readonly McpServerSpec[]) => Promise<LaunchedPi>
 
 interface ConfigState {
   readonly models: readonly ModelChoice[]
@@ -161,6 +165,9 @@ export class SessionConnection {
   private piClient: PiClientLike | null = null
   /** The launch env the attached subprocess was started with. */
   private launchedOn: LaunchEnvironment | null = null
+  /** The MCP servers the session asks for; a wake starts Pi on them. */
+  private mcpServers: readonly McpServerSpec[]
+  private launchedMcpServers: readonly McpServerSpec[] = []
   private sessionId = ''
   private config: ConfigState | null = null
   /** The advertised commands as last read from Pi; resume and load re-announce them. */
@@ -219,6 +226,7 @@ export class SessionConnection {
     clientSupportsCursors: boolean
     chunkMessageIds: boolean
     launchEnvironment: () => LaunchEnvironment
+    mcpServers: readonly McpServerSpec[]
     relaunch: Relaunch
   }) {
     this.sink = init.sink
@@ -227,6 +235,7 @@ export class SessionConnection {
     this.clientSupportsCursors = init.clientSupportsCursors
     this.chunkMessageIds = init.chunkMessageIds
     this.launchEnvironment = init.launchEnvironment
+    this.mcpServers = init.mcpServers
     this.relaunch = init.relaunch
   }
 
@@ -234,6 +243,7 @@ export class SessionConnection {
     const { state } = launched
     this.piClient = launched.piClient
     this.launchedOn = launched.environment
+    this.launchedMcpServers = launched.mcpServers
     this.sessionId = state.sessionId
     this.config = this.buildConfig(state, launched.models, launched.levels)
     this.configStale = null
@@ -957,11 +967,20 @@ export class SessionConnection {
 
   // ── Idle teardown and wake ──────────────────────────────────────────────────
 
-  /** Stops a subprocess started on an earlier launch env, so the next request
-   * wakes the session on the current one. One in use is stopped once its last
-   * request ends, and a dormant one already wakes on the current env. */
+  /** Stops a subprocess started on an earlier launch env or MCP server list, so
+   * the next request wakes the session on the current ones. One in use is
+   * stopped once its last request ends, and a dormant one already wakes on them. */
   relaunchIfStale(): void {
-    if (this.launchedOn !== this.launchEnvironment()) this.tearDownIfIdle()
+    const stale = this.launchedOn !== this.launchEnvironment() || !isDeepStrictEqual(this.launchedMcpServers, this.mcpServers)
+    if (stale) this.tearDownIfIdle()
+  }
+
+  /** Pi registers MCP servers only at startup, so a changed list takes a restart
+   * through `relaunchIfStale`; an equal one changes nothing. */
+  replaceMcpServers(mcpServers: readonly McpServerSpec[]): void {
+    if (isDeepStrictEqual(mcpServers, this.mcpServers)) return
+    this.mcpServers = mcpServers
+    this.relaunchIfStale()
   }
 
   private async whileBusy<T>(work: () => Promise<T>): Promise<T> {
@@ -1074,6 +1093,7 @@ export class SessionConnection {
       sessionFile !== undefined && existsSync(sessionFile)
         ? { kind: 'file', sessionFile, sessionId: this.sessionId }
         : { kind: 'id', sessionId: this.sessionId },
+      this.mcpServers,
     )
     let restored: LaunchedPi
     try {

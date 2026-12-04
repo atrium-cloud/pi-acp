@@ -227,16 +227,14 @@ export class PiAcpV2Agent {
   ): Promise<acpV2.ResumeSessionResponse> {
     const sessionId = params.sessionId
     const additionalDirectories = params.additionalDirectories
+    const setup = {
+      sessionId,
+      cwd: params.cwd,
+      mcpServers: toV1McpServers(params.mcpServers),
+      ...(additionalDirectories === undefined ? {} : { additionalDirectories }),
+    }
     try {
-      await this.server.resumeSession({
-        params: {
-          sessionId,
-          cwd: params.cwd,
-          mcpServers: toV1McpServers(params.mcpServers),
-          ...(additionalDirectories === undefined ? {} : { additionalDirectories }),
-        },
-        sink: this.requireSink(),
-      })
+      await this.server.resumeSession({ params: setup, sink: this.requireSink() })
     } catch (error) {
       // The core names a missing stored session in `data.uri`; v2 asks for `data.sessionId`.
       if (error instanceof acpV2.RequestError && error.code === JSONRPC_RESOURCE_NOT_FOUND) {
@@ -248,6 +246,8 @@ export class PiAcpV2Agent {
     if (connection === undefined) {
       throw new acpV2.RequestError(JSONRPC_INTERNAL_ERROR, `${RESUME_SESSION_METHOD}: the resumed session is not registered`)
     }
+    // A live session takes the request's servers; before the replay, whose read would wake Pi on the old ones.
+    this.server.replaceMcpServers(sessionId, setup)
     if (replay) {
       try {
         for (const update of toV2Replay(await connection.historyUpdates(), uuidv7)) await gate.send(update)

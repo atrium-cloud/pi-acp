@@ -849,6 +849,88 @@ describe('ACP v2 agent', () => {
       ])
     })
 
+    describe('of a live session with MCP servers', () => {
+      const LOCAL = { type: 'stdio', name: 'local', command: '/usr/bin/mcp-server' }
+      const REMOTE = { type: 'http', name: 'remote', url: 'https://mcp.example.test/mcp' }
+
+      /** The names of the MCP servers the `index`th spawn handed Pi. */
+      const launchedServers = (index: number): string[] => {
+        const env = fixture?.fake.spawns[index]?.env?.[ENV_MCP_SERVERS]
+        return env === undefined ? [] : (JSON.parse(env) as { name: string }[]).map((server) => server.name)
+      }
+      const openWith = async (mcpServers: unknown[], spec: Partial<FakePiSpec> = {}): Promise<string> => {
+        fixture = await createAcpV2TestFixture({ entries: [USER_ENTRY], ...spec })
+        const created = await fixture.request(METHOD.new, { cwd: fixture.cwd, mcpServers })
+        await fixture.waitForFrame(isUpdate('available_commands_update'))
+        return (created['result'] as { sessionId: string }).sessionId
+      }
+      const resume = (sessionId: string, mcpServers: unknown[], replayFrom: unknown = REPLAY_FROM_START): Promise<Frame> => {
+        if (fixture === undefined) throw new Error('acp v2 test: no fixture')
+        return fixture.request(METHOD.resume, { sessionId, cwd: fixture.cwd, mcpServers, replayFrom })
+      }
+
+      it('restarts an idle session once on the servers the resume brings, ahead of its replay', async () => {
+        const sessionId = await openWith([LOCAL])
+
+        const response = await resume(sessionId, [LOCAL, REMOTE])
+
+        expect(response['result']).toBeDefined()
+        expect(fixture?.fake.spawns).toHaveLength(2)
+        expect(launchedServers(1)).toEqual(['local', 'remote'])
+      })
+
+      it('keeps the subprocess when the resume brings the same servers', async () => {
+        const sessionId = await openWith([LOCAL, REMOTE])
+
+        await resume(sessionId, [LOCAL, REMOTE])
+
+        expect(fixture?.fake.spawns).toHaveLength(1)
+        expect(fixture?.fake.wasStopped()).toBe(false)
+      })
+
+      it('restarts the session without servers when the resume brings none', async () => {
+        const sessionId = await openWith([LOCAL])
+
+        await resume(sessionId, [])
+
+        expect(fixture?.fake.spawns).toHaveLength(2)
+        expect(fixture?.fake.spawns[1]?.env?.[ENV_MCP_SERVERS]).toBeUndefined()
+      })
+
+      it('restarts a session resumed during a run on the new servers once the run settles', async () => {
+        const sessionId = await openWith([LOCAL], { onPrompt: startTurn })
+        const opened = fixture
+        if (opened === undefined) throw new Error('acp v2 test: no fixture')
+        await opened.request(METHOD.prompt, { sessionId, prompt: PROMPT })
+
+        await resume(sessionId, [REMOTE], null)
+        expect(opened.fake.wasStopped()).toBe(false)
+        opened.fake.emit(assistantEnd('stop'))
+        opened.fake.emit(settled(false))
+        await opened.waitForFrame(isState('idle'))
+        await vi.waitFor(() => expect(opened.fake.wasStopped()).toBe(true))
+        await opened.request(METHOD.prompt, { sessionId, prompt: PROMPT })
+
+        expect(opened.fake.spawns).toHaveLength(2)
+        expect(launchedServers(1)).toEqual(['remote'])
+      })
+
+      it('leaves a live session on its servers when a v1 resume brings others', async () => {
+        fixture = await createAcpV2TestFixture({}, { withV1: true, protocolVersion: 1 })
+        const created = await fixture.request(METHOD.new, {
+          cwd: fixture.cwd,
+          mcpServers: [{ name: 'local', command: '/usr/bin/mcp-server', args: [], env: [] }],
+        })
+        const sessionId = (created['result'] as { sessionId: string }).sessionId
+
+        const resumed = await fixture.request(METHOD.resume, { sessionId, cwd: fixture.cwd, mcpServers: [] })
+
+        expect(resumed['result']).toBeDefined()
+        expect(fixture.fake.spawns).toHaveLength(1)
+        expect(fixture.fake.wasStopped()).toBe(false)
+      })
+    })
+
     it('answers a resume whose history read fails with an error and no replay_complete, then lets held output out', async () => {
       let entriesReads = 0
       let failHistory = (_error: Error): void => undefined

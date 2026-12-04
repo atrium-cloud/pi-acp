@@ -128,7 +128,6 @@ type LaunchTarget = { readonly kind: 'empty' } | RelaunchTarget
 interface LaunchPlan {
   readonly deps: SessionSetupDeps
   readonly cwd: string
-  readonly mcpServers: readonly McpServerSpec[]
 }
 
 export async function establishSession(
@@ -136,7 +135,8 @@ export async function establishSession(
   deps: SessionSetupDeps,
   mode: SessionSetupMode = { kind: 'new' },
 ): Promise<EstablishedSession> {
-  const plan: LaunchPlan = { deps, cwd: request.cwd, mcpServers: validateSessionRequest(request) }
+  const mcpServers = validateSessionRequest(request)
+  const plan: LaunchPlan = { deps, cwd: request.cwd }
   const connection: SessionConnection = new SessionConnection({
     sink: deps.sink,
     cwd: request.cwd,
@@ -144,13 +144,14 @@ export async function establishSession(
     clientSupportsCursors: deps.clientSupportsCursors,
     chunkMessageIds: deps.chunkMessageIds ?? deps.clientSupportsCursors,
     launchEnvironment: deps.launchEnvironment ?? (() => INHERITED_LAUNCH_ENVIRONMENT),
-    relaunch: (target) => launchPi(connection, plan, target, 'wake'),
+    mcpServers,
+    relaunch: (target, servers) => launchPi(connection, plan, { target, mcpServers: servers }, 'wake'),
   })
   const target: LaunchTarget =
     mode.kind === 'open'
       ? { kind: 'file', sessionFile: mode.sessionFile, sessionId: mode.expectedSessionId }
       : { kind: 'empty' }
-  const launched = await launchPi(connection, plan, target, mode.kind)
+  const launched = await launchPi(connection, plan, { target, mcpServers }, mode.kind)
   connection.attach(launched)
   return {
     connection,
@@ -162,15 +163,16 @@ export async function establishSession(
 
 /** Spawns and starts one Pi subprocess wired to `connection`, then reads what
  * the session is built from. Setup and a wake both launch through here, so a
- * woken session runs the same extensions and MCP servers as before. */
+ * woken session runs the same extensions as before, on the MCP servers it asks for. */
 async function launchPi(
   connection: SessionConnection,
   plan: LaunchPlan,
-  target: LaunchTarget,
+  launch: { readonly target: LaunchTarget; readonly mcpServers: readonly McpServerSpec[] },
   timingMode: SessionSetupMode['kind'] | 'wake',
 ): Promise<LaunchedPi> {
   const startedAt = performance.now()
-  const { deps, mcpServers } = plan
+  const { deps } = plan
+  const { target, mcpServers } = launch
   const createPiClient = deps.createPiClient ?? defaultCreatePiClient
   const environment = deps.launchEnvironment?.() ?? INHERITED_LAUNCH_ENVIRONMENT
   const args = piExtensionArgs(deps)
@@ -245,6 +247,7 @@ async function launchPi(
       commands: availableCommands,
       promptKeyCommandListed,
       environment,
+      mcpServers,
     }
   } catch (error) {
     await piClient.stop()
