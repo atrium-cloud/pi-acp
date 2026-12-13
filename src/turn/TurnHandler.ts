@@ -6,7 +6,7 @@ import type { JsonAgentSessionEvent, PromptDisposition } from '../pi/types.js'
 import type { ClientSink } from '../server/clientSink.js'
 import { asMessage, toRequestError } from '../server/errors.js'
 import { ChunkMessageIds } from './cursors.js'
-import { isShellTool, shellProgress, toolCallEnded, toolCallProgress, toolCallStarted } from './mappers.js'
+import { isShellTool, readableThinking, shellProgress, toolCallEnded, toolCallProgress, toolCallStarted } from './mappers.js'
 
 export interface AnnouncedToolCall {
   readonly toolName: string
@@ -276,17 +276,22 @@ export class TurnHandler implements TurnEventSink {
         return
       case 'thinking_delta':
         this.streamedIndices.add(sub.contentIndex)
-        this.emitChunk('agent_thought_chunk', sub.delta)
+        this.emitThought(sub.delta)
         return
       case 'text_end':
         if (!this.streamedIndices.has(sub.contentIndex)) this.emitChunk('agent_message_chunk', sub.content)
         return
       case 'thinking_end':
-        if (!this.streamedIndices.has(sub.contentIndex)) this.emitChunk('agent_thought_chunk', sub.content)
+        if (!this.streamedIndices.has(sub.contentIndex)) this.emitThought(sub.content)
         return
       default:
         return
     }
+  }
+
+  private emitThought(thinking: string): void {
+    const readable = readableThinking(thinking)
+    if (readable !== '') this.emitChunk('agent_thought_chunk', readable)
   }
 
   private shellProgressUpdate(toolCallId: string, partialResult: unknown): SessionUpdate | undefined {

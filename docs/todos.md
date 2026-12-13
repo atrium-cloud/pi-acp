@@ -168,6 +168,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
     - `message_update` sub-events distinguish text from thinking by their own type (`text_delta` vs `thinking_delta`), not a `contentIndex → kind` map (done)
         - `text_*` → `agent_message_chunk`
         - `thinking_*` → `agent_thought_chunk`
+            - Pi's `[Reasoning redacted]` placeholder for encrypted reasoning is left out, live and on replay; a block holding only that sends no thought chunk.
         - `contentIndex` is only tracked so a `*_end` re-emits the full content when no delta streamed for that index; reset on `message_start`.
     - `tool_execution_start/update/end` → `tool_call` / `tool_call_update`
         - Kinds for `read`, `bash`, `powershell`, `edit`, `write`, `grep`, `find`, `ls` (closed `ToolKind` union; unknown → `other`).

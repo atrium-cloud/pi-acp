@@ -1,6 +1,7 @@
 import type { SessionConfigOption, SessionUpdate, ToolCallContent, ToolCallLocation, ToolKind, Usage } from '@agentclientprotocol/sdk/unstable'
 
 import {
+  PI_REDACTED_THINKING_PLACEHOLDER,
   SHELL_EMPTY_OUTPUT_PLACEHOLDER,
   SHELL_EXIT_STATUS_PATTERN,
   SHELL_FAILURE_EXIT_CODE,
@@ -36,6 +37,12 @@ export interface ShellProgress {
   readonly update: SessionUpdate | undefined
   /** The snapshot text the next partial is diffed against. */
   readonly text: string
+}
+
+/** The reasoning a thinking delta or block holds for a reader: its text without
+ * Pi's placeholder for encrypted reasoning. Empty when there is none to show. */
+export function readableThinking(thinking: string): string {
+  return thinking.replace(PI_REDACTED_THINKING_PLACEHOLDER, '')
 }
 
 export function isShellTool(toolName: string): boolean {

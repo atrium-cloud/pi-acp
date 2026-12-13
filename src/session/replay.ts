@@ -2,7 +2,7 @@ import type { ContentBlock, SessionUpdate } from '@agentclientprotocol/sdk/unsta
 
 import type { RpcResponse } from '../pi/types.js'
 import { ChunkMessageIds, forkCursorUpdate } from '../turn/cursors.js'
-import { toolCallEnded, toolCallStarted } from '../turn/mappers.js'
+import { readableThinking, toolCallEnded, toolCallStarted } from '../turn/mappers.js'
 
 /** One entry of the active-branch, post-compaction history `get_messages` returns. */
 export type ReplayMessage = Extract<RpcResponse, { command: 'get_messages'; success: true }>['data']['messages'][number]
@@ -61,9 +61,11 @@ export function replayUpdates(
             case 'text':
               updates.push(agentChunk('agent_message_chunk', block.text, chunkIds))
               break
-            case 'thinking':
-              updates.push(agentChunk('agent_thought_chunk', block.thinking, chunkIds))
+            case 'thinking': {
+              const readable = readableThinking(block.thinking)
+              if (readable !== '') updates.push(agentChunk('agent_thought_chunk', readable, chunkIds))
               break
+            }
             case 'toolCall':
               toolCallArgs.set(block.id, block.arguments)
               // A call with no result in the history that is not running never

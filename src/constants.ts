@@ -86,6 +86,12 @@ const PROVIDER_MODELS_SHAPE ='a JSON object mapping provider ids to non-empty ar
 // header line so Pi sees the referenced path.
 export const PROMPT_BLOCK_SEPARATOR = '\n'
 
+// ── Thinking ──────────────────────────────────────────────────────────────────
+//
+// What Pi writes into a thinking block in place of reasoning the provider sent
+// encrypted. It holds nothing to read, so no thought chunk carries it.
+export const PI_REDACTED_THINKING_PLACEHOLDER = '[Reasoning redacted]'
+
 // ── Slash commands ────────────────────────────────────────────────────────────
 //
 // A command is invoked as prompt text: `/`, the name, then any arguments after a

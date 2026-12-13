@@ -2,6 +2,7 @@ import * as acp from '@agentclientprotocol/sdk/unstable'
 import type { AgentContext, SessionUpdate } from '@agentclientprotocol/sdk/unstable'
 import { describe, expect, it, vi } from 'vitest'
 
+import { PI_REDACTED_THINKING_PLACEHOLDER } from '../constants.js'
 import type { JsonAgentSessionEvent } from '../pi/types.js'
 import { v1ClientSink } from '../server/clientSink.js'
 import { TurnHandler } from '../turn/TurnHandler.js'
@@ -47,6 +48,20 @@ describe('TurnHandler', () => {
     await expect(turn.settled).resolves.toBe('end_turn')
     expect(notify).toHaveBeenCalledWith(...chunkCall('agent_thought_chunk', 'pondering'))
     expect(notify).toHaveBeenCalledWith(...chunkCall('agent_message_chunk', 'answer'))
+  })
+
+  // Bedrock streams the placeholder as a delta; Anthropic sends it only as the block's end content.
+  it('sends no thought chunk for redacted thinking, streamed or whole', async () => {
+    const { turn, notify } = makeTurn()
+    turn.handleEvent(evt({ type: 'agent_start' }))
+    turn.handleEvent(messageUpdate({ type: 'thinking_delta', contentIndex: 0, delta: 'weighing it' }))
+    turn.handleEvent(messageUpdate({ type: 'thinking_delta', contentIndex: 0, delta: PI_REDACTED_THINKING_PLACEHOLDER }))
+    turn.handleEvent(messageUpdate({ type: 'thinking_end', contentIndex: 1, content: PI_REDACTED_THINKING_PLACEHOLDER }))
+    turn.handleEvent(evt({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop' } }))
+    turn.handleEvent(evt({ type: 'agent_settled' }))
+
+    await expect(turn.settled).resolves.toBe('end_turn')
+    expect(notify.mock.calls).toEqual([chunkCall('agent_thought_chunk', 'weighing it')])
   })
 
   it('tags chunks with a minted message id, new per Pi message and per chunk kind', async () => {

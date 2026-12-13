@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { CURSOR_ID_PREFIX } from '../constants.js'
+import { CURSOR_ID_PREFIX, PI_REDACTED_THINKING_PLACEHOLDER } from '../constants.js'
 import type { ReplayMessage } from '../session/replay.js'
 import { replayUpdates as replayUpdatesIn } from '../session/replay.js'
 import { toolCallEnded } from '../turn/mappers.js'
@@ -48,6 +48,16 @@ describe('replayUpdates', () => {
       { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'pondering' } },
       { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'answer' } },
     ])
+  })
+
+  it('replays the readable part of redacted thinking and nothing for a block with none', () => {
+    const updates = replayUpdates([
+      assistant([
+        { type: 'thinking', thinking: PI_REDACTED_THINKING_PLACEHOLDER,thinkingSignature: 'opaque', redacted: true },
+        { type: 'thinking', thinking: `weighing it${PI_REDACTED_THINKING_PLACEHOLDER}`, thinkingSignature: 'opaque', redacted: true },
+      ]),
+    ])
+    expect(updates).toEqual([{ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'weighing it' } }])
   })
 
   it('announces and completes a tool call that has a stored result', () => {
