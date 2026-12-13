@@ -16,6 +16,7 @@
     - The connection reads one incoming message per event-loop task, so a message takes effect before the next is dispatched (`dist/core/jsonrpc.js` `nextTask`)
     - `session/fork` (unstable): the whole session by default, or cut at a `cursorId` from a `cursor_update` (unstable, `clientCapabilities.session.cursors`) or from the `_meta.acpStack.promptCursorId` extension field of a `session/prompt` response (docs/todos.md, the Fork entry under Delivered)
     - `_acpStack/launch_env`: an extension request, registered with the SDK's custom-method `onRequest` and advertised as `agentCapabilities._meta.acpStack.launchEnv` (docs/todos.md, the Launch env entry under Delivered)
+    - `usage_update`: the cost spent since the previous update rides the `_meta.acpStack.turnCost` extension field as an amount and currency (docs/todos.md, the Usage entry under Delivered)
     - `SessionConfigOptionCategory` includes `thought_level` (docs/todos.md, the Config options entry under Delivered)
     - `notice` session update (stable since schema v1.25.0): sent only to a client that advertises `clientCapabilities.session.notices` (docs/todos.md, the Other extension UI requests entry)
     - Session notices RFD: https://agentclientprotocol.com/rfds/session-notices

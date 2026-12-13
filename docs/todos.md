@@ -184,6 +184,9 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
     - Exhaustive switch over `JsonAgentSessionEvent` with no `default` keeps the list honest.
 - [x] Usage
     - `usage_update` from `get_session_stats.contextUsage` at turn end; `contextWindow` is the gauge size; `null` tokens right after compaction are skipped.
+        - `cost` is Pi's running session total.
+        - `_meta.acpStack.turnCost` carries the cost spent since the last `usage_update`: the session cost at turn end minus the total that update reported, or minus the pre-turn read before any update; sent when that baseline exists and the total rose.
+        - A skipped update's cost rides the next update's `turnCost`.
     - `PromptResponse.usage` is the turn's share of Pi's session totals: `get_session_stats.tokens` read just before the turn's command, subtracted from the end-of-turn read.
         - Per turn, as the `usage` field's own doc says ("Token usage for this turn"); the `Usage` type's field docs say session-wide, which the schema contradicts.
         - Zed shows the latest response's input and output counts rather than adding them up, so per-turn numbers read right there.

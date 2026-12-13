@@ -1,6 +1,8 @@
 import type { SessionConfigOption, SessionUpdate, ToolCallContent, ToolCallLocation, ToolKind, Usage } from '@agentclientprotocol/sdk/unstable'
 
 import {
+  META_KEY_ACP_STACK_NAMESPACE,
+  META_KEY_TURN_COST,
   PI_REDACTED_THINKING_PLACEHOLDER,
   SHELL_EMPTY_OUTPUT_PLACEHOLDER,
   SHELL_EXIT_STATUS_PATTERN,
@@ -111,8 +113,18 @@ export function toolCallEnded(end: ToolEnd): SessionUpdate {
   }
 }
 
-export function usageUpdate(used: number, size: number, cost: number): SessionUpdate {
-  return { sessionUpdate: 'usage_update', used, size, cost: { amount: cost, currency: USAGE_COST_CURRENCY } }
+/** `cost` is the session's running total; `turnCost`, when given, is the turn's
+ * own share of it. */
+export function usageUpdate(used: number, size: number, cost: number, turnCost?: number): SessionUpdate {
+  return {
+    sessionUpdate: 'usage_update',
+    used,
+    size,
+    cost: { amount: cost, currency: USAGE_COST_CURRENCY },
+    ...(turnCost === undefined
+      ? {}
+      : { _meta: { [META_KEY_ACP_STACK_NAMESPACE]: { [META_KEY_TURN_COST]: { amount: turnCost, currency: USAGE_COST_CURRENCY } } } }),
+  }
 }
 
 /** The turn's share of Pi's running session totals, from reads taken just before

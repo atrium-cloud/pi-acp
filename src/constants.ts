@@ -237,6 +237,9 @@ export const DEFAULT_PROTOCOL_SETTING: ProtocolSetting = 'v1'
 // (authoritative context occupancy); Pi has no `usage_update` event. ACP's cost is
 // an amount + ISO-4217 currency; Pi reports a bare number, taken as USD.
 export const USAGE_COST_CURRENCY = 'USD'
+/** The cost spent since the previous `usage_update`, sent as
+ * `_meta.acpStack.turnCost` when the session total rose. */
+export const META_KEY_TURN_COST = 'turnCost'
 
 // ── Permissions (pi-acp-owned Pi extension loaded with `-e`) ───────────────────
 //

@@ -159,6 +159,9 @@ describe('toV2Update session state', () => {
       size: 200000,
       cost: { amount: 0.25, currency: 'USD' },
     })
+    expect(translate(usageUpdate(1200, 200000, 0.25, 0.1))).toHaveProperty('_meta', {
+      acpStack: { turnCost: { amount: 0.1, currency: 'USD' } },
+    })
     expect(translate({ sessionUpdate: 'notice', severity: 'warning', title: 'MCP server failed' })).toEqual({
       sessionUpdate: 'notice',
       severity: 'warning',

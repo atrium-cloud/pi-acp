@@ -79,10 +79,24 @@ describe('SessionConnection.runPrompt', () => {
     })
   })
 
-  it('emits a usage_update from end-of-turn context stats', async () => {
+  it('emits a usage_update from end-of-turn context stats, with no turn cost when the session cost held', async () => {
     const { connection, notify } = await connect(baseSpec(fullTurn))
     await connection.runPrompt(HELLO, new AbortController().signal)
     expect(notify).toHaveBeenCalledWith(acp.methods.client.session.update, { sessionId: 'sess-1', update: USAGE_UPDATE })
+  })
+
+  it("carries the turn's cost when the session cost rose across it", async () => {
+    const spec: FakePiSpec = { ...baseSpec(fullTurn), stats: (read) => ({ cost: read === 0 ? 0.5 : 0.75 }) }
+    const { connection, notify } = await connect(spec)
+    await connection.runPrompt(HELLO, new AbortController().signal)
+    expect(notify).toHaveBeenCalledWith(acp.methods.client.session.update, {
+      sessionId: 'sess-1',
+      update: {
+        ...USAGE_UPDATE,
+        cost: { amount: 0.75, currency: 'USD' },
+        _meta: { acpStack: { turnCost: { amount: 0.25, currency: 'USD' } } },
+      },
+    })
   })
 
   it("returns the growth of Pi's session totals across the turn as its usage", async () => {
@@ -101,11 +115,21 @@ describe('SessionConnection.runPrompt', () => {
     expect(meteringOrder(fake)).toEqual(['get_session_stats', 'prompt', 'get_session_stats'])
   })
 
-  it('keeps the stop reason and the usage_update but reports no usage when the baseline read fails', async () => {
-    const { connection, notify } = await connect({ ...baseSpec(fullTurn), failOnce: 'get_session_stats' })
+  it('keeps the stop reason and the usage_update without a turn cost but reports no usage when the baseline read fails', async () => {
+    const spec: FakePiSpec = {
+      ...baseSpec(fullTurn),
+      stats: (read) => ({ cost: read === 0 ? 0.5 : 0.75 }),
+      onSessionStats: async (read) => {
+        if (read === 0) throw new Error('fake pi: get_session_stats failed')
+      },
+    }
+    const { connection, notify } = await connect(spec)
     const outcome = await connection.runPrompt(HELLO, new AbortController().signal)
     expect(outcome).toEqual({ stopReason: 'end_turn', usage: undefined })
-    expect(notify).toHaveBeenCalledWith(acp.methods.client.session.update, { sessionId: 'sess-1', update: USAGE_UPDATE })
+    expect(notify).toHaveBeenCalledWith(acp.methods.client.session.update, {
+      sessionId: 'sess-1',
+      update: { ...USAGE_UPDATE, cost: { amount: 0.75, currency: 'USD' } },
+    })
   })
 
   it('keeps the stop reason but reports no usage when the end-of-turn read fails', async () => {
@@ -127,6 +151,51 @@ describe('SessionConnection.runPrompt', () => {
     const outcome = await connection.runPrompt(HELLO, new AbortController().signal)
     expect(outcome.usage).toEqual(DEFAULT_TURN_USAGE)
     expect(notify).not.toHaveBeenCalledWith(acp.methods.client.session.update, ANY_USAGE_UPDATE)
+  })
+
+  it("carries a skipped update's cost into the next turn's cost", async () => {
+    // Two turns, each a baseline read then an end-of-turn read; the first ends right after a compaction.
+    const spec: FakePiSpec = {
+      ...baseSpec(fullTurn),
+      stats: (read) => ({
+        cost: read === 0 ? 0.5 : read === 3 ? 1 : 0.75,
+        ...(read === 1 ? { contextUsage: { tokens: null, contextWindow: 200_000, percent: null } } : {}),
+      }),
+    }
+    const { connection, notify } = await connect(spec)
+    await connection.runPrompt(HELLO, new AbortController().signal)
+    expect(notify).not.toHaveBeenCalledWith(acp.methods.client.session.update, ANY_USAGE_UPDATE)
+    await connection.runPrompt(HELLO, new AbortController().signal)
+    expect(notify).toHaveBeenCalledWith(acp.methods.client.session.update, {
+      sessionId: 'sess-1',
+      update: {
+        ...USAGE_UPDATE,
+        cost: { amount: 1, currency: 'USD' },
+        _meta: { acpStack: { turnCost: { amount: 0.5, currency: 'USD' } } },
+      },
+    })
+  })
+
+  it("carries the cost of a turn whose end-of-turn read failed into the next turn's cost", async () => {
+    const spec: FakePiSpec = {
+      ...baseSpec(fullTurn),
+      stats: (read) => ({ cost: read === 0 ? 0.5 : read === 3 ? 1 : 0.75 }),
+      onSessionStats: async (read) => {
+        if (read === 1) throw new Error('fake pi: get_session_stats failed')
+      },
+    }
+    const { connection, notify } = await connect(spec)
+    await connection.runPrompt(HELLO, new AbortController().signal)
+    expect(notify).not.toHaveBeenCalledWith(acp.methods.client.session.update, ANY_USAGE_UPDATE)
+    await connection.runPrompt(HELLO, new AbortController().signal)
+    expect(notify).toHaveBeenCalledWith(acp.methods.client.session.update, {
+      sessionId: 'sess-1',
+      update: {
+        ...USAGE_UPDATE,
+        cost: { amount: 1, currency: 'USD' },
+        _meta: { acpStack: { turnCost: { amount: 0.5, currency: 'USD' } } },
+      },
+    })
   })
 
   it('titles a nameless session from the first prompt', async () => {

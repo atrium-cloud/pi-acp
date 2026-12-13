@@ -66,6 +66,9 @@ import { uuidv7 } from './uuidv7.js'
 // `ThinkingLevel` name (it is not re-exported from the package root).
 type ThinkingLevelValue = Extract<RpcCommand, { type: 'set_thinking_level' }>['level']
 
+/** Pi's running session totals that a turn is metered against. */
+type SessionTotals = Pick<SessionStats, 'tokens' | 'cost'>
+
 /** The subset of `PiRpcClient` the session layer drives. `request` keeps the
  * client's per-command typing so responses narrow by command type. */
 export interface PiClientLike {
@@ -219,6 +222,9 @@ export class SessionConnection {
   private needsTitle = false
   /** Pi's own file for this session, undefined when Pi persists nothing. */
   private sessionFile: string | undefined
+  /** Pi's session cost total as of the last `usage_update`, the baseline of the
+   * next update's turn cost. */
+  private lastReportedCost: number | undefined
   /** The last anchorable entity this client was sent; a live prompt's cursor
    * lies after it. */
   private lastEntity: CursorEntity | undefined
@@ -581,7 +587,7 @@ export class SessionConnection {
     signal.addEventListener('abort', onAbort, { once: true })
 
     try {
-      const before = this.readSessionTokens(client)
+      const before = this.readSessionTotals(client)
       try {
         // The ack returns only after preflight (which can run a compaction), so it
         // gets a far more generous bound than a metadata round-trip. Its
@@ -656,7 +662,7 @@ export class SessionConnection {
     switch (command.kind) {
       case BUILTIN_COMMAND_COMPACT: {
         const { customInstructions } = command
-        const before = this.readSessionTokens(client)
+        const before = this.readSessionTotals(client)
         let compaction
         try {
           compaction = await client.request(
@@ -707,31 +713,36 @@ export class SessionConnection {
     this.emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
   }
 
-  /** Pi's session token totals, read just before the command that runs a turn,
-   * with no await in between: Pi answers in arrival order, so the read predates
-   * the turn, and a cancel cannot slip in before that command is sent. */
-  private readSessionTokens(client: PiClientLike): Promise<SessionStats['tokens'] | undefined> {
+  /** Pi's session token and cost totals, read just before the command that runs a
+   * turn, with no await in between: Pi answers in arrival order, so the read
+   * predates the turn, and a cancel cannot slip in before that command is sent. */
+  private readSessionTotals(client: PiClientLike): Promise<SessionTotals | undefined> {
     return client.request({ type: 'get_session_stats' }).then(
-      (stats) => stats.data.tokens,
+      (stats) => ({ tokens: stats.data.tokens, cost: stats.data.cost }),
       (error: unknown) => {
-        console.error(`[${AGENT_NAME}] [${this.sessionId}] failed to read session tokens before the turn: ${asMessage(error)}`)
+        console.error(`[${AGENT_NAME}] [${this.sessionId}] failed to read session totals before the turn: ${asMessage(error)}`)
         return undefined
       },
     )
   }
 
-  /** Synthesizes `usage_update` from the authoritative post-turn context stats and
+  /** Synthesizes `usage_update` from the authoritative post-turn context stats,
+   * with the cost spent since the last update when the session total rose, and
    * returns the turn's token usage. Best-effort: usage never fails a turn, and
    * `null` context tokens (right after a compaction, before the next response)
-   * skip the update and self-heal next turn. */
-  private async reportEndOfTurnUsage(client: PiClientLike, before: SessionStats['tokens'] | undefined): Promise<Usage | undefined> {
+   * skip the update, whose cost the next update carries, as it does a failed read's. */
+  private async reportEndOfTurnUsage(client: PiClientLike, before: SessionTotals | undefined): Promise<Usage | undefined> {
+    this.lastReportedCost ??= before?.cost
     try {
       const stats = await client.request({ type: 'get_session_stats' })
       const context = stats.data.contextUsage
       if (context !== undefined && context.tokens !== null) {
-        this.emit(usageUpdate(context.tokens, context.contextWindow, stats.data.cost))
+        const turnCost = this.lastReportedCost === undefined ? undefined : stats.data.cost - this.lastReportedCost
+        const reportedTurnCost = turnCost !== undefined && Number.isFinite(turnCost) && turnCost > 0 ? turnCost : undefined
+        this.emit(usageUpdate(context.tokens, context.contextWindow, stats.data.cost, reportedTurnCost))
+        this.lastReportedCost = stats.data.cost
       }
-      return before === undefined ? undefined : turnUsage(before, stats.data.tokens)
+      return before === undefined ? undefined : turnUsage(before.tokens, stats.data.tokens)
     } catch (error) {
       console.error(`[${AGENT_NAME}] [${this.sessionId}] failed to report end-of-turn usage: ${asMessage(error)}`)
       return undefined
