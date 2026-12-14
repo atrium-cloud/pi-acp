@@ -37,6 +37,7 @@ import type { ClientSink } from '../server/clientSink.js'
 import { asMessage } from '../server/errors.js'
 import type {
   LaunchEnvironment,
+  PromptOutcome,
   SessionConnection,
   SubagentDialogRequest,
   SubagentHost,
@@ -239,7 +240,12 @@ interface Subagent {
   announced: boolean
   /** Permission requests the client has not answered. */
   pendingPermissions: number
+  /** Turns in flight: prompted ones and those its Pi starts on its own. */
+  turns: number
+  /** While any turn is in flight. */
   running: boolean
+  /** A background process of its holds its Pi up; its exit starts a turn whose result the main agent takes. */
+  backgroundHeld: boolean
   /** A `session/cancel` of its main session stopped its current turn. */
   stoppedByCancel: boolean
   /** Its current turn was asked to stop, so it goes from here to `idle`. */
@@ -301,8 +307,12 @@ export class SubagentRecorder {
     return this.text
   }
 
-  get turnCost(): number {
-    return this.cost
+  /** The cost reported since the last take, so a turn that starts while the last
+   * one is still being metered never counts that one's cost again. */
+  takeTurnCost(): number {
+    const cost = this.cost
+    this.cost = ZERO_COST
+    return cost
   }
 
   /** When the current turn started, in epoch milliseconds. */
@@ -718,9 +728,10 @@ export class SubagentRuntime implements SubagentHost {
   /** A session with a subagent starting or running, or a finish Pi has not yet
    * reported as a message, is kept from idle teardown and stale relaunch: its Pi
    * holds the channel, then starts the result's turn a moment after taking it.
+   * So is one whose subagent holds a background process, whose exit brings a result.
    * A pending wait needs no hold of its own: its turn keeps the session busy. */
   private updateHold(main: MainSession): void {
-    const working = hasWork(main)
+    const working = hasWork(main) || [...main.subagents].some((subagent) => subagent.backgroundHeld)
     if (working && main.release === undefined) {
       main.release = main.connection.holdBusy()
     } else if (!working && main.release !== undefined) {
@@ -860,7 +871,9 @@ export class SubagentRuntime implements SubagentHost {
       shownTitle: title,
       announced: false,
       pendingPermissions: 0,
+      turns: 0,
       running: false,
+      backgroundHeld: false,
       stoppedByCancel: false,
       stopping: false,
       lastOutcome: undefined,
@@ -870,6 +883,11 @@ export class SubagentRuntime implements SubagentHost {
     holder.subagent = subagent
     main.subagents.add(subagent)
     this.live.add(subagent)
+    established.connection.watchSelfStartedTurns((outcome) => this.selfStarted(subagent, outcome))
+    established.connection.watchBackgroundHold((holding) => {
+      subagent.backgroundHeld = holding
+      if (!main.ended) this.updateHold(main)
+    })
     if (this.options.idleTimeoutMs !== undefined) established.connection.enableIdleTeardown(this.options.idleTimeoutMs)
     return subagent
   }
@@ -1047,22 +1065,43 @@ export class SubagentRuntime implements SubagentHost {
    * as a prompt's first line names a nameless one. */
   private run(subagent: Subagent, prompt: string): void {
     const main = subagent.main
-    subagent.running = true
-    subagent.stoppedByCancel = false
-    subagent.stopping = false
-    subagent.recorder.reset()
-    this.updateHold(main)
     // The first report announces the subagent; it precedes every frame bearing its id.
     // A relaunch of one the client was shown keeps its id, so it is only patched.
     const shown = main.announced.has(subagent.id)
-    this.report(subagent, { ...(shown ? {} : { title: subagent.title }), state: { state: 'running' }, capabilities: { cancel: {} } })
+    this.beginTurn(subagent, shown ? {} : { title: subagent.title })
     main.announced.add(subagent.id)
     subagent.announced = true
     this.reportTask(subagent, prompt)
-    subagent.connection
-      .runPrompt({ message: prompt, images: [], firstText: subagent.title }, new AbortController().signal)
+    this.awaitTurn(subagent, subagent.connection.runPrompt({ message: prompt, images: [], firstText: subagent.title }, new AbortController().signal))
+  }
+
+  /** A turn the subagent's Pi starts on its own, as a background exit message does,
+   * is a run with no task. Pi already runs it, so the limit cannot refuse it; it
+   * counts while it runs. Called inline at `agent_start`, so it must not throw. */
+  private selfStarted(subagent: Subagent, outcome: Promise<PromptOutcome>): void {
+    if (!this.live.has(subagent) || subagent.main.ended) return
+    this.beginTurn(subagent, {})
+    this.awaitTurn(subagent, outcome)
+  }
+
+  private beginTurn(subagent: Subagent, announce: SubagentPatch): void {
+    const wasRunning = subagent.running
+    subagent.turns++
+    subagent.running = true
+    // A turn that starts while the last one finishes its usage reads leaves that one's record.
+    if (!wasRunning) {
+      subagent.stoppedByCancel = false
+      subagent.stopping = false
+      subagent.recorder.reset()
+    }
+    this.updateHold(subagent.main)
+    if (!wasRunning) this.report(subagent, { ...announce, state: { state: 'running' }, capabilities: { cancel: {} } })
+  }
+
+  private awaitTurn(subagent: Subagent, outcome: Promise<PromptOutcome>): void {
+    outcome
       .then(
-        (outcome) => this.finish(subagent, { stopReason: outcome.stopReason, usage: outcome.usage }),
+        (ended) => this.finish(subagent, { stopReason: ended.stopReason, usage: ended.usage }),
         (error: unknown) => this.finish(subagent, { error }),
       )
       .catch((error: unknown) => {
@@ -1070,16 +1109,20 @@ export class SubagentRuntime implements SubagentHost {
       })
   }
 
+  /** Each turn's result goes to the main agent; the subagent is idle once its last turn ends. */
   private finish(subagent: Subagent, ending: TurnEnding): void {
-    subagent.running = false
+    subagent.turns--
+    subagent.running = subagent.turns > 0
     const main = subagent.main
     // A closed subagent's main session is gone or no longer holds it.
     if (this.live.has(subagent) && !main.ended) {
       if ('error' in ending) console.error(subagentLogLine(subagent.id, `the subagent's turn failed: ${asMessage(ending.error)}`))
       const event = finishEvent(subagent, ending)
       subagent.lastOutcome = event.outcome
-      subagent.lastIdleState = idleState(ending)
-      this.report(subagent, { state: subagent.lastIdleState, capabilities: { cancel: null } })
+      if (!subagent.running) {
+        subagent.lastIdleState = idleState(ending)
+        this.report(subagent, { state: subagent.lastIdleState, capabilities: { cancel: null } })
+      }
       if (event.text !== '') {
         this.send(main.connection.id, {
           sessionUpdate: 'session_message',
@@ -1091,7 +1134,7 @@ export class SubagentRuntime implements SubagentHost {
       }
       main.undelivered.push({ finish: event, triggerTurn: !subagent.stoppedByCancel })
       this.deliver(main)
-      if (subagent.connection.dead !== null) this.retire(subagent)
+      if (subagent.connection.dead !== null && !subagent.running) this.retire(subagent)
     }
     this.updateHold(main)
   }
@@ -1376,8 +1419,9 @@ function finishEvent(subagent: Subagent, ending: TurnEnding): SubagentFinish {
     provider: model?.provider ?? null,
     model: model?.id ?? null,
   }
+  const cost = subagent.recorder.takeTurnCost()
   if ('error' in ending) return { ...base, outcome: SUBAGENT_OUTCOME_ERROR, error: asMessage(ending.error), usage: null }
-  const usage = ending.usage === undefined || model === undefined ? null : piUsage(ending.usage, subagent.recorder.turnCost)
+  const usage = ending.usage === undefined || model === undefined ? null : piUsage(ending.usage, cost)
   return { ...base, outcome: ending.stopReason, usage }
 }
 

@@ -121,6 +121,10 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - A tool's `execute` reaches the adapter through a sentinel `ctx.ui` request, the gate's channel.
         - Depth is one: a subagent's Pi launches without the subagent extension.
         - A subagent runs in the background: the main agent keeps working, and a subagent's turn ending wakes it.
+        - A turn a subagent's Pi starts on its own, as a background exit message does, is a run like a prompted one.
+            - It reports `running`, `requires_action` around a permission request, and `idle`.
+            - Its reply reaches the main agent as a result, like a prompted run's.
+            - It carries no task: the exit message only informs the subagent.
         - Results reach the main session through an event channel, one extension dialog the adapter answers per event.
             - The extension records the subagent's usage with `pi.appendUsage`, so the main session's totals include it.
             - It hands the result to the agent with `pi.sendMessage` and `triggerTurn`, which starts a turn on an idle session.
@@ -134,6 +138,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - `PI_ACP_SUBAGENT_LIMIT`: the subagents one main session runs at once; default 5, `0` lifts the limit.
             - A `start_subagent` over the limit returns an error with the running count.
             - An idle subagent stays outside the count.
+            - A turn a subagent's Pi starts on its own counts while it runs, and the limit cannot refuse it, since Pi already runs it.
         - `_acpStack/launch_env` sets either: `PI_ACP_SUBAGENTS` for sessions launched afterward, the limit for subagents started afterward.
     - ACP surface
         - `subagent_update` on the main session announces a subagent before any of its traffic.
@@ -161,6 +166,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
             - A subagent's session files go under `<agent-dir>/pi-acp/subagents/<main session id>/`, passed with `--session-dir`.
             - A given model with no given level keeps the main session's level when that model has it, else the level Pi resolves for the model.
             - A main session is held against idle teardown and a stale relaunch while a subagent starts or runs, or a finish is undelivered.
+                - Also while a subagent holds a running background process, whose exit brings a result.
             - A finish with no channel dialog open is queued and delivered when the extension opens the next one.
             - A subagent whose Pi exits mid-turn finishes with the error and no usage, and its next message reopens it from its file.
             - Accepted limits
@@ -178,6 +184,11 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
             - A client without `subagents` has its `session/prompt` held while that session's subagents work and their result turns run.
                 - It answers with the last turn's stop reason and the summed usage; a later failed turn fails it.
                 - Its own cancel request answers `cancelled` at once and leaves the subagents running.
+                - It answers once the subagents' turns end, while their background processes run on.
+            - Accepted limits
+                - A subagent's background process that exits after the held prompt answered starts that subagent's turn outside any prompt.
+                    - A client without `subagents` sees that turn's permission requests on the main session.
+                    - The main agent's turn for its result streams on the main session, as a turn Pi starts on its own.
             - A delivered finish Pi reports no message for within 300 s is taken as dropped, which ends the hold.
         - [x] `message_subagent`, `list_subagents`, `wait_subagent`.
             - `message_subagent` runs the message as an idle subagent's next prompt, under the limit, or steers it into a running one.
@@ -528,6 +539,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - Process ids continue after the logs already in the directory, and the companion tools serve those logs as `ended`, so processes from before a Pi relaunch stay readable.
         - A background process ending writes a custom session entry (`pi-acp.bash-exit`), then sends the agent a message with `pi.sendMessage`, `deliverAs: 'steer'` and `triggerTurn`.
             - The message is steered into a running turn, and starts a turn on an idle session, served as a turn Pi starts on its own (the Subagents entry under Planned, first phase).
+            - On an idle subagent, that turn is a subagent run, and its reply reaches the main agent.
             - The entry carries the process id, tool call id, exit code, duration and log line count, and is what the adapter acts on.
             - A killed process has a null exit code.
             - Pi's `clear_queue` drops a steered custom message, so the message only informs the agent.
@@ -552,6 +564,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
             - A Pi that dies ends each running background terminal with a null `exit_code`.
         - A running background terminal holds its session busy, so it stays out of idle teardown and launch env restarts.
             - The hold outlasts the exit by one agent-start grace (10 s), so the turn the exit message starts takes it over before a teardown.
+            - A subagent's background process holds its main session too, so the result its exit brings has a main session to reach.
         - A subagent's terminals stream and replay on the subagent's own id, for a client shown subagents.
         - `session/load` replays each shell call's log, its last lines or the whole of it by `PI_ACP_TERMINAL_REPLAY`.
             - The first chunk goes out as `terminal_output`, the rest as deltas.

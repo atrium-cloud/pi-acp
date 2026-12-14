@@ -278,6 +278,9 @@ export class SessionConnection {
   /** The self-started turn until its end-of-turn work is done; `done` never rejects. */
   private selfStartedTurn: { readonly turn: TurnHandler; readonly done: Promise<void> } | null = null
   private readonly selfStartedTurnListeners = new Set<(outcome: Promise<PromptOutcome>) => void>()
+  private readonly backgroundHoldListeners = new Set<(holding: boolean) => void>()
+  /** Background processes holding the session, each until its exit's grace ends. */
+  private backgroundHolds = 0
   private readonly onSelfStartedTurn: SelfStartedTurnHook | undefined
   private readonly subagentHost: SubagentHost | undefined
   /** The subagents a tool call's end may name as `session` content: those the client was announced. */
@@ -464,6 +467,25 @@ export class SessionConnection {
   watchSelfStartedTurns(listener: (outcome: Promise<PromptOutcome>) => void): () => void {
     this.selfStartedTurnListeners.add(listener)
     return () => this.selfStartedTurnListeners.delete(listener)
+  }
+
+  /** Tells `listener` when background processes start and stop holding the session,
+   * an exit's agent-start grace included, until the returned stop runs. It must not throw. */
+  watchBackgroundHold(listener: (holding: boolean) => void): () => void {
+    this.backgroundHoldListeners.add(listener)
+    return () => this.backgroundHoldListeners.delete(listener)
+  }
+
+  private holdForBackground(): () => void {
+    const release = this.holdBusy()
+    if (++this.backgroundHolds === 1) for (const listener of this.backgroundHoldListeners) listener(true)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      release()
+      if (--this.backgroundHolds === 0) for (const listener of this.backgroundHoldListeners) listener(false)
+    }
   }
 
   /** True from a teardown until a wake: Pi's queues went with the stopped subprocess. */
@@ -813,7 +835,7 @@ export class SessionConnection {
     this.earlyExits.delete(toolCallId)
     if (!backgrounded) return { streamed: this.terminalLogs.end(toolCallId) }
     if (earlyExit !== undefined) return { streamed: this.terminalLogs.end(toolCallId), exit: terminalExited(toolCallId, earlyExit) }
-    this.backgroundTerminals.set(toolCallId, this.holdBusy())
+    this.backgroundTerminals.set(toolCallId, this.holdForBackground())
     return { streamed: this.terminalLogs.drain(toolCallId) }
   }
 

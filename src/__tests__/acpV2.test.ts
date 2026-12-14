@@ -2451,6 +2451,50 @@ describe('ACP v2 agent', () => {
       ])
     })
 
+    it("reports the turn a subagent's background exit starts as running then idle, and hands its reply to the main agent", async () => {
+      const started = await startWithSubagents()
+      const sessionId = await started.newSession()
+      const main = started.fake
+      const firstResult = dialog(main, EVENTS_TITLE)
+      main.emit({ type: 'agent_start' } as never)
+      const subagent = await startSubagent(main, 'tc-1')
+      endStart(main, 'tc-1', 'sub-1')
+      reply(main, 'Delegated')
+      const call = shellCall(started.cwd, 'tc-dev', true)
+      subagent.emit({ type: 'agent_start' } as never)
+      runShell(subagent, call, 'listening\n')
+      reply(subagent, 'Server started')
+      await firstResult
+      const exitResult = dialog(main, EVENTS_TITLE)
+      main.emit({ type: 'agent_start' } as never)
+      main.emit({ type: 'message_start', message: RESULT_MESSAGE } as never)
+      main.emit({ type: 'message_end', message: RESULT_MESSAGE } as never)
+      reply(main, 'Noted')
+      await started.waitForFrame((frame) => isState('idle')(frame) && (frame['params'] as { sessionId: string }).sessionId === sessionId && updateOf(frame)['stopReason'] !== undefined)
+      const start = started.frames.length
+
+      subagent.emit({ type: 'entry_appended', entry: exitEntry(call, 1) } as never)
+      subagent.emit({ type: 'agent_start' } as never)
+      reply(subagent, 'The server exited with code 1')
+
+      const answer = await exitResult
+      expect('value' in answer ? JSON.parse(answer.value) : answer).toMatchObject({ subagentId: 'sub-1', text: 'The server exited with code 1', triggerTurn: true })
+      await vi.waitFor(() => expect(started.kinds(start)).toContain('update:subagent_update'))
+      const states = (sessionTranscript(start) as unknown[]).flatMap((frame) => {
+        const [frameSession, update] = frame as [string, Record<string, unknown>]
+        if (update['sessionUpdate'] === 'subagent_update') return [[frameSession, update['state']]]
+        return frameSession === 'sub-1' && update['sessionUpdate'] === 'state_update' ? [[frameSession, update['state']]] : []
+      })
+      expect(states).toEqual([
+        // The exit empties the subagent's background list.
+        ['sub-1', 'idle'],
+        [sessionId, RUNNING],
+        ['sub-1', 'running'],
+        [sessionId, { state: 'idle', stopReason: 'end_turn' }],
+        ['sub-1', 'idle'],
+      ])
+    })
+
     it("asks permission on the subagent's id, reporting it requires_action there and on the main session", async () => {
       const started = await startWithSubagents()
       await started.newSession()

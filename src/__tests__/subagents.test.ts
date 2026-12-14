@@ -419,6 +419,46 @@ describe('subagent finish events', () => {
     expect(valueOf(await next)).toMatchObject(finishOf('sub-1', 'first done'))
   })
 
+  it("include a turn a subagent's background exit starts, served as a run while the main session is held", async () => {
+    const { fixture, main, subagents } = await startScenario({ exposed: true, idleTimeoutMs: IDLE_TEARDOWN_MS })
+    const logDir = mkdtempSync(join(tmpdir(), 'pi-acp-subagent-bash-'))
+    tempDirs.push(logDir)
+    const details = { logPath: join(logDir, 'sh-1.log'), processId: 'sh-1' }
+    writeFileSync(details.logPath, '')
+    const serve = { toolCallId: BASH_CALL_ID, toolName: 'bash', args: { command: 'npm run dev' } }
+    const firstResult = dialog(main, EVENTS_TITLE)
+    announceStarts(main, ['tc-1'])
+    await start(main, 'tc-1')
+    settleMainTurn(main, ['tc-1'])
+    const subagent = await promptSent(subagents[0])
+    subagent.emit({ type: 'agent_start' } as never)
+    subagent.emit({ type: 'tool_execution_start', ...serve } as never)
+    subagent.emit({ type: 'tool_execution_update', ...serve, partialResult: { content: [], details } } as never)
+    subagent.emit({ type: 'tool_execution_end', ...serve, result: { content: [{ type: 'text', text: 'Running in the background as sh-1' }], details: { ...details, background: true } }, isError: false } as never)
+    runTurn(subagent, 'Server started')
+    expect(valueOf(await firstResult)).toMatchObject(finishOf('sub-1', 'Server started'))
+    runResultTurn(main, 'Noted')
+    const exitResult = dialog(main, EVENTS_TITLE)
+
+    // The process holds the main session up for the result its exit brings.
+    await new Promise((resolve) => setTimeout(resolve, IDLE_TEARDOWN_MS * 3))
+    expect(main.wasStopped()).toBe(false)
+    const exit = { processId: 'sh-1', toolCallId: BASH_CALL_ID, exitCode: 1, killed: false, durationMs: 1_000, logLines: 0, logCapped: false }
+    subagent.emit({ type: 'entry_appended', entry: { type: 'custom', customType: BASH_EXIT_CUSTOM_TYPE, data: exit, id: 'exit', parentId: null, timestamp: '2026-01-01T00:00:02.000Z' } } as never)
+    runTurn(subagent, 'The server exited with code 1')
+
+    expect(valueOf(await exitResult)).toMatchObject({ ...finishOf('sub-1', 'The server exited with code 1'), triggerTurn: true })
+    await fixture.flushAnnouncements()
+    expect(stateUpdates(fixture).map((update) => (update as { state?: unknown }).state)).toEqual([
+      RUNNING,
+      { state: 'idle', stopReason: 'end_turn' },
+      RUNNING,
+      { state: 'idle', stopReason: 'end_turn' },
+    ])
+    expect(prompts(subagent)).toEqual([TASK])
+    expect(main.wasStopped()).toBe(false)
+  })
+
   it('wait while the main turn runs and go out after it ends, each as a turn of its own', async () => {
     const { main, subagents } = await startScenario()
     let answered = false
