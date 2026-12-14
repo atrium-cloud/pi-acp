@@ -74,6 +74,7 @@ import type {
   CreatePiClient,
   LaunchEnvironment,
   PromptOutcome,
+  SelfStartedTurnHook,
   SessionConnection,
   UserMessageHook,
 } from '../session/SessionConnection.js'
@@ -156,6 +157,7 @@ export class PiAcpServer {
   private readonly catalogRefresher: CatalogRefresher | undefined
   private stopped = false
   private clientProfile: ClientProfile = { notices: false, cursors: false, chunkMessageIds: false }
+  private selfStartedTurnHook: SelfStartedTurnHook | undefined
   /** Replaced whole by each launch env request; every later Pi launch reads it. */
   private launchEnvironment: LaunchEnvironment
 
@@ -228,6 +230,11 @@ export class PiAcpServer {
    * each session setup, so it applies to sessions set up after it. */
   setClientProfile(profile: ClientProfile): void {
     this.clientProfile = profile
+  }
+
+  /** Who is told of each turn Pi starts with no prompt, in sessions set up after this. */
+  onSelfStartedTurn(hook: SelfStartedTurnHook): void {
+    this.selfStartedTurnHook = hook
   }
 
   /** Parses a launch env request's params against the start-time settings. */
@@ -582,6 +589,7 @@ export class PiAcpServer {
       launchEnvironment: () => this.launchEnvironment,
       logStartupTiming: this.options.logStartupTiming,
       createPiClient: this.options.createPiClient,
+      onSelfStartedTurn: this.selfStartedTurnHook,
     }
   }
 

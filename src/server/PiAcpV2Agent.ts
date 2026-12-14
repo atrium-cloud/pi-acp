@@ -14,7 +14,13 @@ import {
 import { PiRpcError } from '../pi/errors.js'
 import type { SteerDisposition } from '../pi/types.js'
 import { parseBuiltinCommand } from '../session/builtinCommands.js'
-import type { PromptOutcome, SessionConnection, SteerOwner, UserMessageHook } from '../session/SessionConnection.js'
+import type {
+  PromptOutcome,
+  SelfStartedTurn,
+  SessionConnection,
+  SteerOwner,
+  UserMessageHook,
+} from '../session/SessionConnection.js'
 import { uuidv7 } from '../session/uuidv7.js'
 import { type FlattenedPrompt, flattenPromptContent } from '../turn/promptContent.js'
 import {
@@ -86,10 +92,11 @@ interface SteeredPrompt {
   covered: boolean
 }
 
-/** The foreground run in flight, started by one prompt. */
+/** The foreground run in flight, started by one prompt or by Pi itself. */
 interface Run {
   readonly connection: SessionConnection
-  /** Set once Pi reports the run's own prompt as inserted. */
+  /** Set once Pi reports the run's own prompt as inserted; for a run Pi started,
+   * once the run reports `running`. */
   inserted: boolean
   /** Every insertion reported during the run. Never reject. */
   readonly insertions: Promise<void>[]
@@ -134,6 +141,8 @@ export class PiAcpV2Agent {
         // Each handler gets a fresh client context; the connection's own lives as long as it does.
         .onConnect((connection) => {
           this.sink = new V2ClientSink(connection.client)
+          // Here, not at construction: only the protocol the client picked connects.
+          this.server.onSelfStartedTurn((turn, reportUserMessages) => this.serveSelfStartedTurn(turn, reportUserMessages))
         })
         .onRequest(acpV2.methods.agent.initialize, () => this.initialize())
         .onRequest(acpV2.methods.agent.session.new, (context) => guard(() => this.newSession(context.params)))
@@ -340,12 +349,7 @@ export class PiAcpV2Agent {
       readonly newKey?: NewKey
     },
   ): Promise<acpV2.PromptResponse> {
-    let session = this.prompts.get(sessionId)
-    if (session === undefined) {
-      session = { run: undefined, held: [], steered: [], queueWork: Promise.resolve(), unackedSteers: 0 }
-      this.prompts.set(sessionId, session)
-    }
-    const prompts = session
+    const prompts = this.sessionPrompts(sessionId)
     const { newKey } = request
     // Each request for the prompt cancels through this; a request signal goes inert once its response is written.
     const requests = new AbortController()
@@ -383,6 +387,15 @@ export class PiAcpV2Agent {
     return response
   }
 
+  private sessionPrompts(sessionId: string): SessionPrompts {
+    let session = this.prompts.get(sessionId)
+    if (session === undefined) {
+      session = { run: undefined, held: [], steered: [], queueWork: Promise.resolve(), unackedSteers: 0 }
+      this.prompts.set(sessionId, session)
+    }
+    return session
+  }
+
   /** Starts a run with the prompt, steers it into the run in flight, or holds it. */
   private accept(sessionId: string, session: SessionPrompts, connection: SessionConnection, pending: PendingPrompt): void {
     if (pending.signal.aborted) {
@@ -414,7 +427,40 @@ export class PiAcpV2Agent {
       if (steer !== undefined) this.insertSteered(sessionId, session, run, steer)
     }
     const outcome = this.server.promptSession({ sessionId, prompt: pending.prompt, signal: abort.signal, sink, onUserMessage })
-    run.settled = this.settle({ sessionId, session, run, outcome, pending, hold })
+    run.settled = this.settle({ sessionId, session, run, outcome, ownPrompt: { pending, hold } })
+  }
+
+  /** Takes a run Pi started with no prompt as the session's run in flight, at
+   * once, so no prompt starts another meanwhile. Its frames wait for the
+   * session's previous run, which can still be sending its last ones. */
+  private serveSelfStartedTurn(turn: SelfStartedTurn, reportUserMessages: (hook: UserMessageHook) => void): void {
+    const { sessionId } = turn
+    const connection = this.server.connectionOf(sessionId)
+    // A warm spare or a session still being set up has no run of the client's to join.
+    if (connection === undefined || this.sink === undefined) return
+    const session = this.sessionPrompts(sessionId)
+    const previous = session.run
+    const hold = this.sink.holdInsertion(sessionId)
+    const run: Run = { connection, inserted: false, insertions: [], cancelled: false, settled: Promise.resolve() }
+    session.run = run
+    reportUserMessages((_insertion, steer) => {
+      if (steer !== undefined) this.insertSteered(sessionId, session, run, steer)
+    })
+    run.insertions.push(this.reportRunning(sessionId, run, hold, previous))
+    run.settled = this.settle({ sessionId, session, run, outcome: turn.outcome, ownPrompt: undefined })
+  }
+
+  /** Never rejects. Lifts an earlier cancel only once the run before is over,
+   * since a failed run cancels the session's permission requests at its end. */
+  private async reportRunning(sessionId: string, run: Run, hold: InsertionHold, previous: Run | undefined): Promise<void> {
+    await previous?.settled
+    if (!run.cancelled) this.requireSink().liftCancel(sessionId)
+    run.inserted = true
+    try {
+      await hold.report({ state: 'running' })
+    } catch (error) {
+      console.error(lifecycleLogLine(sessionId, `failed to report the self-started run: ${asMessage(error)}`))
+    }
   }
 
   /** Reports an inserted prompt in its hold's place, stores its key, then answers
@@ -484,9 +530,14 @@ export class PiAcpV2Agent {
         return
       case 'handled':
         // An extension's input handler consumed it, so it is inserted unstored, like a handled prompt.
+        // A run Pi started meanwhile holds its frames until this run settles, so that run reports it.
         if (!withdraw(session.steered, steered)) return
         steered.pending.place = { kind: 'inserted' }
-        this.insert(sessionId, run, { pending: steered.pending, hold: this.requireSink().holdInsertion(sessionId), stored: false })
+        this.insert(sessionId, session.run ?? run, {
+          pending: steered.pending,
+          hold: this.requireSink().holdInsertion(sessionId),
+          stored: false,
+        })
         return
     }
   }
@@ -526,16 +577,17 @@ export class PiAcpV2Agent {
   }
 
   /** Answers a run's prompt that never got inserted, or reports the run's end,
-   * then hands the session to its next held prompt. */
+   * then hands the session to its next held prompt, unless a run Pi started has
+   * taken the session over. */
   private async settle(turn: {
     readonly sessionId: string
     readonly session: SessionPrompts
     readonly run: Run
     readonly outcome: Promise<PromptOutcome>
-    readonly pending: PendingPrompt
-    readonly hold: InsertionHold
+    /** Undefined for a run Pi started. */
+    readonly ownPrompt: { readonly pending: PendingPrompt; readonly hold: InsertionHold } | undefined
   }): Promise<void> {
-    const { sessionId, session, run } = turn
+    const { sessionId, session, run, ownPrompt } = turn
     const sink = this.requireSink()
     let ending: TurnEnding
     try {
@@ -545,10 +597,13 @@ export class PiAcpV2Agent {
     }
     try {
       await queueSettled(session)
-      if (session.steered.length > 0 && this.isLive(sessionId, run)) await this.reclaimLeftSteers(sessionId, session, run)
-      if (!run.inserted) {
-        turn.hold.release()
-        turn.pending.refuse(notInsertedError(ending))
+      // Steers still queued in Pi belong to the run that took over, which can land them.
+      if (session.steered.length > 0 && session.run === run && this.isLive(sessionId, run)) {
+        await this.reclaimLeftSteers(sessionId, session, run)
+      }
+      if (ownPrompt !== undefined && !run.inserted) {
+        ownPrompt.hold.release()
+        ownPrompt.pending.refuse(notInsertedError(ending))
         return
       }
       await Promise.all(run.insertions)
@@ -567,8 +622,11 @@ export class PiAcpV2Agent {
     } catch (error) {
       console.error(lifecycleLogLine(sessionId, `failed to report the end of the turn: ${asMessage(error)}`))
     } finally {
-      if (session.run === run) session.run = undefined
-      this.startNext(sessionId, session, run)
+      // A run that took over answers what is left at its own end.
+      if (session.run === run) {
+        session.run = undefined
+        this.startNext(sessionId, session, run)
+      }
     }
   }
 
@@ -677,10 +735,12 @@ export class PiAcpV2Agent {
 }
 
 /** Only into a Pi turn that reported its own prompt and still runs, and behind
- * no held prompt or unacked steer, so prompts are inserted in the order received. */
+ * no held prompt or unacked steer, so prompts are inserted in the order received.
+ * A run Pi started takes steers once it reports `running`. */
 function canSteer(session: SessionPrompts, run: Run, pending: PendingPrompt): boolean {
   return (
     !run.cancelled &&
+    run.inserted &&
     run.connection.hasUnsettledTurnInStore &&
     session.held.length === 0 &&
     session.unackedSteers === 0 &&

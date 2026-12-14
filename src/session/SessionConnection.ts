@@ -172,8 +172,10 @@ export interface SelfStartedTurn {
   readonly outcome: Promise<PromptOutcome>
 }
 
-/** Runs inline at the turn's `agent_start`, before any of its updates, so it must not throw. */
-export type SelfStartedTurnHook = (turn: SelfStartedTurn) => void
+/** Runs inline at the turn's `agent_start`, before any of its updates, so it must
+ * not throw. A hook given to `reportUserMessages` there is told of each user
+ * message the turn reports, with the steer it lands. */
+export type SelfStartedTurnHook = (turn: SelfStartedTurn, reportUserMessages: (hook: UserMessageHook) => void) => void
 
 /** Persistent per-session object, created at `session/new` and living until the
  * client closes it or the connection ends. It owns the single exhaustive router
@@ -704,6 +706,7 @@ export class SessionConnection {
    * so nothing here may throw. */
   private serveSelfStartedTurn(start: Extract<JsonAgentSessionEvent, { type: 'agent_start' }>): void {
     const client = this.requireClient()
+    let onUserMessage: UserMessageHook | undefined
     const turn = new TurnHandler({
       sink: this.sink,
       sessionId: this.sessionId,
@@ -713,7 +716,7 @@ export class SessionConnection {
       onUpdate: (update) => this.track(update),
       onUserMessage: (message) => {
         this.lastReportedUserMessage = message
-        this.steerLedger.takeLanded()
+        onUserMessage?.('stored', this.steerLedger.takeLanded())
       },
     })
     this.activeTurn = turn
@@ -730,7 +733,9 @@ export class SessionConnection {
     })
     outcome.catch((error: unknown) => this.reportSelfStartedTurnFailure(error))
     this.selfStartedTurn = { turn, done: outcome.then(() => undefined, () => undefined) }
-    this.onSelfStartedTurn?.({ sessionId: this.sessionId, outcome })
+    this.onSelfStartedTurn?.({ sessionId: this.sessionId, outcome }, (hook) => {
+      onUserMessage = hook
+    })
     // Marks the turn started, as it does a prompted one; no prompt ack arms a start timer.
     turn.handleEvent(start)
   }

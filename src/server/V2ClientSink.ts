@@ -22,6 +22,9 @@ interface QueuedUpdate {
   readonly update: acpV2.SessionUpdate
   /** Set on a state update, recorded once the update is delivered. */
   readonly state?: ForegroundState['state']
+  /** Records a held tool call frame once it leaves the hold, so an earlier run's
+   * end never finishes a tool call the client has not seen. */
+  readonly track?: () => void
   readonly resolve: () => void
   readonly reject: (error: unknown) => void
 }
@@ -42,6 +45,8 @@ export interface InsertionHold {
   /** Sends the inserted message, and `state` when given, in this place, then what
    * was held behind it up to the next insertion still open. */
   insert(messageId: string, content: acpV2.ContentBlock[], state?: ForegroundState): Promise<void>
+  /** Sends `state` alone in this place, then what was held behind it, for a run no prompt started. */
+  report(state: ForegroundState): Promise<void>
   /** Lets what was held behind this place out with nothing inserted. */
   release(): void
 }
@@ -103,11 +108,14 @@ export class V2ClientSink implements ClientSink {
     // A shell progress update carries only Zed terminal `_meta`, which v2 drops.
     if (carriesNothing(translated)) return Promise.resolve()
     const channel = this.channel(sessionId)
-    trackToolCall(channel.openToolCalls, update)
+    const track = (): void => trackToolCall(channel.openToolCalls, update)
     const hold = channel.hold
-    if (hold === null) return this.send(sessionId, translated)
+    if (hold === null) {
+      track()
+      return this.send(sessionId, translated)
+    }
     return new Promise<void>((resolve, reject) => {
-      hold.queue.push({ update: translated, resolve, reject })
+      hold.queue.push({ update: translated, track, resolve, reject })
     })
   }
 
@@ -155,8 +163,14 @@ export class V2ClientSink implements ClientSink {
   /** Starts a run's frames: lifts the cancel of earlier work and holds what
    * follows until the run's prompt is inserted. */
   beginRun(sessionId: string): InsertionHold {
-    this.channel(sessionId).cancelling = false
+    this.liftCancel(sessionId)
     return this.holdInsertion(sessionId)
+  }
+
+  /** Lets the session's permission requests reach the client again after a cancel. */
+  liftCancel(sessionId: string): void {
+    const channel = this.channels.get(sessionId)
+    if (channel !== undefined) channel.cancelling = false
   }
 
   /** Holds the session's later frames behind an insertion whose message id is
@@ -183,19 +197,22 @@ export class V2ClientSink implements ClientSink {
       }
       this.drain(sessionId, channel, hold)
     }
+    const place = (updates: readonly { update: acpV2.SessionUpdate; state?: ForegroundState['state'] }[]): Promise<void> => {
+      const frames: QueuedUpdate[] = []
+      const sent = updates.map(
+        (entry) => new Promise<void>((resolve, reject) => frames.push({ ...entry, resolve, reject })),
+      )
+      fill(frames)
+      return Promise.all(sent).then(() => undefined)
+    }
+    const stateFrame = (state: ForegroundState) => ({ update: { sessionUpdate: 'state_update' as const, ...state }, state: state.state })
     return {
-      insert: (messageId, content, state) => {
-        const updates: { update: acpV2.SessionUpdate; state?: ForegroundState['state'] }[] = [
+      insert: (messageId, content, state) =>
+        place([
           { update: { sessionUpdate: 'user_message', messageId, content } },
-        ]
-        if (state !== undefined) updates.push({ update: { sessionUpdate: 'state_update', ...state }, state: state.state })
-        const frames: QueuedUpdate[] = []
-        const sent = updates.map(
-          (entry) => new Promise<void>((resolve, reject) => frames.push({ ...entry, resolve, reject })),
-        )
-        fill(frames)
-        return Promise.all(sent).then(() => undefined)
-      },
+          ...(state === undefined ? [] : [stateFrame(state)]),
+        ]),
+      report: (state) => place([stateFrame(state)]),
       release: () => fill([]),
     }
   }
@@ -208,7 +225,10 @@ export class V2ClientSink implements ClientSink {
       const queued = 'update' in head ? [head] : head.frames
       if (queued === undefined) return
       hold.queue.shift()
-      for (const frame of queued) void this.send(sessionId, frame.update, frame.state).then(frame.resolve, frame.reject)
+      for (const frame of queued) {
+        frame.track?.()
+        void this.send(sessionId, frame.update, frame.state).then(frame.resolve, frame.reject)
+      }
     }
     channel.hold = null
     hold.release()

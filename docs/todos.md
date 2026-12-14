@@ -140,7 +140,17 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - `session/list` returns main sessions only.
         - A v1 client without `clientCapabilities.subagents` gets the four tools as ordinary tool calls, and a subagent's permission requests on the main session.
     - Phases
-        - [ ] Turns Pi starts on its own: the adapter serves a turn that begins with no `session/prompt` pending, on v1 and v2.
+        - [x] Turns Pi starts on its own: the adapter serves a turn that begins with no `session/prompt` pending, on v1 and v2.
+            - An extension starts one with `pi.sendMessage` and `triggerTurn`, or with `pi.sendUserMessage`, on an idle session.
+            - It streams, asks permission and ends with a `usage_update` like a prompted turn; it sets no title and announces no cursor.
+            - It holds the session against idle teardown, and `session/cancel` aborts it.
+            - v1: a `session/prompt` during one waits for it, then runs; a failed one is a stderr line and an `error` notice.
+            - v2: it is a foreground run reported `running` then `idle`, and a `session/prompt` during it is steered or held.
+            - A fork during one cuts at the message that triggered it.
+            - Accepted limits
+                - A turn Pi starts before the session is registered, during setup or in a warm spare, gets no v2 state frames.
+                - On v1, a turn an extension starts with a user message while a prompted turn's usage is being read can take that prompt's cursor.
+                - On v2, a failed one sends the `error` notice as well as `idle` with the error.
         - [ ] Runtime: the extension with `start_subagent` and the event channel, subagent launch with model and level, both settings, usage roll-up, cancel.
         - [ ] ACP surface for a client that advertises `subagents`, and the tool-call form for one that does not.
         - [ ] `message_subagent`, `list_subagents`, `wait_subagent`.
