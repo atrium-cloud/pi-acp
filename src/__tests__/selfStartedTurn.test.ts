@@ -13,11 +13,14 @@ import {
   selfStartedTurnFailedLogLine,
   USAGE_COST_CURRENCY,
 } from '../constants.js'
+import { encodeSentinelTitle } from '../permissions/gate.js'
+import { PiRpcError } from '../pi/errors.js'
+import type { RpcExtensionUIRequest } from '../pi/types.js'
 import { v1ClientSink } from '../server/clientSink.js'
-import type { SelfStartedTurn } from '../session/SessionConnection.js'
+import type { CreatePiClient, PiClientLike, SelfStartedTurn } from '../session/SessionConnection.js'
 import { establishSession } from '../session/sessionSetup.js'
 import { type AcpTestFixture, createAcpTestFixture, defaultFakePiSpec, TEST_SESSION_ID } from './acpTestFixture.js'
-import { type FakePiSpec, makeFakePiClient } from './fixtures/fakePiClient.js'
+import { type FakePiClient, type FakePiSpec, makeFakePiClient } from './fixtures/fakePiClient.js'
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -37,6 +40,12 @@ const READ_ARGS = { path: READ_PATH }
 const READ_RESULT = { content: [{ type: 'text', text: '# Readme' }] }
 const PROVIDER_ERROR = 'provider overloaded'
 const PI_EXIT_ERROR = 'Pi exited with code 1'
+/** Pi's refusal of a prompt sent with no streaming behavior while a run is active. */
+const PI_BUSY_REFUSAL = "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."
+const EDIT_CALL = { toolCallId: 'tc-edit', toolName: 'edit', args: { path: '/workspace/project/app.ts', edits: [] } }
+/** The literal a parent process sends; unsetting a credential makes the running Pi stale. */
+const LAUNCH_ENV_METHOD = '_acpStack/launch_env'
+const STALE_LAUNCH_ENV = { env: {}, unset: ['DEEPSEEK_API_KEY'], hideProviders: [] }
 
 const USAGE_UPDATE = { sessionUpdate: 'usage_update', used: 1234, size: 200_000, cost: { amount: 0.05, currency: USAGE_COST_CURRENCY } }
 
@@ -55,8 +64,12 @@ afterEach(async () => {
   vi.restoreAllMocks()
 })
 
-async function startSession(spec: Partial<FakePiSpec> = {}, clientCapabilities: acp.ClientCapabilities = {}): Promise<AcpTestFixture> {
-  fixture = createAcpTestFixture(spec)
+async function startSession(
+  spec: Partial<FakePiSpec> = {},
+  clientCapabilities: acp.ClientCapabilities = {},
+  createPiClient?: CreatePiClient,
+): Promise<AcpTestFixture> {
+  fixture = createAcpTestFixture(spec, createPiClient === undefined ? {} : { createPiClient })
   await fixture.client.request(acp.methods.agent.initialize, { protocolVersion: PROTOCOL_VERSION, clientCapabilities })
   await fixture.client.request(acp.methods.agent.session.new, { cwd: CWD, mcpServers: [] })
   await fixture.flushAnnouncements()
@@ -68,7 +81,37 @@ function notification(update: unknown): { kind: string; method: string; params: 
 }
 
 function updates(scenario: AcpTestFixture): acp.SessionUpdate[] {
-  return scenario.transcript().map((entry) => (entry.params as acp.SessionNotification).update)
+  return scenario
+    .transcript()
+    .filter((entry) => entry.kind === 'notification')
+    .map((entry) => (entry.params as acp.SessionNotification).update)
+}
+
+/** Spawns `pi`, which refuses the first prompt after `beforeRefusal` emits the start of a run of its own. */
+function refusingFirstPrompt(pi: FakePiClient, beforeRefusal: () => void): CreatePiClient {
+  let refused = false
+  return (options) => {
+    const client = pi.createPiClient(options)
+    const request = (async (command: { type: string }, requestOptions?: unknown) => {
+      if (command.type === 'prompt' && !refused) {
+        refused = true
+        beforeRefusal()
+        throw new PiRpcError('prompt', PI_BUSY_REFUSAL)
+      }
+      return await (client.request as (c: unknown, o?: unknown) => Promise<unknown>)(command, requestOptions)
+    }) as unknown as PiClientLike['request']
+    return { start: () => client.start(), request, stop: () => client.stop(), startupTiming: client.startupTiming, stderrTail: () => client.stderrTail() }
+  }
+}
+
+function sentinelSelect(call: { toolCallId: string; toolName: string }): RpcExtensionUIRequest {
+  return {
+    type: 'extension_ui_request',
+    id: `ui-${call.toolCallId}`,
+    method: 'select',
+    title: encodeSentinelTitle({ toolCallId: call.toolCallId, toolName: call.toolName }),
+    options: ['allow_once', 'allow_always', 'reject_once'],
+  } as RpcExtensionUIRequest
 }
 
 function commandTypes(scenario: AcpTestFixture): unknown[] {
@@ -276,6 +319,54 @@ describe('a turn Pi starts with no prompt', () => {
       'tool_call',
       'tool_call_update',
       'usage_update',
+    ])
+  })
+
+  it("is served to its end when its agent_start beat Pi's refusal of a prompt, which alone fails", async () => {
+    const pi = makeFakePiClient({ ...defaultFakePiSpec(), onPrompt: promptedTurn })
+    const scenario = await startSession({}, {}, refusingFirstPrompt(pi, () => {
+      emitSelfStart(pi.emit)
+      pi.emit({ type: 'tool_execution_start', ...EDIT_CALL } as never)
+    }))
+
+    const refused = scenario.client.request(acp.methods.agent.session.prompt, { sessionId: TEST_SESSION_ID, prompt: HELLO_PROMPT })
+    await expect(refused).rejects.toMatchObject({ code: -32603, message: expect.stringContaining(PI_BUSY_REFUSAL) })
+    await scenario.client.request(LAUNCH_ENV_METHOD, STALE_LAUNCH_ENV)
+    await pi.requestUi(sentinelSelect(EDIT_CALL))
+    const waiting = scenario.client.request(acp.methods.agent.session.prompt, { sessionId: TEST_SESSION_ID, prompt: HELLO_PROMPT })
+    pi.emit(textDelta(REPORT_TEXT))
+    await scenario.flushAnnouncements()
+    expect(pi.wasStopped()).toBe(false)
+    expect(pi.calls.map((call) => call['type'])).not.toContain('prompt')
+    emitSettle(pi.emit)
+
+    await expect(waiting).resolves.toMatchObject({ stopReason: 'end_turn' })
+    expect(scenario.transcript().filter((entry) => entry.kind === 'request')).toEqual([
+      expect.objectContaining({ params: expect.objectContaining({ toolCall: expect.objectContaining({ toolCallId: EDIT_CALL.toolCallId }) }) }),
+    ])
+    expect(updates(scenario).filter((update) => update.sessionUpdate === 'agent_message_chunk')).toEqual([
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: REPORT_TEXT } },
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: PROMPTED_TEXT } },
+    ])
+    await vi.waitFor(() => expect(pi.wasStopped()).toBe(true))
+  })
+
+  it('is served past the handled ack of an extension command that triggered it', async () => {
+    const onPrompt: FakePiSpec['onPrompt'] = (emit) => {
+      emitSelfStart(emit)
+      emit(textDelta('triggered'))
+    }
+    const scenario = await startSession({ promptDisposition: 'handled', onPrompt })
+
+    const response = scenario.client.request(acp.methods.agent.session.prompt, { sessionId: TEST_SESSION_ID, prompt: HELLO_PROMPT })
+    await expect(response).resolves.toEqual({ stopReason: 'end_turn' })
+    scenario.fake.emit(textDelta(REPORT_TEXT))
+    emitSettle(scenario.fake.emit)
+
+    await vi.waitFor(() => expect(updates(scenario).at(-1)).toEqual(USAGE_UPDATE))
+    expect(updates(scenario).filter((update) => update.sessionUpdate === 'agent_message_chunk')).toEqual([
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'triggered' } },
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: REPORT_TEXT } },
     ])
   })
 })

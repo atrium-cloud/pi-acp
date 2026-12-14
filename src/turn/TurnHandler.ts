@@ -203,6 +203,10 @@ export class TurnHandler implements TurnEventSink {
     return this.done
   }
 
+  get isCancelled(): boolean {
+    return this.cancelled
+  }
+
   handleEvent(event: JsonAgentSessionEvent): void {
     switch (event.type) {
       case 'agent_start':

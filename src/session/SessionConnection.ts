@@ -888,6 +888,8 @@ export class SessionConnection {
 
     // Read before the turn's own output moves it: the prompt lies after this entity.
     const entityBeforePrompt = this.lastEntity
+    let userMessageHook = onUserMessage
+    let handedOver = false
     const turn = new TurnHandler({
       sink: this.sink,
       sessionId: this.sessionId,
@@ -899,7 +901,7 @@ export class SessionConnection {
       onUpdate: (update) => this.track(update),
       onUserMessage: (message) => {
         this.lastReportedUserMessage = message
-        onUserMessage?.('stored', this.steerLedger.takeLanded())
+        userMessageHook?.('stored', this.steerLedger.takeLanded())
       },
     })
     this.activeTurn = turn
@@ -908,6 +910,18 @@ export class SessionConnection {
 
     try {
       const before = this.readSessionTotals(client)
+      // Pi writes a prompt's own `started` ack ahead of its run, so a run this turn
+      // took up before any other answer is one Pi started itself. This turn serves
+      // it on, keeping the tool calls it announced, and stops reporting to the prompt.
+      const handOver = (): boolean => {
+        if (!turn.startedTurn || turn.isSettled || this.activeTurn !== turn) return false
+        handedOver = true
+        userMessageHook = undefined
+        this.serveAsSelfStarted(client, turn, before, (hook) => {
+          userMessageHook = hook
+        })
+        return true
+      }
       try {
         // The ack returns only after preflight (which can run a compaction), so it
         // gets a far more generous bound than a metadata round-trip. Its
@@ -918,14 +932,22 @@ export class SessionConnection {
           { timeoutMs: PROMPT_ACK_TIMEOUT_MS },
         )
         // Before `acknowledge`, which settles a handled turn at once.
-        if (ack.data.disposition === 'handled') onUserMessage?.('unstored', undefined)
+        if (ack.data.disposition === 'handled') {
+          onUserMessage?.('unstored', undefined)
+          // An extension command can trigger a run whose `agent_start` beat this ack.
+          if (handOver()) return { stopReason: turn.isCancelled ? 'cancelled' : 'end_turn', usage: undefined }
+        }
         turn.acknowledge(ack.data.disposition)
       } catch (ackFailure) {
         // A close during preflight rejects the in-flight ack through the
         // transport. The turn was abandoned in the same breath, so it already
         // holds `cancelled`; reporting the teardown as a prompt failure would
         // turn the client's own close into an error.
-        if (!this.closing) throw ackFailure
+        if (!this.closing) {
+          // Pi refuses a prompt while a run of its own is active; that run is served to its end.
+          handOver()
+          throw ackFailure
+        }
       }
       const reason = await turn.settled
       // Nothing left to name or meter on a session whose subprocess is stopping,
@@ -943,8 +965,8 @@ export class SessionConnection {
       return { stopReason: reason, usage, promptCursorId: cursorIdForEntry(entryId) }
     } finally {
       signal.removeEventListener('abort', onAbort)
-      // A self-started turn can have taken over once this one settled.
-      if (this.activeTurn === turn) this.endTurn()
+      // A self-started turn can have taken over once this one settled, or this one become it.
+      if (this.activeTurn === turn && !handedOver) this.endTurn()
       // A prompt Pi stored whose turn showed the client nothing now lies after
       // that entity, unseen, so the entity no longer marks where the next begins.
       if (turn.reportedUserMessage && this.lastEntity === entityBeforePrompt) this.lastEntity = undefined
@@ -1004,7 +1026,19 @@ export class SessionConnection {
       },
     })
     this.activeTurn = turn
-    const before = this.readSessionTotals(client)
+    this.serveAsSelfStarted(client, turn, this.readSessionTotals(client), (hook) => {
+      onUserMessage = hook
+    })
+    // Marks the turn started, as it does a prompted one; no prompt ack arms a start timer.
+    turn.handleEvent(start)
+  }
+
+  private serveAsSelfStarted(
+    client: PiClientLike,
+    turn: TurnHandler,
+    before: Promise<SessionTotals | undefined>,
+    reportUserMessages: (hook: UserMessageHook) => void,
+  ): void {
     const outcome = this.whileBusy(async (): Promise<PromptOutcome> => {
       try {
         const stopReason = await turn.settled
@@ -1018,12 +1052,8 @@ export class SessionConnection {
     })
     outcome.catch((error: unknown) => this.reportSelfStartedTurnFailure(error))
     this.selfStartedTurn = { turn, done: outcome.then(() => undefined, () => undefined) }
-    this.onSelfStartedTurn?.({ sessionId: this.sessionId, outcome }, (hook) => {
-      onUserMessage = hook
-    })
+    this.onSelfStartedTurn?.({ sessionId: this.sessionId, outcome }, reportUserMessages)
     for (const listener of this.selfStartedTurnListeners) listener(outcome)
-    // Marks the turn started, as it does a prompted one; no prompt ack arms a start timer.
-    turn.handleEvent(start)
   }
 
   private reportSelfStartedTurnFailure(error: unknown): void {
