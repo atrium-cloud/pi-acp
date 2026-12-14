@@ -50,6 +50,7 @@ import { DEFAULT_STATS, DEFAULT_TURN_TOKENS, DEFAULT_TURN_USAGE, type FakePiClie
 
 const CWD = '/workspace/project'
 const EXTENSION_PATH = '/tmp/pi-acp-test-subagents.mjs'
+const BACKGROUND_BASH_PATH = '/tmp/pi-acp-test-background-bash.js'
 const AGENT_DIR = '/pi-acp-fixture/agent'
 const SUBAGENT_DIR = join(AGENT_DIR, ...SUBAGENT_SESSION_DIR_SEGMENTS, TEST_SESSION_ID)
 const OTHER_MODEL = { provider: 'openai', id: 'gpt-6', name: 'GPT 6' }
@@ -139,6 +140,7 @@ async function startScenario(options: ScenarioOptions = {}): Promise<Scenario> {
   const fixture = createAcpTestFixture({}, {
     createPiClient,
     ...(options.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: options.idleTimeoutMs }),
+    backgroundBashExtensionPath: BACKGROUND_BASH_PATH,
     subagents: {
       subagentRuntime: { extensionPath: EXTENSION_PATH, agentDir: options.agentDir ?? AGENT_DIR },
       subagents: options.subagents,
@@ -285,7 +287,7 @@ function commandCount(fake: FakePiClient, type: string): number {
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 describe('start_subagent', () => {
-  it('launches a subagent in its own dir without the extension, inheriting model and level, and delivers its finish with usage', async () => {
+  it('launches a subagent in its own dir with background bash and without the subagent extension, inheriting model and level, and delivers its finish with usage', async () => {
     const { main, subagents } = await startScenario({
       // Starts elsewhere, so inheritance shows; the turn costs 0.5.
       subagentSpec: { state: { sessionId: 'sub-1', model: OTHER_MODEL, thinkingLevel: HIGH_LEVEL }, levels: [TEST_THINKING_LEVEL, HIGH_LEVEL], stats: (read) => ({ cost: read === 0 ? 0.25 : 0.75 }) },
@@ -296,8 +298,8 @@ describe('start_subagent', () => {
     expect(valueOf(await start(main, 'tc-1'))).toEqual({ subagentId: 'sub-1', title: TITLE })
     settleMainTurn(main, ['tc-1'])
     const subagent = await promptSent(subagents[0])
-    expect(main.spawns.map((spawn) => spawn.args)).toEqual([['-e', EXTENSION_PATH]])
-    expect(subagent.spawns).toEqual([{ cwd: CWD, args: [PI_SESSION_DIR_ARG, SUBAGENT_DIR], env: undefined }])
+    expect(main.spawns.map((spawn) => spawn.args)).toEqual([['-e', BACKGROUND_BASH_PATH, '-e', EXTENSION_PATH]])
+    expect(subagent.spawns).toEqual([{ cwd: CWD, args: ['-e', BACKGROUND_BASH_PATH, PI_SESSION_DIR_ARG, SUBAGENT_DIR], env: undefined }])
 
     runTurn(subagent, FINAL_TEXT)
     expect(valueOf(await channel)).toEqual({
@@ -652,8 +654,8 @@ describe('message_subagent', () => {
 
     await vi.waitFor(() => expect(prompts(subagent)).toEqual([TASK, FOLLOW_UP]))
     expect(subagent.spawns.map((spawn) => spawn.args)).toEqual([
-      [PI_SESSION_DIR_ARG, SUBAGENT_DIR],
-      [PI_SESSION_DIR_ARG, SUBAGENT_DIR, PI_SESSION_ID_ARG, 'sub-1'],
+      ['-e', BACKGROUND_BASH_PATH, PI_SESSION_DIR_ARG, SUBAGENT_DIR],
+      ['-e', BACKGROUND_BASH_PATH, PI_SESSION_DIR_ARG, SUBAGENT_DIR, PI_SESSION_ID_ARG, 'sub-1'],
     ])
     expect(subagents).toHaveLength(1)
   })
@@ -1357,7 +1359,7 @@ describe('stored subagents', () => {
     announceMessage(main, 'tc-m', STORED_ID)
     expect(valueOf(await message(main, 'tc-m'))).toMatchObject({ details: { subagentId: STORED_ID, delivery: 'prompted' } })
     const relaunched = await promptSent(subagents[0])
-    expect(relaunched.spawns.map((spawn) => spawn.args)).toEqual([[PI_SESSION_DIR_ARG, subagentDirOf(agentDir), PI_SESSION_ARG, storedFile]])
+    expect(relaunched.spawns.map((spawn) => spawn.args)).toEqual([['-e', BACKGROUND_BASH_PATH, PI_SESSION_DIR_ARG, subagentDirOf(agentDir), PI_SESSION_ARG, storedFile]])
     expect(prompts(relaunched)).toEqual([FOLLOW_UP])
     expect(commandTypes(relaunched).filter((type) => type === 'set_model' || type === 'set_thinking_level')).toEqual([])
     // Past the message call's own announce, which carries the id in its input.
@@ -1412,7 +1414,7 @@ describe('stored subagents', () => {
     expect(valueOf(await message(main, 'tc-m'))).toMatchObject({ details: { subagentId: 'sub-1', delivery: 'prompted' } })
 
     const relaunched = await promptSent(subagents[1])
-    expect(relaunched.spawns.map((spawn) => spawn.args)).toEqual([[PI_SESSION_DIR_ARG, subagentDirOf(agentDir), PI_SESSION_ARG, sessionFile]])
+    expect(relaunched.spawns.map((spawn) => spawn.args)).toEqual([['-e', BACKGROUND_BASH_PATH, PI_SESSION_DIR_ARG, subagentDirOf(agentDir), PI_SESSION_ARG, sessionFile]])
     expect(prompts(relaunched)).toEqual([FOLLOW_UP])
     await vi.waitFor(() => expect(stateUpdates(fixture)).toEqual([{ sessionUpdate: 'subagent_update', sessionId: 'sub-1', state: RUNNING, capabilities: { cancel: {} } }]))
   })
@@ -1445,9 +1447,9 @@ describe('stored subagents', () => {
 })
 
 describe('PI_ACP_SUBAGENTS', () => {
-  it('at 0 loads no extension, and a launch env request turns subagents on for the next launch', async () => {
+  it('at 0 loads no subagent extension, and a launch env request turns subagents on for the next launch', async () => {
     const { fixture, main } = await startScenario({ subagents: false })
-    expect(main.spawns.map((spawn) => spawn.args)).toEqual([[]])
+    expect(main.spawns.map((spawn) => spawn.args)).toEqual([['-e', BACKGROUND_BASH_PATH]])
 
     const malformed = { env: { [ENV_SUBAGENTS]: 'yes' }, unset: [], hideProviders: [] }
     await expect(fixture.client.request(LAUNCH_ENV_METHOD, malformed)).rejects.toMatchObject({
@@ -1462,6 +1464,6 @@ describe('PI_ACP_SUBAGENTS', () => {
       value: TEST_THINKING_LEVEL,
     })
 
-    expect(main.spawns.at(-1)?.args).toEqual(['-e', EXTENSION_PATH, PI_SESSION_ID_ARG, TEST_SESSION_ID])
+    expect(main.spawns.at(-1)?.args).toEqual(['-e', BACKGROUND_BASH_PATH, '-e', EXTENSION_PATH, PI_SESSION_ID_ARG, TEST_SESSION_ID])
   })
 })

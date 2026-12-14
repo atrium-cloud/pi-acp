@@ -126,6 +126,7 @@ export interface AcpTestFixtureOptions {
   readonly warmSpareMaxAgeMs?: number
   readonly idleTimeoutMs?: number
   readonly logStartupTiming?: boolean
+  readonly backgroundBashExtensionPath?: string
   readonly subagents?: Pick<PiAcpServerOptions, 'subagentRuntime' | 'subagents' | 'subagentLimit'>
 }
 
@@ -143,6 +144,7 @@ export function createAcpTestFixture(spec: Partial<FakePiSpec> = {}, options: Ac
     createPiClient: options.createPiClient ?? fake.createPiClient,
     warmSpareMaxAgeMs: options.warmSpareMaxAgeMs,
     idleTimeoutMs: options.idleTimeoutMs,
+    backgroundBashExtensionPath: options.backgroundBashExtensionPath,
     ...options.subagents,
   })
 

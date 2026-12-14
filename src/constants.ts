@@ -1,3 +1,5 @@
+import { basename, dirname, join } from 'node:path'
+
 import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION } from '@agentclientprotocol/sdk/unstable'
 import type { AvailableCommand, NoticeSeverity, ToolKind } from '@agentclientprotocol/sdk/unstable'
 
@@ -359,6 +361,61 @@ export const SUBAGENT_LIMIT_NONE = 0
 export const subagentLogLine = (sessionId: string, message: string): string =>
   `[${AGENT_NAME}] [${sessionId}] subagents: ${message}`
 
+// ── Background bash (pi-acp-owned Pi extension loaded with `-e`) ──────────────
+//
+// The extension replaces Pi's `bash`, logs every process's raw output to a file
+// beside the session file, and moves long commands to the background. It is
+// bundled from `src/extensions/backgroundBash.ts`, so everything here must stay
+// free of ACP SDK values the bundle would otherwise carry.
+
+export const ENV_BASH_AUTO_BACKGROUND_SECONDS = 'PI_ACP_BASH_AUTO_BACKGROUND_SECONDS'
+export const BASH_AUTO_BACKGROUND_SECONDS_DEFAULT = 120
+const MIB = 1_048_576
+// A log stays readable by the tools and the terminal; the process keeps running past it.
+export const BASH_LOG_MAX_BYTES_PER_PROCESS = 64 * MIB
+// The oldest logs of ended processes are deleted to stay under this.
+export const BASH_LOG_MAX_BYTES_PER_SESSION = 512 * MIB
+export const BASH_LOG_CAP_MARKER = `[${AGENT_NAME}: log stopped at ${BASH_LOG_MAX_BYTES_PER_PROCESS / MIB} MiB]`
+export const BASH_LOG_DIR_SUFFIX = '.bash'
+export const BASH_LOG_FILE_SUFFIX = '.log'
+export const BASH_TEMP_LOG_DIR_PREFIX = 'pi-acp-bash-'
+// Minted by the extension: a provider's tool call id can be 400+ characters and contain `/`.
+export const BASH_PROCESS_ID_PREFIX = 'sh-'
+export const BASH_PROCESS_ID_PATTERN = /^sh-\d+$/
+export const BASH_EXIT_NOTICE_TAIL_LINES = 20
+export const BASH_OUTPUT_PAGE_LINES_DEFAULT = 200
+export const BASH_OUTPUT_PAGE_LINES_MAX = 2_000
+export const BASH_WAIT_SECONDS_DEFAULT = 30
+export const BASH_WAIT_SECONDS_MAX = 600
+export const BASH_EXIT_CUSTOM_TYPE = 'pi-acp.bash-exit'
+export const BASH_EXTENSION_FILENAME = 'background-bash.js'
+export const BASH_TOOL = 'bash'
+export const BASH_TOOL_OUTPUT = 'bash_output'
+export const BASH_TOOL_WAIT = 'bash_wait'
+export const BASH_TOOL_KILL = 'bash_kill'
+export const BASH_TOOL_LIST = 'bash_list'
+export const BASH_STATUS_KEY = 'bash'
+/** The status Pi's bash tool appends to the error message of an aborted command. */
+export const PI_BASH_ABORTED_STATUS = 'Command aborted'
+export const bashLogLine = (message: string): string => `[${AGENT_NAME}] background bash: ${message}`
+
+/** The data of the custom session entry written when a background process ends. */
+export interface BashExitEntry {
+  readonly processId: string
+  readonly toolCallId: string
+  readonly exitCode: number | null
+  readonly killed: boolean
+  readonly durationMs: number
+  readonly logLines: number
+  readonly logCapped: boolean
+}
+
+/** `<session file without .jsonl>.bash`, or a temp directory for a session without a file. */
+export function bashLogDir(sessionFile: string | undefined, sessionId: string, tempDir: string): string {
+  if (sessionFile === undefined) return join(tempDir, BASH_TEMP_LOG_DIR_PREFIX + sessionId)
+  return join(dirname(sessionFile), basename(sessionFile, SESSION_FILE_EXTENSION) + BASH_LOG_DIR_SUFFIX)
+}
+
 // ── Startup timing ────────────────────────────────────────────────────────────
 //
 // `PI_TIMING` is Pi's own startup-profiling switch. The subprocess inherits it
@@ -519,6 +576,17 @@ export function resolveProtocol(env: NodeJS.ProcessEnv): ProtocolSetting {
   const setting = PROTOCOL_SETTINGS.find((candidate) => candidate === raw)
   if (setting === undefined) throw new Error(`${ENV_PROTOCOL}="${raw}" must be one of ${PROTOCOL_SETTINGS.join(', ')}`)
   return setting
+}
+
+/** The default when unset or empty; `0` turns automatic backgrounding off. */
+export function resolveBashAutoBackgroundSeconds(env: NodeJS.ProcessEnv): number {
+  const name = ENV_BASH_AUTO_BACKGROUND_SECONDS
+  const raw = env[name]?.trim()
+  if (raw === undefined || raw === '') return BASH_AUTO_BACKGROUND_SECONDS_DEFAULT
+  if (!/^\d+$/.test(raw)) throw new Error(`${name}="${raw}" must be a whole number of seconds`)
+  const seconds = Number(raw)
+  if (seconds * 1_000 > MAX_TIMER_MS) throw new Error(`${name}="${raw}" exceeds the maximum ${Math.floor(MAX_TIMER_MS / 1_000)}`)
+  return seconds
 }
 
 export function resolveStartupTiming(env: NodeJS.ProcessEnv): boolean {

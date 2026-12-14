@@ -1,12 +1,17 @@
 import type { RpcCommand, RpcExtensionUIRequest, RpcResponse } from '@earendil-works/pi-coding-agent'
 import { describe, expect, it } from 'vitest'
 
-import { AGENT_NAME, AGENT_VERSION, PROTOCOL_VERSION } from '../constants.js'
+import { AGENT_NAME, AGENT_VERSION, bashLogDir, PROTOCOL_VERSION } from '../constants.js'
 
 describe('constants', () => {
   it('identifies the adapter from package.json', () => {
     expect(AGENT_NAME).toBe('pi-acp')
     expect(AGENT_VERSION).toMatch(/^\d+\.\d+\.\d+$/)
+  })
+
+  it('puts bash logs beside the session file, or under the temp directory without one', () => {
+    expect(bashLogDir('/sessions/--home-app--/2026_abc.jsonl', 'abc', '/tmp')).toBe('/sessions/--home-app--/2026_abc.bash')
+    expect(bashLogDir(undefined, 'abc', '/tmp')).toBe('/tmp/pi-acp-bash-abc')
   })
 
   it('speaks ACP v1 only', () => {

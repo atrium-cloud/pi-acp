@@ -9,6 +9,7 @@ import {
   AGENT_NAME,
   AGENT_VERSION,
   type ProtocolSetting,
+  resolveBashAutoBackgroundSeconds,
   resolveHiddenCommands,
   resolveHiddenProviders,
   resolveIdleTimeoutMs,
@@ -21,6 +22,7 @@ import {
   resolveSubagents,
   resolveWarmSpareMaxAgeMs,
 } from './constants.js'
+import { materializeBackgroundBashExtension } from './extensions/backgroundBashFile.js'
 import { materializeMcpExtension } from './mcp/extension.js'
 import { materializeGate } from './permissions/gate.js'
 import { piLaunchLogLine, resolvePiLaunch } from './pi/launch.js'
@@ -82,6 +84,10 @@ async function main(): Promise<void> {
   const logStartupTiming = resolveStartupTiming(process.env)
   if (logStartupTiming) console.error(piLaunchLogLine(launch))
 
+  // The background bash extension reads this from the inherited environment;
+  // resolved here so a bad value fails startup.
+  resolveBashAutoBackgroundSeconds(process.env)
+
   const server = new PiAcpServer({
     launch,
     rpcTimeoutMs: resolveRpcTimeoutMs(process.env),
@@ -99,6 +105,8 @@ async function main(): Promise<void> {
     gateExtensionPath: materializeGate(),
     // Only a v2 client sends prompt keys, so a v1-only adapter loads nothing for them.
     promptKeyExtensionPath: protocol === 'v1' ? undefined : materializePromptKeyExtension(),
+    // Loaded by every session, subagents included.
+    backgroundBashExtensionPath: materializeBackgroundBashExtension(),
     // Written alongside the gate; loaded only by a session that asked for MCP.
     mcpExtensionPath: materializeMcpExtension(),
     // Loaded only by the catalog refresher's own Pi, never by a session.

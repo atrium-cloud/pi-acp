@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  BASH_AUTO_BACKGROUND_SECONDS_DEFAULT,
   DEFAULT_RPC_TIMEOUT_MS,
   DEFAULT_SUBAGENT_LIMIT,
+  ENV_BASH_AUTO_BACKGROUND_SECONDS,
   ENV_HIDE_COMMANDS,
   ENV_IDLE_TIMEOUT_MS,
   ENV_PI_TIMING,
@@ -10,6 +12,7 @@ import {
   ENV_SUBAGENT_LIMIT,
   ENV_SUBAGENTS,
   ENV_WARM_SPARE_MAX_AGE_MS,
+  resolveBashAutoBackgroundSeconds,
   resolveHiddenCommands,
   resolveIdleTimeoutMs,
   resolveRpcTimeoutMs,
@@ -86,6 +89,24 @@ describe('resolveIdleTimeoutMs', () => {
     expect(() => resolveIdleTimeoutMs({ [ENV_IDLE_TIMEOUT_MS]: '-5' })).toThrow(/whole number/)
     expect(() => resolveIdleTimeoutMs({ [ENV_IDLE_TIMEOUT_MS]: '0' })).toThrow(/greater than zero/)
     expect(() => resolveIdleTimeoutMs({ [ENV_IDLE_TIMEOUT_MS]: '9999999999' })).toThrow(/exceeds the maximum/)
+  })
+})
+
+describe('resolveBashAutoBackgroundSeconds', () => {
+  it('defaults when unset or blank, and accepts whole seconds including 0', () => {
+    expect(resolveBashAutoBackgroundSeconds({})).toBe(BASH_AUTO_BACKGROUND_SECONDS_DEFAULT)
+    expect(resolveBashAutoBackgroundSeconds({ [ENV_BASH_AUTO_BACKGROUND_SECONDS]: '  ' })).toBe(BASH_AUTO_BACKGROUND_SECONDS_DEFAULT)
+    expect(resolveBashAutoBackgroundSeconds({ [ENV_BASH_AUTO_BACKGROUND_SECONDS]: ' 30 ' })).toBe(30)
+    expect(resolveBashAutoBackgroundSeconds({ [ENV_BASH_AUTO_BACKGROUND_SECONDS]: '0' })).toBe(0)
+  })
+
+  it('rejects a fraction, a negative, a word, or a value past the timer ceiling, naming the setting', () => {
+    expect(() => resolveBashAutoBackgroundSeconds({ [ENV_BASH_AUTO_BACKGROUND_SECONDS]: '1.5' })).toThrow(
+      `${ENV_BASH_AUTO_BACKGROUND_SECONDS}="1.5" must be a whole number of seconds`,
+    )
+    expect(() => resolveBashAutoBackgroundSeconds({ [ENV_BASH_AUTO_BACKGROUND_SECONDS]: '-1' })).toThrow(/whole number/)
+    expect(() => resolveBashAutoBackgroundSeconds({ [ENV_BASH_AUTO_BACKGROUND_SECONDS]: 'never' })).toThrow(/whole number/)
+    expect(() => resolveBashAutoBackgroundSeconds({ [ENV_BASH_AUTO_BACKGROUND_SECONDS]: '2147484' })).toThrow(/exceeds the maximum/)
   })
 })
 

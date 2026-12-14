@@ -122,6 +122,7 @@ const SESSION_FILE = '/tmp/pi-acp-sessions/2026-01-01T00-00-00-000Z_sess-1.jsonl
 const GATE_PATH = '/tmp/gate.ts'
 const MCP_EXTENSION_PATH = '/tmp/mcp-extension.mjs'
 const PROMPT_KEY_EXTENSION_PATH = '/tmp/prompt-key.mjs'
+const BACKGROUND_BASH_EXTENSION_PATH = '/tmp/background-bash.js'
 const STDIO_SERVER: McpServer = {
   name: 'probe',
   command: '/usr/bin/probe',
@@ -251,6 +252,15 @@ describe('establishSession', () => {
       { ...makeDeps(fake), gateExtensionPath: GATE_PATH, promptKeyExtensionPath: PROMPT_KEY_EXTENSION_PATH },
     )
     expect(fake.spawns).toEqual([{ cwd: ABS_CWD, args: ['-e', GATE_PATH, '-e', PROMPT_KEY_EXTENSION_PATH] }])
+  })
+
+  it('loads the background bash extension in every session when it is set', async () => {
+    const fake = makeFakePiClient(makeSpec())
+    await establishSession(
+      { cwd: ABS_CWD, mcpServers: [] },
+      { ...makeDeps(fake), gateExtensionPath: GATE_PATH, backgroundBashExtensionPath: BACKGROUND_BASH_EXTENSION_PATH },
+    )
+    expect(fake.spawns).toEqual([{ cwd: ABS_CWD, args: ['-e', GATE_PATH, '-e', BACKGROUND_BASH_EXTENSION_PATH] }])
   })
 
   it('never advertises the prompt key command, whatever the hidden commands', async () => {

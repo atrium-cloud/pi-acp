@@ -64,14 +64,17 @@ export function withLaunchEnv(options: PiRpcClientOptions, environment: LaunchEn
   return Object.keys(env).length > 0 ? { ...options, env } : options
 }
 
-/** The `-e` args every session's Pi loads: the gate, and the prompt key
- * extension when the adapter serves v2. The user's own extensions load
- * alongside them (no --no-extensions). */
+/** The `-e` args every session's Pi loads: the gate, the prompt key extension
+ * when the adapter serves v2, and background bash. The user's own extensions
+ * load alongside them (no --no-extensions). */
 export function piExtensionArgs(paths: {
   readonly gateExtensionPath?: string | undefined
   readonly promptKeyExtensionPath?: string | undefined
+  readonly backgroundBashExtensionPath?: string | undefined
 }): string[] {
-  return [paths.gateExtensionPath, paths.promptKeyExtensionPath].flatMap((path) => (path === undefined ? [] : ['-e', path]))
+  return [paths.gateExtensionPath, paths.promptKeyExtensionPath, paths.backgroundBashExtensionPath].flatMap((path) =>
+    path === undefined ? [] : ['-e', path],
+  )
 }
 
 export interface SessionSetupDeps {
@@ -92,6 +95,8 @@ export interface SessionSetupDeps {
   /** Absolute path to the materialized prompt key extension; absent unless the
    * adapter serves v2. */
   readonly promptKeyExtensionPath?: string | undefined
+  /** Absolute path to the materialized background bash extension; absent in tests. */
+  readonly backgroundBashExtensionPath?: string | undefined
   /** Absolute path to the materialized MCP extension, loaded with a second `-e`
    * only by a session whose request carries servers. */
   readonly mcpExtensionPath: string

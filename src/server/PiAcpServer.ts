@@ -114,6 +114,8 @@ export interface PiAcpServerOptions {
   /** Absolute path to the prompt key extension (`-e`), set only when the adapter
    * serves v2. */
   readonly promptKeyExtensionPath?: string | undefined
+  /** Absolute path to the background bash extension (`-e`); omitted in tests. */
+  readonly backgroundBashExtensionPath?: string | undefined
   /** Absolute path to the MCP extension, loaded only by a session whose request
    * carries `mcpServers`. */
   readonly mcpExtensionPath: string
@@ -738,6 +740,7 @@ export class PiAcpServer {
       clientSupportsSubagents: this.clientProfile.subagents,
       gateExtensionPath: this.options.gateExtensionPath,
       promptKeyExtensionPath: this.options.promptKeyExtensionPath,
+      backgroundBashExtensionPath: this.options.backgroundBashExtensionPath,
       mcpExtensionPath: this.options.mcpExtensionPath,
       hiddenCommands: this.options.hiddenCommands,
       launchEnvironment: () => this.launchEnvironment,
