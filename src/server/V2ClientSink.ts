@@ -8,7 +8,7 @@ import type {
 
 import { AGENT_NAME } from '../constants.js'
 import { uuidv7 } from '../session/uuidv7.js'
-import { carriesNothing, toV1PermissionResponse, toV2PermissionRequest, toV2Update } from '../turn/v2Mappers.js'
+import { toV1PermissionResponse, toV2PermissionRequest, toV2Updates } from '../turn/v2Mappers.js'
 import type { ClientSink } from './clientSink.js'
 import { asMessage } from './errors.js'
 
@@ -94,6 +94,10 @@ interface SessionChannel {
   /** A subagent's main session, set at its announce. The subagent runtime owns
    * its state, and its frames wait behind the main session's gate. */
   parent: string | undefined
+  /** Terminals delivered as cancellable and not yet as exited: background processes. */
+  readonly terminals: Set<string>
+  /** Set once a terminal ran in the background; from then on every state lists background work. */
+  hadTerminals: boolean
 }
 
 /** The client-bound side of one v2 connection: translates the shared layers' v1
@@ -107,36 +111,44 @@ export class V2ClientSink implements ClientSink {
   }
 
   update(sessionId: string, update: SessionUpdate): Promise<void> {
-    let translated: acpV2.SessionUpdate
+    let translated: acpV2.SessionUpdate[]
     try {
-      translated = toV2Update(withMessageId(update))
+      translated = toV2Updates(withMessageId(update))
     } catch (error) {
       return Promise.reject(error)
     }
-    // A shell progress update carries only Zed terminal `_meta`, which v2 drops.
-    if (carriesNothing(translated)) return Promise.resolve()
+    // A shell progress update the translation empties carries nothing for v2.
+    const [first] = translated
+    if (first === undefined) return Promise.resolve()
     // A subagent's frames on the main session are not the turn's, so no prompt hold keeps them.
-    if (acpV2.SessionUpdate.isSessionMessage(translated)) return this.send(sessionId, translated)
-    if (acpV2.SessionUpdate.isSubagentUpdate(translated)) {
-      const { sessionId: subagentId, state } = translated
+    if (acpV2.SessionUpdate.isSessionMessage(first)) return this.send(sessionId, first)
+    if (acpV2.SessionUpdate.isSubagentUpdate(first)) {
+      const { sessionId: subagentId, state } = first
       const idle = state === null || state === undefined || !acpV2.StateUpdate.isIdle(state) ? undefined : state
       // A failed turn can leave a permission request open at the client, as a main run's can.
       if (idle?.stopReason === 'error') this.cancelPermissions(subagentId)
       // Its open tool calls end ahead of its idle, as a main run's do; all enqueued at once.
       const finished = idle === undefined ? undefined : this.finishToolCalls(subagentId, idle.stopReason === 'error' ? 'failed' : 'cancelled')
-      const sent = this.sendSubagent(sessionId, translated, (target, frame, frameState) => this.send(target, frame, frameState))
+      const sent = this.sendSubagent(sessionId, first, (target, frame, frameState) => this.send(target, frame, frameState))
       return Promise.all([finished, sent]).then(() => undefined)
     }
     const channel = this.channel(sessionId)
     const track = (): void => trackToolCall(channel.openToolCalls, update)
     const hold = channel.hold
-    if (hold === null) {
-      track()
-      return this.send(sessionId, translated)
-    }
-    return new Promise<void>((resolve, reject) => {
-      hold.queue.push({ update: translated, track, resolve, reject })
-    })
+    if (hold === null) track()
+    const sent = translated.map((frame, index) =>
+      hold === null
+        ? this.send(sessionId, frame)
+        : new Promise<void>((resolve, reject) => {
+            hold.queue.push({ update: frame, ...(index === 0 ? { track } : {}), resolve, reject })
+          }),
+    )
+    return Promise.all(sent).then(() => undefined)
+  }
+
+  /** Whether the client was last told the terminal runs in the session's background, so it may cancel it. */
+  isBackgroundTerminal(sessionId: string, terminalId: string): boolean {
+    return this.channels.get(sessionId)?.terminals.has(terminalId) === true
   }
 
   async requestPermission(
@@ -350,14 +362,24 @@ export class V2ClientSink implements ClientSink {
   forgetIfUnused(sessionId: string): void {
     const channel = this.channels.get(sessionId)
     if (channel === undefined || channel.hold !== null || channel.gate !== null) return
-    if (channel.permissions.size > 0 || channel.openToolCalls.size > 0) return
+    if (channel.permissions.size > 0 || channel.openToolCalls.size > 0 || channel.terminals.size > 0) return
     this.channels.delete(sessionId)
   }
 
   private channel(sessionId: string): SessionChannel {
     let channel = this.channels.get(sessionId)
     if (channel === undefined) {
-      channel = { hold: null, gate: null, state: 'idle', openToolCalls: new Set(), permissions: new Set(), cancelling: false, parent: undefined }
+      channel = {
+        hold: null,
+        gate: null,
+        state: 'idle',
+        openToolCalls: new Set(),
+        permissions: new Set(),
+        cancelling: false,
+        parent: undefined,
+        terminals: new Set(),
+        hadTerminals: false,
+      }
       this.channels.set(sessionId, channel)
     }
     return channel
@@ -417,41 +439,79 @@ export class V2ClientSink implements ClientSink {
   }
 
   /** A subagent's state that starts or ends its work changes its main session's
-   * background, so the main session's own state goes out again with the new list. */
+   * background, so the main session's own state goes out again with the new list,
+   * as a session's own does once a background terminal joins or leaves it. */
   private deliverLive(sessionId: string, update: acpV2.SessionUpdate, state?: ForegroundState['state']): Promise<void> {
     const channel = this.channels.get(sessionId)
     const parent = state === undefined ? undefined : channel?.parent
     const wasWorking = channel?.state !== 'idle'
-    const sent = this.deliver(sessionId, update, state)
+    const { sent, terminalsChanged } = this.deliverRecording(sessionId, update, state)
+    if (terminalsChanged) this.resendState(sessionId)
     const parentState = parent === undefined ? undefined : this.channels.get(parent)?.state
     if (parent === undefined || parentState === undefined || (state !== 'idle') === wasWorking) return sent
-    this.deliver(parent, { sessionUpdate: 'state_update', ...snapshotOf(parentState) }, parentState).catch((error: unknown) => {
-      console.error(sinkLogLine(parent, `failed to send state_update: ${asMessage(error)}`))
-    })
+    this.resendState(parent)
     return sent
   }
 
+  /** The state the session last delivered, again, with its current background. */
+  private resendState(sessionId: string): void {
+    this.deliver(sessionId, { sessionUpdate: 'state_update', ...snapshotOf(this.channel(sessionId).state) }).catch((error: unknown) => {
+      console.error(sinkLogLine(sessionId, `failed to send state_update: ${asMessage(error)}`))
+    })
+  }
+
+  /** A replayed frame records what the client holds like a live one, with no
+   * snapshot of its own: the resume sends one after the replay. */
   private deliver(sessionId: string, update: acpV2.SessionUpdate, state?: ForegroundState['state']): Promise<void> {
+    return this.deliverRecording(sessionId, update, state).sent
+  }
+
+  /** The background terminals change only as their frames go out, never while they
+   * wait in a hold, so a state lists a terminal once it is announced and drops it
+   * once its exit is out. */
+  private deliverRecording(
+    sessionId: string,
+    update: acpV2.SessionUpdate,
+    state?: ForegroundState['state'],
+  ): { readonly sent: Promise<void>; readonly terminalsChanged: boolean } {
     if (state !== undefined) {
       const channel = this.channel(sessionId)
       channel.state = state
       // A cancel of a subagent's work holds its permission requests until that work has ended.
       if (state === 'idle' && channel.parent !== undefined) channel.cancelling = false
     }
-    return this.client.notify(acpV2.methods.client.session.update, { sessionId, update: this.withBackground(sessionId, update) })
+    const terminalsChanged = acpV2.SessionUpdate.isTerminalUpdate(update) && recordTerminal(this.channel(sessionId), update)
+    const sent = this.client.notify(acpV2.methods.client.session.update, { sessionId, update: this.withBackground(sessionId, update) })
+    return { sent, terminalsChanged }
   }
 
-  /** A session that has had subagents reports which of them work, on every state
-   * it sends, from the state each last delivered. */
+  /** A session that has had subagents or background terminals reports its
+   * background work on every state it sends: the subagents that work, from the
+   * state each last delivered, and the terminals still running. */
   private withBackground(sessionId: string, update: acpV2.SessionUpdate): acpV2.SessionUpdate {
     if (!acpV2.SessionUpdate.isStateUpdate(update)) return update
     const subagents = this.subagentsOf(sessionId)
-    if (subagents.length === 0) return update
-    const background = subagents
-      .filter((subagentId) => this.channels.get(subagentId)?.state !== 'idle')
-      .map((subagentId): acpV2.BackgroundWork => ({ type: 'subagent', sessionId: subagentId }))
+    const channel = this.channels.get(sessionId)
+    if (subagents.length === 0 && channel?.hadTerminals !== true) return update
+    const background = [
+      ...subagents
+        .filter((subagentId) => this.channels.get(subagentId)?.state !== 'idle')
+        .map((subagentId): acpV2.BackgroundWork => ({ type: 'subagent', sessionId: subagentId })),
+      ...[...(channel?.terminals ?? [])].map((terminalId): acpV2.BackgroundWork => ({ type: 'terminal', terminalId })),
+    ]
     return { ...update, background }
   }
+}
+
+/** A terminal joins the background when it becomes cancellable and leaves at its
+ * exit. True when the set changed. */
+function recordTerminal(channel: SessionChannel, update: acpV2.TerminalUpdate): boolean {
+  const { terminalId } = update
+  if (update.exitStatus !== undefined && update.exitStatus !== null) return channel.terminals.delete(terminalId)
+  if (update.capabilities?.cancel === undefined || update.capabilities.cancel === null || channel.terminals.has(terminalId)) return false
+  channel.terminals.add(terminalId)
+  channel.hadTerminals = true
+  return true
 }
 
 /** The runtime reports only these three states, which the mapper alone translates. */

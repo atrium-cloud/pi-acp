@@ -7,7 +7,9 @@ import type { AvailableCommand, McpServer } from '@agentclientprotocol/sdk/unsta
 import { parse as parseYaml } from 'yaml'
 
 import {
+  ADAPTER_COMMANDS,
   AGENT_NAME,
+  BASH_KILL_COMMAND,
   BUILTIN_COMMANDS,
   CARRIAGE_RETURN_LINE_BREAK,
   COMMAND_SOURCE_PROMPT,
@@ -260,6 +262,7 @@ async function launchPi(
     const modelChoices = toModelChoices(models.data.models, environment.hiddenProviders)
     const availableCommands = await mapCommands(commands.data.commands, deps.hiddenCommands)
     const promptKeyCommandListed = commands.data.commands.some((command) => command.name === PROMPT_KEY_COMMAND)
+    const bashKillCommandListed = commands.data.commands.some((command) => command.name === BASH_KILL_COMMAND)
     const metadataDoneAt = performance.now()
     // Pi prints its blocks before it answers get_state, but on stderr, a separate
     // pipe that can lag stdout, so the tail is read only after these round-trips.
@@ -283,6 +286,7 @@ async function launchPi(
       levels: levels.data.levels,
       commands: availableCommands,
       promptKeyCommandListed,
+      bashKillCommandListed,
       environment,
       mcpServers,
     }
@@ -314,10 +318,10 @@ interface PiCommand {
 // A command named like a built-in is dropped, before any template is read: the
 // built-in runs in its place on submit, so advertising both would offer one name twice.
 // A hidden command, built-in or Pi's, is dropped the same way; a client that
-// sends one anyway still runs it. The prompt key command is the adapter's own.
+// sends one anyway still runs it. The adapter's own commands are never advertised.
 async function mapCommands(commands: readonly PiCommand[], hidden: ReadonlySet<string>): Promise<AvailableCommand[]> {
   const builtinNames = new Set(BUILTIN_COMMANDS.map((command) => command.name))
-  const advertised = (name: string): boolean => !builtinNames.has(name) && !hidden.has(name) && name !== PROMPT_KEY_COMMAND
+  const advertised = (name: string): boolean => !builtinNames.has(name) && !hidden.has(name) && !ADAPTER_COMMANDS.includes(name)
   const mapped = await Promise.all(commands.filter((command) => advertised(command.name)).map(mapCommand))
   return [...BUILTIN_COMMANDS.filter((command) => !hidden.has(command.name)), ...mapped]
 }

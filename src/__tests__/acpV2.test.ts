@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -9,6 +9,8 @@ import {
   AGENT_NAME,
   AGENT_TITLE,
   AGENT_VERSION,
+  BASH_EXIT_CUSTOM_TYPE,
+  BASH_KILL_COMMAND,
   ENV_MCP_SERVERS,
   LAUNCH_ENV_METHOD,
   MCP_EXPOSURE,
@@ -64,6 +66,7 @@ const METHOD = {
   setConfigOption: acpV2.methods.agent.session.setConfigOption,
   list: acpV2.methods.agent.session.list,
   resume: acpV2.methods.agent.session.resume,
+  cancelTerminal: acpV2.methods.agent.terminal.cancel,
   update: acpV2.methods.client.session.update,
   requestPermission: acpV2.methods.client.session.requestPermission,
 } as const
@@ -116,6 +119,66 @@ function transcript(fixture: AcpV2TestFixture, from: number): unknown {
     }),
   )
 }
+
+// ── Shell terminals ───────────────────────────────────────────────────────────
+
+const SHELL_COMMAND = 'npm run dev'
+const STORED_ENTRY_TIME = '2026-01-01T00:00:02.000Z'
+const base64 = (text: string): string => Buffer.from(text, 'utf8').toString('base64')
+
+interface ShellCall {
+  readonly toolCallId: string
+  readonly result: { content: { type: 'text'; text: string }[]; details: { logPath: string; processId: string; background?: true } }
+}
+
+/** A call of the background bash extension, its log in `dir`. */
+function shellCall(dir: string, toolCallId: string, background: boolean): ShellCall {
+  const processId = `sh-${toolCallId}`
+  const details = { logPath: join(dir, `${processId}.log`), processId, ...(background ? { background: true as const } : {}) }
+  return { toolCallId, result: { content: [{ type: 'text', text: `output of ${processId}` }], details } }
+}
+
+/** Pi runs the call: its first partial names the log the extension created, the output lands in it, then the call ends. */
+function runShell(fake: FakePiClient, call: ShellCall, output: string): void {
+  const { toolCallId, result } = call
+  const { logPath, processId } = result.details
+  writeFileSync(logPath, '')
+  fake.emit(toolStart(toolCallId, 'bash', { command: SHELL_COMMAND }))
+  fake.emit({ type: 'tool_execution_update', toolCallId, toolName: 'bash', args: {}, partialResult: { content: [], details: { logPath, processId } } } as never)
+  appendFileSync(logPath, output)
+  fake.emit({ type: 'tool_execution_end', toolCallId, toolName: 'bash', result, isError: false } as never)
+}
+
+/** The extension's exit entry for a background process, as Pi reports it appended. */
+function exitEntry(call: ShellCall, exitCode: number | null): FakeCustomEntry {
+  const data = { processId: call.result.details.processId, toolCallId: call.toolCallId, exitCode, killed: exitCode === null, durationMs: 1, logLines: 1, logCapped: false }
+  return { type: 'custom', customType: BASH_EXIT_CUSTOM_TYPE, data, id: `entry-exit-${call.toolCallId}`, parentId: USER_ENTRY_ID, timestamp: STORED_ENTRY_TIME }
+}
+
+function terminalAnnounced(cwd: string, toolCallId: string): unknown[] {
+  return [
+    { sessionUpdate: 'terminal_update', terminalId: toolCallId, command: SHELL_COMMAND, cwd },
+    {
+      sessionUpdate: 'tool_call_update',
+      toolCallId,
+      title: SHELL_COMMAND,
+      name: 'bash',
+      kind: 'execute',
+      status: 'in_progress',
+      rawInput: { command: SHELL_COMMAND },
+      content: [{ type: 'terminal', terminalId: toolCallId }],
+    },
+  ]
+}
+
+function terminalBackgrounded(call: ShellCall): unknown[] {
+  return [
+    { sessionUpdate: 'tool_call_update', toolCallId: call.toolCallId, status: 'completed', rawOutput: call.result, _meta: { acpStack: { backgrounded: true } } },
+    { sessionUpdate: 'terminal_update', terminalId: call.toolCallId, capabilities: { cancel: {} } },
+  ]
+}
+
+const listedTerminals = (...terminalIds: string[]): unknown[] => terminalIds.map((terminalId) => ({ type: 'terminal', terminalId }))
 
 describe('ACP v2 agent', () => {
   let fixture: AcpV2TestFixture | undefined
@@ -386,6 +449,7 @@ describe('ACP v2 agent', () => {
       'update:user_message',
       'update:state_update:running',
       'response:session/prompt',
+      'update:terminal_update',
       'update:tool_call_update',
       'update:state_update:requires_action',
       'request:session/request_permission',
@@ -422,6 +486,7 @@ describe('ACP v2 agent', () => {
       'update:user_message',
       'update:state_update:running',
       'response:session/prompt',
+      'update:terminal_update',
       'update:tool_call_update',
       'update:usage_update',
       'update:tool_call_update',
@@ -449,11 +514,13 @@ describe('ACP v2 agent', () => {
       'update:user_message',
       'update:state_update:running',
       'response:session/prompt',
+      'update:terminal_update',
       'update:tool_call_update',
       'update:state_update:requires_action',
       'request:session/request_permission',
       'update:state_update:running',
       'update:tool_call_update',
+      'update:terminal_update',
       'update:usage_update',
       'update:state_update:idle',
     ])
@@ -479,6 +546,7 @@ describe('ACP v2 agent', () => {
       'update:user_message',
       'update:state_update:running',
       'response:session/prompt',
+      'update:terminal_update',
       'update:tool_call_update',
       'update:state_update:requires_action',
       'request:session/request_permission',
@@ -814,6 +882,7 @@ describe('ACP v2 agent', () => {
         'update:user_message',
         'update:replay_complete',
         'update:state_update:running',
+        'update:terminal_update',
         'update:tool_call_update',
         'update:state_update:requires_action',
         'request:session/request_permission',
@@ -858,6 +927,7 @@ describe('ACP v2 agent', () => {
       await vi.waitFor(() => expect(opened.kinds(start)).toContain('update:state_update:running'))
 
       expect(withoutAnnouncement(opened.kinds(start)).filter((kind) => kind !== 'response:session/resume')).toEqual([
+        'update:terminal_update',
         'update:tool_call_update',
         'update:state_update:requires_action',
         'update:user_message',
@@ -1717,15 +1787,213 @@ describe('ACP v2 agent', () => {
         expect(userPrompts()).toEqual(['hi'])
       })
 
-      it('never advertises the prompt key command', async () => {
-        const keyCommandSource = { name: PROMPT_KEY_COMMAND, source: 'extension', sourceInfo: UNREAD_SOURCE_INFO }
-        fixture = await createAcpV2TestFixture({ commands: [...defaultFakePiSpec().commands, keyCommandSource] })
+      it("never advertises the adapter's own prompt key and kill commands", async () => {
+        const adapterCommands = [PROMPT_KEY_COMMAND, BASH_KILL_COMMAND].map((name) => ({ name, source: 'extension', sourceInfo: UNREAD_SOURCE_INFO }))
+        fixture = await createAcpV2TestFixture({ commands: [...defaultFakePiSpec().commands, ...adapterCommands] })
 
         const created = await fixture.request(METHOD.new, { cwd: ABS_CWD })
 
         const commands = (created['result'] as { availableCommands: { name: string }[] }).availableCommands
         expect(commands.map((command) => command.name)).toEqual(['name', 'session', 'compact', 'review'])
       })
+    })
+  })
+
+  describe('shell terminals', () => {
+    const endTurn = async (opened: AcpV2TestFixture): Promise<void> => {
+      const idle = opened.frames.filter(isState('idle')).length
+      opened.fake.emit(assistantEnd('stop'))
+      opened.fake.emit(settled(false))
+      await vi.waitFor(() => expect(opened.frames.filter(isState('idle')).length).toBe(idle + 1))
+    }
+
+    it('streams a foreground call from its log into a terminal announced ahead of its tool call', async () => {
+      fixture = await createAcpV2TestFixture({ entries: [USER_ENTRY], onPrompt: startTurn })
+      const sessionId = await fixture.newSession()
+      await fixture.request(METHOD.prompt, { sessionId, prompt: PROMPT })
+      const start = fixture.frames.length
+      const call = shellCall(fixture.cwd, 'tc1', false)
+
+      runShell(fixture.fake, call, 'one\ntwo\n')
+      await endTurn(fixture)
+
+      expect(updatesOf(transcript(fixture, start))).toEqual([
+        ...terminalAnnounced(fixture.cwd, 'tc1'),
+        { sessionUpdate: 'terminal_output_chunk', terminalId: 'tc1', data: base64('one\ntwo\n') },
+        { sessionUpdate: 'tool_call_update', toolCallId: 'tc1', status: 'completed', rawOutput: call.result },
+        { sessionUpdate: 'terminal_update', terminalId: 'tc1', exitStatus: { exitCode: 0 }, capabilities: null },
+        expect.objectContaining({ sessionUpdate: 'usage_update' }),
+        { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn', usage: DEFAULT_TURN_USAGE },
+      ])
+    })
+
+    it('lists a backgrounded terminal as background work from its backgrounded end until its exit, reported while idle', async () => {
+      fixture = await createAcpV2TestFixture({ entries: [USER_ENTRY], onPrompt: startTurn })
+      const sessionId = await fixture.newSession()
+      const start = fixture.frames.length
+      await fixture.request(METHOD.prompt, { sessionId, prompt: PROMPT })
+      const call = shellCall(fixture.cwd, 'tc1', true)
+
+      runShell(fixture.fake, call, 'ready\n')
+      await endTurn(fixture)
+      appendFileSync(call.result.details.logPath, 'stopped\n')
+      fixture.fake.emit({ type: 'entry_appended', entry: exitEntry(call, 0) } as never)
+      await fixture.waitForFrame((frame) => isState('idle')(frame) && updateOf(frame)['usage'] === undefined)
+
+      expect(transcript(fixture, start)).toEqual([
+        { sessionUpdate: 'user_message', messageId: USER_ENTRY_ID, content: PROMPT },
+        { sessionUpdate: 'state_update', state: 'running' },
+        { result: { messageId: USER_ENTRY_ID } },
+        ...terminalAnnounced(fixture.cwd, 'tc1'),
+        { sessionUpdate: 'terminal_output_chunk', terminalId: 'tc1', data: base64('ready\n') },
+        ...terminalBackgrounded(call),
+        { sessionUpdate: 'state_update', state: 'running', background: listedTerminals('tc1') },
+        expect.objectContaining({ sessionUpdate: 'usage_update' }),
+        { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn', usage: DEFAULT_TURN_USAGE, background: listedTerminals('tc1') },
+        { sessionUpdate: 'terminal_output_chunk', terminalId: 'tc1', data: base64('stopped\n') },
+        { sessionUpdate: 'terminal_update', terminalId: 'tc1', exitStatus: { exitCode: 0 }, capabilities: null },
+        { sessionUpdate: 'state_update', state: 'idle', background: [] },
+      ])
+    })
+
+    it('cancels a background terminal through the kill command, and refuses one not running in the background', async () => {
+      const killed: string[] = []
+      fixture = await createAcpV2TestFixture({ entries: [USER_ENTRY], onPrompt: startTurn, bashKill: (toolCallId) => killed.push(toolCallId) })
+      const sessionId = await fixture.newSession()
+      await fixture.request(METHOD.prompt, { sessionId, prompt: PROMPT })
+      const background = shellCall(fixture.cwd, 'tc2', true)
+      runShell(fixture.fake, shellCall(fixture.cwd, 'tc1', false), 'built\n')
+      runShell(fixture.fake, background, 'serving\n')
+      await endTurn(fixture)
+      const start = fixture.frames.length
+
+      const cancelled = await fixture.request(METHOD.cancelTerminal, { sessionId, terminalId: 'tc2' })
+      fixture.fake.emit({ type: 'entry_appended', entry: exitEntry(background, null) } as never)
+      await vi.waitFor(() => expect(fixture?.kinds(start)).toContain('update:state_update:idle'))
+      const refused = await Promise.all(
+        ['tc1', 'tc2', 'tc-unknown'].map((terminalId) => fixture?.request(METHOD.cancelTerminal, { sessionId, terminalId })),
+      )
+
+      expect(cancelled['result']).toEqual({})
+      expect(killed).toEqual(['tc2'])
+      expect(transcript(fixture, start)).toEqual([
+        { result: {} },
+        { sessionUpdate: 'terminal_update', terminalId: 'tc2', exitStatus: {}, capabilities: null },
+        { sessionUpdate: 'state_update', state: 'idle', background: [] },
+        ...refused.map(() => ({ error: expect.objectContaining({ code: -32_602 }) })),
+      ])
+    })
+
+    it('refuses a cancel of a terminal whose exit frame is still held behind a prompt, without prompting Pi', async () => {
+      const killed: string[] = []
+      let entriesReads = 0
+      let releaseEntries = (): void => undefined
+      const entriesHeld = new Promise<void>((resolve) => {
+        releaseEntries = resolve
+      })
+      fixture = await createAcpV2TestFixture({
+        entries: [USER_ENTRY],
+        onPrompt: startTurn,
+        // The second prompt's user message id read is held, and with it every frame after its insertion.
+        onEntries: () => (entriesReads++ === 0 ? Promise.resolve() : entriesHeld),
+        bashKill: (toolCallId) => killed.push(toolCallId),
+      })
+      const sessionId = await fixture.newSession()
+      await fixture.request(METHOD.prompt, { sessionId, prompt: PROMPT })
+      const call = shellCall(fixture.cwd, 'tc1', true)
+      runShell(fixture.fake, call, 'serving\n')
+      await endTurn(fixture)
+      fixture.send(METHOD.prompt, { sessionId, prompt: PROMPT })
+      await vi.waitFor(() => expect(entriesReads).toBe(2))
+      fixture.fake.emit({ type: 'entry_appended', entry: exitEntry(call, 0) } as never)
+
+      const refused = await fixture.request(METHOD.cancelTerminal, { sessionId, terminalId: 'tc1' })
+      releaseEntries()
+      await endTurn(fixture)
+
+      expect(refused['error']).toMatchObject({ code: -32_602 })
+      expect(killed).toEqual([])
+    })
+
+    it('fails a cancel without prompting Pi when Pi did not list the kill command', async () => {
+      fixture = await createAcpV2TestFixture({ entries: [USER_ENTRY], onPrompt: startTurn })
+      const sessionId = await fixture.newSession()
+      await fixture.request(METHOD.prompt, { sessionId, prompt: PROMPT })
+      runShell(fixture.fake, shellCall(fixture.cwd, 'tc1', true), 'serving\n')
+      await endTurn(fixture)
+      const prompts = fixture.fake.calls.filter((call) => call['type'] === 'prompt').length
+
+      const failed = await fixture.request(METHOD.cancelTerminal, { sessionId, terminalId: 'tc1' })
+
+      expect(failed['error']).toMatchObject({ code: -32_603, message: expect.stringContaining('Pi did not list the kill command') })
+      expect(fixture.fake.calls.filter((call) => call['type'] === 'prompt')).toHaveLength(prompts)
+    })
+
+    it('replays an ended and a still-running background terminal, listing only the running one in the state snapshot', async () => {
+      const entries: unknown[] = [USER_ENTRY]
+      const messages: unknown[] = [USER_ENTRY.message]
+      fixture = await createAcpV2TestFixture({ entries: () => entries, messages, onPrompt: startTurn })
+      const sessionId = await fixture.newSession()
+      await fixture.request(METHOD.prompt, { sessionId, prompt: PROMPT })
+      const running = shellCall(fixture.cwd, 'tc1', true)
+      const ended = shellCall(fixture.cwd, 'tc2', true)
+      runShell(fixture.fake, running, 'up\n')
+      runShell(fixture.fake, ended, 'build\n')
+      await endTurn(fixture)
+      entries.push(exitEntry(ended, 3))
+      fixture.fake.emit({ type: 'entry_appended', entry: exitEntry(ended, 3) } as never)
+      messages.push(
+        { role: 'assistant', content: [running, ended].map((call) => ({ type: 'toolCall', id: call.toolCallId, name: 'bash', arguments: { command: SHELL_COMMAND } })), timestamp: 2 },
+        ...[running, ended].map((call) => ({ role: 'toolResult', toolCallId: call.toolCallId, toolName: 'bash', ...call.result, isError: false, timestamp: 3 })),
+      )
+      await fixture.waitForFrame((frame) => isUpdate('terminal_update')(frame) && updateOf(frame)['exitStatus'] !== undefined)
+      const start = fixture.frames.length
+
+      await fixture.request(METHOD.resume, { sessionId, cwd: fixture.cwd, replayFrom: { type: 'start' } })
+
+      const frames = transcript(fixture, start) as Record<string, unknown>[]
+      expect(frames.filter((frame) => frame['sessionUpdate'] !== 'available_commands_update').slice(0, -1)).toEqual([
+        { sessionUpdate: 'user_message', messageId: USER_ENTRY_ID, content: PROMPT },
+        ...terminalAnnounced(fixture.cwd, 'tc1'),
+        ...terminalAnnounced(fixture.cwd, 'tc2'),
+        { sessionUpdate: 'terminal_update', terminalId: 'tc1', output: { data: base64('up\n') } },
+        ...terminalBackgrounded(running),
+        { sessionUpdate: 'terminal_update', terminalId: 'tc2', output: { data: base64('build\n') } },
+        ...terminalBackgrounded(ended),
+        { sessionUpdate: 'terminal_update', terminalId: 'tc2', exitStatus: { exitCode: 3 }, capabilities: null },
+        { sessionUpdate: 'replay_complete' },
+        { sessionUpdate: 'state_update', state: 'idle', background: listedTerminals('tc1') },
+      ])
+    })
+
+    it('announces from the store a running terminal whose call a compaction cut from the replayed history', async () => {
+      const entries: unknown[] = [USER_ENTRY]
+      fixture = await createAcpV2TestFixture({
+        entries: () => entries,
+        messages: [{ role: 'compactionSummary', summary: 'Started the dev server.', tokensBefore: 50_000, timestamp: 4 }],
+        onPrompt: startTurn,
+      })
+      const sessionId = await fixture.newSession()
+      await fixture.request(METHOD.prompt, { sessionId, prompt: PROMPT })
+      const running = shellCall(fixture.cwd, 'tc1', true)
+      runShell(fixture.fake, running, 'up\n')
+      await endTurn(fixture)
+      entries.push(
+        { type: 'message', id: 'entry-a1', parentId: USER_ENTRY_ID, message: { role: 'assistant', content: [{ type: 'text', text: 'Starting it.' }, { type: 'toolCall', id: 'tc1', name: 'bash', arguments: { command: SHELL_COMMAND } }], timestamp: 2 } },
+        { type: 'message', id: 'entry-r1', parentId: 'entry-a1', message: { role: 'toolResult', toolCallId: 'tc1', toolName: 'bash', ...running.result, isError: false, timestamp: 3 } },
+      )
+      const start = fixture.frames.length
+
+      await fixture.request(METHOD.resume, { sessionId, cwd: fixture.cwd, replayFrom: { type: 'start' } })
+
+      const frames = transcript(fixture, start) as Record<string, unknown>[]
+      expect(frames.filter((frame) => frame['sessionUpdate'] !== 'available_commands_update').slice(0, -1)).toEqual([
+        ...terminalAnnounced(fixture.cwd, 'tc1'),
+        { sessionUpdate: 'terminal_update', terminalId: 'tc1', output: { data: base64('up\n') } },
+        ...terminalBackgrounded(running),
+        { sessionUpdate: 'replay_complete' },
+        { sessionUpdate: 'state_update', state: 'idle', background: listedTerminals('tc1') },
+      ])
     })
   })
 
@@ -1842,6 +2110,7 @@ describe('ACP v2 agent', () => {
 
       expect(fixture.kinds(start)).toEqual([
         'update:state_update:running',
+        'update:terminal_update',
         'update:tool_call_update',
         'update:usage_update',
         'update:tool_call_update',
@@ -2020,12 +2289,12 @@ describe('ACP v2 agent', () => {
     })
 
     /** A v2 fixture whose subagent launches each get a fresh fake Pi, `sub-1` first. */
-    async function startWithSubagents(spec: Partial<FakePiSpec> = {}, agentDir = AGENT_DIR): Promise<AcpV2TestFixture> {
+    async function startWithSubagents(spec: Partial<FakePiSpec> = {}, agentDir = AGENT_DIR, subagentSpec: Partial<FakePiSpec> = {}): Promise<AcpV2TestFixture> {
       subagents = []
       const started = await createAcpV2TestFixture(spec, {
         createPiClient: (main) => (clientOptions) => {
           if (!(clientOptions.args ?? []).includes(PI_SESSION_DIR_ARG)) return main(clientOptions)
-          const subagent = makeFakePiClient({ ...defaultFakePiSpec(), state: { ...defaultFakePiSpec().state, sessionId: `sub-${subagents.length + 1}` } })
+          const subagent = makeFakePiClient({ ...defaultFakePiSpec(), ...subagentSpec, state: { ...defaultFakePiSpec().state, sessionId: `sub-${subagents.length + 1}` } })
           subagents.push(subagent)
           return subagent.createPiClient(clientOptions)
         },
@@ -2145,6 +2414,40 @@ describe('ACP v2 agent', () => {
         [sessionId, { sessionUpdate: 'agent_message_chunk', messageId: '<uuid-6>', content: { type: 'text', text: 'The subagent found two call sites' } }],
         [sessionId, usageUpdate],
         [sessionId, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn', usage, background: [] }],
+      ])
+    })
+
+    it("lists a subagent's background terminal on its own state, and cancels it on the subagent's id", async () => {
+      const killed: string[] = []
+      const started = await startWithSubagents({}, AGENT_DIR, { bashKill: (toolCallId) => killed.push(toolCallId) })
+      await started.newSession()
+      const main = started.fake
+      void dialog(main, EVENTS_TITLE)
+      main.emit({ type: 'agent_start' } as never)
+      const subagent = await startSubagent(main, 'tc-1')
+      endStart(main, 'tc-1', 'sub-1')
+      reply(main, 'Delegated')
+      await started.waitForFrame(isState('idle'))
+      const call = shellCall(started.cwd, 'tc-dev', true)
+      const start = started.frames.length
+
+      subagent.emit({ type: 'agent_start' } as never)
+      runShell(subagent, call, 'listening\n')
+      await vi.waitFor(() => expect(started.kinds(start)).toContain('update:state_update:running'))
+      const cancelled = await started.request(METHOD.cancelTerminal, { sessionId: 'sub-1', terminalId: 'tc-dev' })
+      subagent.emit({ type: 'entry_appended', entry: exitEntry(call, null) } as never)
+      await started.waitForFrame((frame) => isUpdate('terminal_update')(frame) && updateOf(frame)['exitStatus'] !== undefined)
+
+      expect(cancelled['result']).toEqual({})
+      expect(killed).toEqual(['tc-dev'])
+      const onSubagent = (sessionTranscript(start) as unknown[]).filter((frame) => Array.isArray(frame) && frame[0] === 'sub-1').map((frame) => (frame as unknown[])[1])
+      expect(onSubagent).toEqual([
+        ...terminalAnnounced(started.cwd, 'tc-dev'),
+        { sessionUpdate: 'terminal_output_chunk', terminalId: 'tc-dev', data: base64('listening\n') },
+        ...terminalBackgrounded(call),
+        { sessionUpdate: 'state_update', state: 'running', background: listedTerminals('tc-dev') },
+        { sessionUpdate: 'terminal_update', terminalId: 'tc-dev', exitStatus: {}, capabilities: null },
+        { sessionUpdate: 'state_update', state: 'running', background: [] },
       ])
     })
 

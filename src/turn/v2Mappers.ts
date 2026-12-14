@@ -19,23 +19,35 @@ import type {
 } from '@agentclientprotocol/sdk/unstable'
 import * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable'
 
-import { JSONRPC_INVALID_PARAMS, PERMISSION_TITLE_FALLBACK, V2_FIRST_LINE, ZED_TERMINAL_META_KEYS } from '../constants.js'
+import {
+  JSONRPC_INVALID_PARAMS,
+  META_KEY_ACP_STACK_NAMESPACE,
+  META_KEY_BACKGROUNDED,
+  PERMISSION_TITLE_FALLBACK,
+  V2_FIRST_LINE,
+  ZED_TERMINAL_META_KEYS,
+} from '../constants.js'
 
 // Every v2 object is built field by field, so no v1-only key (`tool_call`, `id`,
 // `group`) reaches the wire. v1 reads a null field as unset, while v2 reads it as
 // a clear, so a null is omitted unless v1 also defines it as a clear.
 
-/** The v2 form of a v1 update the session and turn layers emit. A kind without a
- * v2 translation yet throws rather than passing through. */
-export function toV2Update(update: SessionUpdate): acpV2.SessionUpdate {
+type ToolCallKind = 'tool_call' | 'tool_call_update'
+
+/** The v2 form of a v1 update the session and turn layers emit, in send order;
+ * a shell tool call update can carry several, or none. A kind without a v2
+ * translation yet throws rather than passing through. */
+export function toV2Updates(update: SessionUpdate): acpV2.SessionUpdate[] {
+  if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') return toV2ToolCallUpdates(update)
+  return [toV2Update(update)]
+}
+
+function toV2Update(update: Exclude<SessionUpdate, { sessionUpdate: ToolCallKind }>): acpV2.SessionUpdate {
   switch (update.sessionUpdate) {
     case 'agent_message_chunk':
       return { sessionUpdate: 'agent_message_chunk', ...toV2Chunk(update) }
     case 'agent_thought_chunk':
       return { sessionUpdate: 'agent_thought_chunk', ...toV2Chunk(update) }
-    case 'tool_call':
-    case 'tool_call_update':
-      return { sessionUpdate: 'tool_call_update', ...toV2ToolCall(update) }
     case 'available_commands_update':
       return {
         sessionUpdate: 'available_commands_update',
@@ -179,15 +191,6 @@ export interface V2ReplayFrame {
   readonly update: acpV2.SessionUpdate
 }
 
-/** A tool call update left with only its id, as a terminal update is once v2 drops
- * the Zed `_meta` keys; nothing to send. */
-export function carriesNothing(update: acpV2.SessionUpdate): boolean {
-  return (
-    acpV2.SessionUpdate.isToolCallUpdate(update) &&
-    Object.keys(update).every((key) => key === 'sessionUpdate' || key === 'toolCallId')
-  )
-}
-
 /** A replay's v1 updates as v2 upserts: an upsert replaces content, so one id's
  * chunks all go into one, sent where the message starts. An id-less user message
  * gets a minted id, its chunks grouped by adjacency. Cursors are left out. */
@@ -234,12 +237,12 @@ export function toV2ReplayFrames(frames: readonly V1ReplayFrame[], mintMessageId
         return
       case 'tool_call':
       case 'tool_call_update':
-      case 'subagent_update':
-      case 'session_message': {
-        const translated = toV2Update(update)
-        if (!carriesNothing(translated)) replayed.push({ sessionId, update: translated })
+        for (const translated of toV2ToolCallUpdates(update)) replayed.push({ sessionId, update: translated })
         return
-      }
+      case 'subagent_update':
+      case 'session_message':
+        replayed.push({ sessionId, update: toV2Update(update) })
+        return
       case 'cursor_update':
         return
       case 'plan':
@@ -402,6 +405,79 @@ function present<K extends string, V>(key: K, value: V | null | undefined): { [P
   return value === null || value === undefined ? {} : ({ [key]: value } as { [P in K]: V })
 }
 
+/** v1 carries a shell call's terminal in Zed `_meta`; v2 gives it updates of its
+ * own: announced ahead of the tool call that shows it, its output and exit after,
+ * so a state snapshot the exit triggers follows the whole v1 update. */
+function toV2ToolCallUpdates(toolCall: ToolCall | ToolCallUpdate): acpV2.SessionUpdate[] {
+  const meta = toolCall._meta ?? {}
+  // The turn layer gives a shell call's terminal the tool call's id.
+  const terminalId = toolCall.toolCallId
+  const updates: acpV2.SessionUpdate[] = []
+  const info = zedTerminalMeta(meta, 'terminal_info')
+  if (info !== undefined) {
+    const command = recordOf(toolCall.rawInput)?.['command']
+    updates.push({
+      sessionUpdate: 'terminal_update',
+      terminalId,
+      ...(typeof command === 'string' ? { command } : {}),
+      cwd: zedString(info, 'cwd'),
+    })
+  }
+  const delta = zedTerminalMeta(meta, 'terminal_output_delta')
+  if (delta !== undefined) updates.push({ sessionUpdate: 'terminal_output_chunk', terminalId, data: toBase64(zedString(delta, 'data')) })
+  const translated = toV2ToolCall(toolCall)
+  if (Object.keys(translated).some((key) => key !== 'toolCallId')) updates.push({ sessionUpdate: 'tool_call_update', ...translated })
+  const patch = terminalPatch(meta)
+  if (patch !== undefined) updates.push({ sessionUpdate: 'terminal_update', terminalId, ...patch })
+  return updates
+}
+
+/** A backgrounded process's terminal is cancellable until its exit, which clears that. */
+function terminalPatch(meta: Record<string, unknown>): Omit<acpV2.TerminalUpdate, 'terminalId'> | undefined {
+  const output = zedTerminalMeta(meta, 'terminal_output')
+  const exit = zedTerminalMeta(meta, 'terminal_exit')
+  const backgrounded = recordOf(meta[META_KEY_ACP_STACK_NAMESPACE])?.[META_KEY_BACKGROUNDED] === true
+  if (output === undefined && exit === undefined && !backgrounded) return undefined
+  return {
+    ...(output === undefined ? {} : { output: { data: toBase64(zedString(output, 'data')) } }),
+    ...(backgrounded ? { capabilities: { cancel: {} } } : {}),
+    ...(exit === undefined ? {} : { exitStatus: toV2ExitStatus(exit), capabilities: null }),
+  }
+}
+
+function toV2ExitStatus(exit: Record<string, unknown>): acpV2.TerminalExitStatus {
+  const exitCode = exit['exit_code']
+  const signal = exit['signal']
+  if (!(exitCode === null || typeof exitCode === 'number') || !(signal === null || typeof signal === 'string')) {
+    throw mappingError(`malformed terminal_exit ${JSON.stringify(exit)}`)
+  }
+  return { ...present('exitCode', exitCode), ...present('signal', signal) }
+}
+
+/** The Zed terminal `_meta` entry under `key`; the turn layer builds these, so a malformed one is a bug. */
+function zedTerminalMeta(meta: Record<string, unknown>, key: string): Record<string, unknown> | undefined {
+  const value = meta[key]
+  if (value === undefined) return undefined
+  const entry = recordOf(value)
+  if (entry === undefined) throw mappingError(`malformed ${key} ${JSON.stringify(value)}`)
+  return entry
+}
+
+function zedString(entry: Record<string, unknown>, field: string): string {
+  const value = entry[field]
+  if (typeof value !== 'string') throw mappingError(`Zed terminal _meta has no string ${field}`)
+  return value
+}
+
+function recordOf(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined
+}
+
+/** v2 terminal output is bytes; the log tailer cuts text on UTF-8 boundaries, so each chunk encodes on its own. */
+function toBase64(text: string): string {
+  return Buffer.from(text, 'utf8').toString('base64')
+}
+
 function toV2ToolCall(toolCall: ToolCall | ToolCallUpdate): acpV2.ToolCallUpdate {
   return {
     toolCallId: toolCall.toolCallId,
@@ -417,9 +493,9 @@ function toV2ToolCall(toolCall: ToolCall | ToolCallUpdate): acpV2.ToolCallUpdate
   }
 }
 
-/** Diffs and terminals have no v2 form yet and are left out. A v1 `[]` still
- * replaces with nothing, while a list the filter empties is omitted, since a v2
- * `[]` would clear what the client holds. */
+/** Diffs have no v2 form yet and are left out. A v1 `[]` still replaces with
+ * nothing, while a list the filter empties is omitted, since a v2 `[]` would
+ * clear what the client holds. */
 function toV2ToolContent(items: readonly ToolCallContent[]): acpV2.ToolCallContent[] | undefined {
   const kept = items.flatMap(toV2ToolContentItem)
   return items.length > 0 && kept.length === 0 ? undefined : kept
@@ -431,8 +507,9 @@ function toV2ToolContentItem(item: ToolCallContent): acpV2.ToolCallContent[] {
       return [{ type: 'content', content: item.content, ...present('_meta', item._meta) }]
     case 'session':
       return [{ type: 'session', sessionId: item.sessionId, ...present('_meta', item._meta) }]
-    case 'diff':
     case 'terminal':
+      return [{ type: 'terminal', terminalId: item.terminalId, ...present('_meta', item._meta) }]
+    case 'diff':
       return []
   }
 }

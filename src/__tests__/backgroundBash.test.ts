@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import type { AgentToolResult, ExtensionAPI, ExtensionToolContext, ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { BASH_EXIT_CUSTOM_TYPE, BASH_LOG_CAP_MARKER, BASH_STATUS_KEY, ENV_BASH_AUTO_BACKGROUND_SECONDS } from '../constants.js'
+import { BASH_EXIT_CUSTOM_TYPE, BASH_KILL_COMMAND, BASH_LOG_CAP_MARKER, BASH_STATUS_KEY, ENV_BASH_AUTO_BACKGROUND_SECONDS } from '../constants.js'
 import { type BackgroundBashOptions, createBackgroundBash } from '../extensions/backgroundBash.js'
 
 const SESSION_ID = 'sess-1'
@@ -19,6 +19,7 @@ interface Session {
   readonly messages: { message: { content: unknown; details: unknown }; options: unknown }[]
   readonly statuses: (string | undefined)[]
   logPath(processId: string): string
+  command(name: string, args: string): Promise<void>
   run(tool: string, params: object, options?: { signal?: AbortSignal; onUpdate?: (partial: AgentToolResult<unknown>) => void }): Promise<AgentToolResult<unknown>>
   shutdown(): Promise<void>
 }
@@ -43,16 +44,23 @@ async function startSession(threshold = '120', options: BackgroundBashOptions = 
   process.env[ENV_BASH_AUTO_BACKGROUND_SECONDS] = threshold
   const handlers = new Map<string, Handler>()
   const tools = new Map<string, ToolDefinition>()
+  const commands = new Map<string, (args: string) => Promise<void>>()
+  let runs = 0
   const session: Session = {
     calls: [],
     entries: [],
     messages: [],
     statuses: [],
     logPath: (processId) => join(root, 'session.bash', `${processId}.log`),
+    command: async (name, args) => {
+      const handler = commands.get(name)
+      if (handler === undefined) throw new Error(`no command ${name}`)
+      await handler(args)
+    },
     run: (name, params, { signal, onUpdate } = {}) => {
       const tool = tools.get(name)
       if (tool === undefined) throw new Error(`no tool ${name}`)
-      return tool.execute(`call-${name}-${session.calls.length}`, params as never, signal, onUpdate, ctx)
+      return tool.execute(`call-${name}-${runs++}`, params as never, signal, onUpdate, ctx)
     },
     shutdown: async () => {
       await handlers.get('session_shutdown')?.({ type: 'session_shutdown', reason: 'quit' }, ctx)
@@ -61,6 +69,7 @@ async function startSession(threshold = '120', options: BackgroundBashOptions = 
   const pi = {
     on: (event: string, handler: Handler) => handlers.set(event, handler),
     registerTool: (tool: ToolDefinition) => tools.set(tool.name, tool),
+    registerCommand: (name: string, options: { handler: (args: string) => Promise<void> }) => commands.set(name, options.handler),
     getSettings: () => settings,
     appendEntry: (customType: string, data: unknown) => {
       session.calls.push('appendEntry')
@@ -213,6 +222,22 @@ describe('background bash: background processes', () => {
     expect(textOf(await session.run('bash_kill', { id: 'sh-1' }))).toMatch(/^sh-1 was killed\./)
     await vi.waitFor(() => expect(session.entries).toHaveLength(1), WAIT)
     expect(session.entries[0]?.data).toMatchObject({ exitCode: null, killed: true })
+  })
+
+  it('kills a background process by its tool call id through the hidden command, leaving others and ended ones alone', async () => {
+    const logged = vi.spyOn(console, 'error')
+    const session = await startSession()
+    await session.run('bash', { command: 'sleep 60', background: true })
+    await session.run('bash', { command: 'sleep 60', background: true })
+    await session.command(BASH_KILL_COMMAND, JSON.stringify({ toolCallId: 'call-bash-0' }))
+    await vi.waitFor(() => expect(session.entries).toHaveLength(1), WAIT)
+    expect(session.entries[0]?.data).toMatchObject({ processId: 'sh-1', toolCallId: 'call-bash-0', exitCode: null, killed: true })
+    await session.command(BASH_KILL_COMMAND, JSON.stringify({ toolCallId: 'call-bash-0' }))
+    await session.command(BASH_KILL_COMMAND, JSON.stringify({ toolCallId: 'call-unknown' }))
+    await expect(session.command(BASH_KILL_COMMAND, 'private-argument')).rejects.toThrow(/^pi-acp-bash-kill: the argument is not a JSON object/)
+    expect(textOf(await session.run('bash_list', {}))).toMatch(/^sh-2 {2}background {2}.+\nsh-1 {2}killed {2}/)
+    expect(logged).not.toHaveBeenCalled()
+    logged.mockRestore()
   })
 
   it('waits for a process up to the timeout, then until it ends', async () => {

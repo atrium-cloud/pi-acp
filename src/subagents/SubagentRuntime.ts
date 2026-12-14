@@ -444,6 +444,12 @@ export class SubagentRuntime implements SubagentHost {
     return this.liveById(sessionId) !== undefined
   }
 
+  /** The connection of a live subagent the client is shown, for a request on its own terminals. */
+  connectionOfSubagent(sessionId: string): SessionConnection | undefined {
+    const subagent = this.liveById(sessionId)
+    return subagent !== undefined && this.visible(subagent) ? subagent.connection : undefined
+  }
+
   /** `session/cancel` naming a subagent: a running one the client was shown stops
    * alone, and anything else is ignored. False when no live subagent has the id. */
   cancelSubagent(sessionId: string): boolean {

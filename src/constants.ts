@@ -238,8 +238,8 @@ export const terminalLogLine = (sessionId: string, message: string): string =>
 // ── ACP v2 translation ───────────────────────────────────────────────────────
 //
 // The v2 agent sends the v1 shapes these layers produce through pure translations.
-// The Zed terminal `_meta` keys above have no v2 meaning, v2 location lines are
-// 1-based, and a v2 permission prompt carries a title of its own.
+// The Zed terminal `_meta` keys above become v2 terminal updates, v2 location
+// lines are 1-based, and a v2 permission prompt carries a title of its own.
 
 export const ZED_TERMINAL_META_KEYS: readonly string[] = ['terminal_info', 'terminal_output_delta', 'terminal_output', 'terminal_exit']
 export const V2_FIRST_LINE = 1
@@ -417,6 +417,10 @@ export const BASH_TOOL_WAIT = 'bash_wait'
 export const BASH_TOOL_KILL = 'bash_kill'
 export const BASH_TOOL_LIST = 'bash_list'
 export const BASH_STATUS_KEY = 'bash'
+/** The extension's hidden command an ACP v2 `terminal/cancel` sends, with JSON `{ toolCallId }`. */
+export const BASH_KILL_COMMAND = 'pi-acp-bash-kill'
+/** Commands of the adapter's own extensions: Pi lists them, the client never sees them. */
+export const ADAPTER_COMMANDS: readonly string[] = [PROMPT_KEY_COMMAND, BASH_KILL_COMMAND]
 /** The status Pi's bash tool appends to the error message of an aborted command. */
 export const PI_BASH_ABORTED_STATUS = 'Command aborted'
 export const bashLogLine = (message: string): string => `[${AGENT_NAME}] background bash: ${message}`

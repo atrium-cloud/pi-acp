@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import type { Usage } from '@agentclientprotocol/sdk/unstable'
 
 import {
+  BASH_KILL_COMMAND,
   COMMAND_ARG_SEPARATOR,
   COMMAND_PREFIX,
   PI_SESSION_ARG,
@@ -99,6 +100,8 @@ export interface FakeCustomEntry {
 const PROMPT_KEY_COMMAND_PREFIX = `${COMMAND_PREFIX}${PROMPT_KEY_COMMAND}${COMMAND_ARG_SEPARATOR}`
 const CUSTOM_ENTRY_TIMESTAMP = '2026-01-01T00:00:01.000Z'
 const PROMPT_KEY_FAKE_COMMAND: FakeCommand = { name: PROMPT_KEY_COMMAND, source: 'extension', sourceInfo: UNREAD_SOURCE_INFO }
+const BASH_KILL_COMMAND_PREFIX = `${COMMAND_PREFIX}${BASH_KILL_COMMAND}${COMMAND_ARG_SEPARATOR}`
+const BASH_KILL_FAKE_COMMAND: FakeCommand = { name: BASH_KILL_COMMAND, source: 'extension', sourceInfo: UNREAD_SOURCE_INFO }
 
 export interface FakePiSpec {
   state: FakeState
@@ -135,6 +138,9 @@ export interface FakePiSpec {
   /** The key command's handler throws before it appends; Pi reports the error
    * as an extension error and still acks `handled`. */
   keyCommandThrows?: boolean
+  /** Loads the background bash kill command: `get_commands` lists it, and its
+   * prompt hands the tool call id to this hook, then acks `handled`. */
+  bashKill?: (toolCallId: string) => void
   /** Runs while a `steer` is in flight, after it is queued, before the ack. */
   onSteer?: (emit: (event: JsonAgentSessionEvent) => void) => void
   /** The level a `set_model` moves the session to, which the fake stores and then
@@ -255,7 +261,11 @@ export function makeFakePiClient(spec: FakePiSpec): FakePiClient {
       case 'get_available_thinking_levels':
         return { type: 'response', command: 'get_available_thinking_levels', success: true, data: { levels: spec.levels } }
       case 'get_commands': {
-        const commands = spec.appendEntry === undefined ? spec.commands : [...spec.commands, PROMPT_KEY_FAKE_COMMAND]
+        const commands = [
+          ...spec.commands,
+          ...(spec.appendEntry === undefined ? [] : [PROMPT_KEY_FAKE_COMMAND]),
+          ...(spec.bashKill === undefined ? [] : [BASH_KILL_FAKE_COMMAND]),
+        ]
         return { type: 'response', command: 'get_commands', success: true, data: { commands } }
       }
       case 'get_messages':
@@ -317,6 +327,11 @@ export function makeFakePiClient(spec: FakePiSpec): FakePiClient {
             spec.appendEntry(entry)
             emit({ type: 'entry_appended', entry } as never)
           }
+          return { type: 'response', command: 'prompt', success: true, data: { disposition: 'handled' } }
+        }
+        if (spec.bashKill !== undefined && message.startsWith(BASH_KILL_COMMAND_PREFIX)) {
+          const data = JSON.parse(message.slice(BASH_KILL_COMMAND_PREFIX.length)) as { toolCallId: string }
+          spec.bashKill(data.toolCallId)
           return { type: 'response', command: 'prompt', success: true, data: { disposition: 'handled' } }
         }
         if (spec.preflightFails) throw new Error('fake pi: prompt preflight failed')

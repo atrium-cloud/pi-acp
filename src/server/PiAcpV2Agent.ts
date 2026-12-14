@@ -40,6 +40,7 @@ import { type ForegroundState, type InsertionHold, type ResumeGate, V2ClientSink
 const PROMPT_METHOD = acpV2.methods.agent.session.prompt
 const NEW_SESSION_METHOD = acpV2.methods.agent.session.new
 const RESUME_SESSION_METHOD = acpV2.methods.agent.session.resume
+const TERMINAL_CANCEL_METHOD = acpV2.methods.agent.terminal.cancel
 
 /** Unlike v1, v2 gates stdio behind a capability too; both are served. */
 const MCP_CAPABILITIES: acpV2.McpCapabilities = { stdio: {}, http: {} }
@@ -161,6 +162,7 @@ export class PiAcpV2Agent {
         .onRequest(acpV2.methods.agent.session.delete, (context) =>
           guard(() => this.deleteSession(context.params.sessionId)),
         )
+        .onRequest(TERMINAL_CANCEL_METHOD, (context) => guard(() => this.cancelTerminal(context.params)))
         .onRequest(
           LAUNCH_ENV_METHOD,
           { parse: (params) => this.server.parseLaunchEnvironment(params) },
@@ -288,6 +290,22 @@ export class PiAcpV2Agent {
   private async listSessions(params: acpV2.ListSessionsRequest): Promise<acpV2.ListSessionsResponse> {
     const listed = await this.server.listSessions({ params: { cwd: params.cwd ?? null, cursor: params.cursor ?? null } })
     return toV2SessionList(listed)
+  }
+
+  /** Only a terminal the client was told is cancellable: a background process of
+   * the session or of a live subagent, not exited. Answered once Pi has the stop;
+   * its exit update confirms it. */
+  private async cancelTerminal(params: acpV2.CancelTerminalRequest): Promise<acpV2.CancelTerminalResponse> {
+    const { sessionId, terminalId } = params
+    const connection = this.server.terminalOwnerOf(sessionId)
+    if (connection === undefined) throw acpV2.RequestError.sessionNotFound(sessionId)
+    // The client can hold a terminal as running while its exit frame still waits
+    // in a hold; by then the process is gone and its Pi may be stopped.
+    if (!this.requireSink().isBackgroundTerminal(sessionId, terminalId) || !connection.runsBackgroundTerminal(terminalId)) {
+      throw invalidParams(`${TERMINAL_CANCEL_METHOD}: terminal "${terminalId}" is not a running background terminal of the session`)
+    }
+    await connection.killBackgroundTerminal(terminalId)
+    return {}
   }
 
   private async setConfigOption(

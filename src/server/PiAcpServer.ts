@@ -591,6 +591,11 @@ export class PiAcpServer {
     return this.sessions.get(sessionId)?.connection
   }
 
+  /** The connection whose Pi runs `sessionId`'s processes: a session's own, or a live subagent's. */
+  terminalOwnerOf(sessionId: string): SessionConnection | undefined {
+    return this.connectionOf(sessionId) ?? this.subagents?.connectionOfSubagent(sessionId)
+  }
+
   /** Cancels the session's turn and every subagent it runs, or the one subagent it names. */
   cancel(params: CancelNotification): void {
     if (this.subagents?.cancelSubagent(params.sessionId) === true) return

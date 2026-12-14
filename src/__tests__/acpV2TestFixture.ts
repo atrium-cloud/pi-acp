@@ -109,6 +109,7 @@ export async function createAcpV2TestFixture(
 
   const frames: Frame[] = []
   const violations: string[] = []
+  const backgroundViolations = backgroundWorkChecker()
   const methodsById = new Map<number, string>()
   const pending = new Map<number, (frame: Frame) => void>()
   const openAgentRequests = new Set<unknown>()
@@ -125,7 +126,7 @@ export async function createAcpV2TestFixture(
     frames.push(frame)
     const method = frame['method']
     const id = frame['id']
-    if (method === SESSION_UPDATE_METHOD) violations.push(...sessionUpdateViolations(frame))
+    if (method === SESSION_UPDATE_METHOD) violations.push(...sessionUpdateViolations(frame), ...backgroundViolations(frame))
     if (typeof method !== 'string') {
       if (typeof id === 'number') pending.get(id)?.(frame)
       return
@@ -256,6 +257,40 @@ function frameKind(frame: Frame, methodsById: ReadonlyMap<number, string>): stri
   const update = updateOf(frame)
   const state = update['state']
   return `update:${String(update['sessionUpdate'])}${typeof state === 'string' ? `:${state}` : ''}`
+}
+
+/** The `BackgroundWork` MUSTs across a connection's frames: once a session lists
+ * background work every state update does, a listed item was announced first, and
+ * a terminal dropped from the list had its exit reported first. */
+function backgroundWorkChecker(): (frame: Frame) => string[] {
+  const listedBy = new Map<string, string[]>()
+  const announced = new Set<string>()
+  const exited = new Set<string>()
+  return (frame) => {
+    const sessionId = String((frame['params'] as { sessionId?: unknown }).sessionId)
+    const update = updateOf(frame)
+    const kind = update['sessionUpdate']
+    if (kind === 'terminal_update') {
+      const item = `terminal ${sessionId}/${String(update['terminalId'])}`
+      announced.add(item)
+      if (typeof update['exitStatus'] === 'object' && update['exitStatus'] !== null) exited.add(item)
+    }
+    if (kind === 'subagent_update') announced.add(`subagent ${String(update['sessionId'])}`)
+    if (kind !== 'state_update') return []
+    const background = update['background']
+    const before = listedBy.get(sessionId)
+    if (!Array.isArray(background)) return before === undefined ? [] : [`state_update on ${sessionId}: no background list after one`]
+    const listed = background.map((item: { type?: unknown; terminalId?: unknown; sessionId?: unknown }) =>
+      item.type === 'terminal' ? `terminal ${sessionId}/${String(item.terminalId)}` : `subagent ${String(item.sessionId)}`,
+    )
+    listedBy.set(sessionId, listed)
+    return [
+      ...listed.filter((item) => !announced.has(item)).map((item) => `state_update lists unannounced ${item}`),
+      ...(before ?? [])
+        .filter((item) => item.startsWith('terminal ') && !listed.includes(item) && !exited.has(item))
+        .map((item) => `state_update drops ${item} before its exit`),
+    ]
+  }
 }
 
 const STANDARD_UPDATE_GUARDS = Object.entries(acpV2.SessionUpdate)

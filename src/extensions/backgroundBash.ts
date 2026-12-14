@@ -22,6 +22,7 @@ import { Type } from 'typebox'
 import {
   BASH_EXIT_CUSTOM_TYPE,
   BASH_EXIT_NOTICE_TAIL_LINES,
+  BASH_KILL_COMMAND,
   BASH_LOG_CAP_MARKER,
   BASH_LOG_FILE_SUFFIX,
   BASH_LOG_MAX_BYTES_PER_PROCESS,
@@ -72,6 +73,7 @@ const HOME_DIR = '~'
 const HOME_DIR_PREFIX = '~/'
 const LINE_FEED_BYTE = LINE_FEED.charCodeAt(0)
 const CAP_MARKER_BYTES = Buffer.from(`${LINE_FEED}${BASH_LOG_CAP_MARKER}${LINE_FEED}`)
+const KILL_ARGS_MALFORMED = `${BASH_KILL_COMMAND}: the argument is not a JSON object with a non-empty string toolCallId`
 
 class ShellProcess {
   readonly startedAt = Date.now()
@@ -240,6 +242,11 @@ class ProcessTable {
     this.reportExit(shell).catch((error: unknown) => console.error(bashLogLine(`${shell.id}: exit report failed: ${String(error)}`)))
   }
 
+  /** Aborts the running process a tool call started; one that ended or never ran is left alone. */
+  kill(toolCallId: string): void {
+    for (const shell of this.shells.values()) if (shell.toolCallId === toolCallId && shell.running) shell.controller.abort()
+  }
+
   /** A record, a log left by an earlier Pi process of the session, or nothing. */
   find(id: string): ShellProcess | { readonly logPath: string } | undefined {
     if (!BASH_PROCESS_ID_PATTERN.test(id)) return undefined
@@ -325,6 +332,14 @@ class ProcessTable {
 
 export function createBackgroundBash(pi: ExtensionAPI, options: BackgroundBashOptions = {}): void {
   let table: ProcessTable | undefined
+  // Hidden: the adapter sends it for an ACP `terminal/cancel`. A throw becomes an
+  // extension error Pi logs, so the message never quotes the argument.
+  pi.registerCommand(BASH_KILL_COMMAND, {
+    description: 'Stop a background bash process by its tool call id',
+    handler: async (args) => {
+      table?.kill(parseKillArgs(args))
+    },
+  })
   pi.on('session_start', async (_event, ctx) => {
     await table?.stop()
     const thresholdSeconds = resolveBashAutoBackgroundSeconds(process.env)
@@ -551,6 +566,18 @@ function linkAbort(signal: AbortSignal | undefined, controller: AbortController)
   if (signal.aborted) abort()
   else signal.addEventListener('abort', abort, { once: true })
   return () => signal.removeEventListener('abort', abort)
+}
+
+function parseKillArgs(args: string): string {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(args)
+  } catch {
+    throw new Error(KILL_ARGS_MALFORMED)
+  }
+  const toolCallId = typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>)['toolCallId'] : undefined
+  if (typeof toolCallId !== 'string' || toolCallId === '') throw new Error(KILL_ARGS_MALFORMED)
+  return toolCallId
 }
 
 function stateWithTail(shell: ShellProcess): string {

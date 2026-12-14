@@ -8,6 +8,7 @@ import {
   AGENT_NAME,
   AGENT_START_GRACE_MS,
   BASH_EXIT_CUSTOM_TYPE,
+  BASH_KILL_COMMAND,
   BUILTIN_COMMAND_COMPACT,
   BUILTIN_COMMAND_NAME,
   BUILTIN_COMMAND_SESSION,
@@ -41,6 +42,7 @@ import {
   SUBAGENT_RESULT_MESSAGE_TYPE,
   SUBAGENT_SENTINEL_PREFIX,
   SESSION_ENTRY_TYPE_CUSTOM,
+  SESSION_ENTRY_TYPE_MESSAGE,
   subagentLogLine,
   terminalLogLine,
   type TerminalReplay,
@@ -54,6 +56,7 @@ import type {
   RpcCommand,
   RpcExtensionUIRequest,
   RpcExtensionUIResponse,
+  RpcResponse,
   RpcSessionState,
   SessionStats,
   SteerDisposition,
@@ -96,6 +99,7 @@ import { uuidv7 } from './uuidv7.js'
 // The exact `set_thinking_level` payload type, without importing the Pi package's
 // `ThinkingLevel` name (it is not re-exported from the package root).
 type ThinkingLevelValue = Extract<RpcCommand, { type: 'set_thinking_level' }>['level']
+type StoredEntry = Extract<RpcResponse, { command: 'get_entries'; success: true }>['data']['entries'][number]
 
 /** Pi's running session totals that a turn is metered against. */
 type SessionTotals = Pick<SessionStats, 'tokens' | 'cost'>
@@ -160,6 +164,8 @@ export interface LaunchedPi {
   readonly commands: readonly AvailableCommand[]
   /** Whether Pi listed the prompt key command, which `commands` never advertises. */
   readonly promptKeyCommandListed: boolean
+  /** Whether Pi listed the background bash kill command, which `commands` never advertises. */
+  readonly bashKillCommandListed: boolean
   readonly environment: LaunchEnvironment
   /** The MCP servers Pi registered at startup, its only chance to. */
   readonly mcpServers: readonly McpServerSpec[]
@@ -259,6 +265,7 @@ export class SessionConnection {
   /** The advertised commands as last read from Pi; resume and load re-announce them. */
   private commands: readonly AvailableCommand[] = []
   private promptKeyCommandListed = false
+  private bashKillCommandListed = false
   /** Pi's name for the session, kept so a wake can give it back to a Pi that lost it. */
   private sessionName: string | undefined
   /** Which `set_*` may have applied before its follow-up re-read landed; when that
@@ -384,6 +391,7 @@ export class SessionConnection {
     this.configStale = null
     this.commands = launched.commands
     this.promptKeyCommandListed = launched.promptKeyCommandListed
+    this.bashKillCommandListed = launched.bashKillCommandListed
     this.sessionName = state.sessionName
     this.needsTitle = isUnnamed(state.sessionName)
     this.sessionFile = state.sessionFile
@@ -586,17 +594,33 @@ export class SessionConnection {
     // Taken as the history lands: Pi answers after the events that wrote it.
     const running = withRunningToolCalls ? this.runningToolCallIds() : undefined
     const messages = history.data.messages
-    const backgrounded = holdsBackgroundedShellResult(messages)
+    const backgrounded = holdsBackgroundedShellResult(messages) || this.backgroundTerminals.size > 0
     const tree = this.chunkMessageIds || backgrounded ? (await client.request({ type: 'get_entries' })).data : undefined
     const ids: ReplayIds | undefined =
       this.chunkMessageIds && tree !== undefined ? { userEntryId: branchUserEntryMatcher(tree.entries, tree.leafId), mintMessageId: uuidv7 } : undefined
-    const shell = this.replayShell(backgrounded ? (tree?.entries ?? []) : [])
+    const entries = backgrounded ? (tree?.entries ?? []) : []
+    const shell = this.replayShell(entries)
+    let frames: ReplayFrame[]
     if (subagents === undefined) {
-      return replayUpdates(messages, this.cwd, ids, running, shell).map((update) => ({ sessionId: this.sessionId, update }))
+      frames = replayUpdates(messages, this.cwd, ids, running, shell).map((update) => ({ sessionId: this.sessionId, update }))
+    } else {
+      const replay = await subagents(messages)
+      hold(replay.release)
+      frames = replayFrames(messages, this.cwd, replay, ids, running, shell)
     }
-    const replay = await subagents(messages)
-    hold(replay.release)
-    return replayFrames(messages, this.cwd, replay, ids, running, shell)
+    return [...frames, ...this.cutTerminalFrames(frames, entries, shell)]
+  }
+
+  /** A compaction can cut a running terminal's call from the history; it is replayed
+   * from the store after the rest, so the client can still see and cancel it. A
+   * subagent's replay reads its whole stored branch, which no compaction cuts. */
+  private cutTerminalFrames(frames: readonly ReplayFrame[], entries: readonly StoredEntry[], shell: ReplayShell): ReplayFrame[] {
+    const replayed = new Set(
+      frames.flatMap(({ sessionId, update }) => (sessionId === this.sessionId && update.sessionUpdate === 'tool_call' ? [update.toolCallId] : [])),
+    )
+    const cut = new Set([...shell.running].filter((toolCallId) => !replayed.has(toolCallId)))
+    if (cut.size === 0) return []
+    return replayUpdates(storedCalls(entries, cut), this.cwd, undefined, undefined, shell).map((update) => ({ sessionId: this.sessionId, update }))
   }
 
   /** The tool calls of the live turn that have not ended. */
@@ -1221,6 +1245,25 @@ export class SessionConnection {
     if (!record.stored) throw new Error('prompt key record: Pi ran the key command without storing its entry')
   }
 
+  /** True while the process runs; a tracked terminal also holds Pi from an idle teardown. */
+  runsBackgroundTerminal(toolCallId: string): boolean {
+    return this.backgroundTerminals.has(toolCallId)
+  }
+
+  /** Asks the background bash extension to stop a background process, mid-turn
+   * too; its exit entry later ends the terminal. Like the key command, it is
+   * never sent to a Pi that did not list it, which would take it as a prompt. */
+  async killBackgroundTerminal(toolCallId: string): Promise<void> {
+    if (!this.bashKillCommandListed) {
+      throw new Error('background terminal kill: Pi did not list the kill command, so the background bash extension is not loaded')
+    }
+    const message = `${COMMAND_PREFIX}${BASH_KILL_COMMAND}${COMMAND_ARG_SEPARATOR}${JSON.stringify({ toolCallId })}`
+    const ack = await this.whileBusy(() => this.liveClient().request({ type: 'prompt', message }))
+    if (ack.data.disposition !== 'handled') {
+      throw new Error(`background terminal kill: Pi answered the kill command "${ack.data.disposition}"`)
+    }
+  }
+
   /** Marks the key record an appended entry stores. */
   private noteAppendedEntry(entry: Extract<JsonAgentSessionEvent, { type: 'entry_appended' }>['entry']): void {
     if (entry.type !== 'custom' || entry.customType !== PROMPT_KEY_ENTRY_TYPE) return
@@ -1689,6 +1732,22 @@ export class SessionConnection {
     if (this.config === null) throw new Error('session connection used before attach()')
     return this.config
   }
+}
+
+/** The stored calls and results of `toolCallIds`, any branch, in store order, each call alone in its message. */
+function storedCalls(entries: readonly StoredEntry[], toolCallIds: ReadonlySet<string>): ReplayMessage[] {
+  const messages: ReplayMessage[] = []
+  for (const entry of entries) {
+    if (entry.type !== SESSION_ENTRY_TYPE_MESSAGE) continue
+    const message = entry.message
+    if (message.role === 'assistant') {
+      const calls = message.content.filter((block) => block.type === 'toolCall' && toolCallIds.has(block.id))
+      if (calls.length > 0) messages.push({ ...message, content: calls })
+    } else if (message.role === 'toolResult' && toolCallIds.has(message.toolCallId)) {
+      messages.push(message)
+    }
+  }
+  return messages
 }
 
 function isUnnamed(name: string | undefined): boolean {

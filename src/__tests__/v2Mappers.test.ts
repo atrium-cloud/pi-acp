@@ -12,6 +12,7 @@ import {
   sessionInfoUpdate,
   shellProgress,
   terminalChunk,
+  terminalExited,
   terminalSnapshot,
   toolCallEnded,
   toolCallStarted,
@@ -19,31 +20,42 @@ import {
   toolTitle,
   usageUpdate,
 } from '../turn/mappers.js'
-import { toV1PermissionResponse, toV2PermissionRequest, toV2Replay, toV2Update } from '../turn/v2Mappers.js'
+import { toV1PermissionResponse, toV2PermissionRequest, toV2Replay, toV2Updates } from '../turn/v2Mappers.js'
 
 const CWD = '/repo'
 const KNOWN_GUARDS = Object.entries(acpV2.SessionUpdate).filter(([name]) => name !== 'isCustom')
 
-/** Translates and checks the result against the SDK's v2 guards, plus what they
+/** Translates and checks each result against the SDK's v2 guards, plus what they
  * accept but v2 forbids here: a v1 tag, a v1 diff, the Zed terminal keys. */
-function translate(update: SessionUpdate): acpV2.SessionUpdate {
-  const translated = toV2Update(update)
-  expect(KNOWN_GUARDS.some(([, guard]) => guard(translated))).toBe(true)
-  expect(translated.sessionUpdate).not.toBe('tool_call')
-  if (acpV2.SessionUpdate.isAgentMessageChunk(translated) || acpV2.SessionUpdate.isAgentThoughtChunk(translated)) {
-    expect(translated.messageId).not.toBe('')
-  }
-  if (acpV2.SessionUpdate.isToolCallUpdate(translated)) {
-    for (const item of translated.content ?? []) {
-      expect(item).not.toHaveProperty('path')
-      expect(item).not.toHaveProperty('oldText')
+function translateAll(update: SessionUpdate): acpV2.SessionUpdate[] {
+  const translated = toV2Updates(update)
+  for (const frame of translated) {
+    expect(KNOWN_GUARDS.some(([, guard]) => guard(frame))).toBe(true)
+    expect(frame.sessionUpdate).not.toBe('tool_call')
+    if (acpV2.SessionUpdate.isAgentMessageChunk(frame) || acpV2.SessionUpdate.isAgentThoughtChunk(frame)) {
+      expect(frame.messageId).not.toBe('')
     }
-    for (const key of ZED_TERMINAL_META_KEYS) expect(translated._meta ?? {}).not.toHaveProperty(key)
+    if (acpV2.SessionUpdate.isToolCallUpdate(frame)) {
+      for (const item of frame.content ?? []) {
+        expect(item).not.toHaveProperty('path')
+        expect(item).not.toHaveProperty('oldText')
+      }
+      for (const key of ZED_TERMINAL_META_KEYS) expect(frame._meta ?? {}).not.toHaveProperty(key)
+    }
   }
   return translated
 }
 
-describe('toV2Update tool calls', () => {
+function translate(update: SessionUpdate): acpV2.SessionUpdate {
+  const [translated, ...rest] = translateAll(update)
+  expect(rest).toEqual([])
+  if (translated === undefined) throw new Error('the update translated to nothing')
+  return translated
+}
+
+const base64 = (text: string): string => Buffer.from(text, 'utf8').toString('base64')
+
+describe('toV2Updates tool calls', () => {
   it('turns a read tool_call into the tool_call_update that creates it, and keeps its text result', () => {
     const args = { path: '/repo/a.ts' }
     expect(translate(toolCallStarted({ toolCallId: 'r1', toolName: 'read', args }, CWD))).toEqual({
@@ -74,42 +86,53 @@ describe('toV2Update tool calls', () => {
     expect(translate(ended)).toEqual({ sessionUpdate: 'tool_call_update', toolCallId: 'e1', status: 'completed', rawOutput: result })
   })
 
-  it("drops a shell call's terminal item and every Zed terminal key", () => {
-    const started = translate(toolCallStarted({ toolCallId: 's1', toolName: 'bash', args: { command: 'ls' } }, CWD))
-    expect(started).toEqual({
-      sessionUpdate: 'tool_call_update',
-      toolCallId: 's1',
-      title: 'ls',
-      name: 'bash',
-      kind: 'execute',
-      status: 'in_progress',
-      rawInput: { command: 'ls' },
-    })
+  it("announces a shell call's terminal ahead of the tool call, then sends its output and exit as terminal updates", () => {
+    expect(translateAll(toolCallStarted({ toolCallId: 's1', toolName: 'bash', args: { command: 'ls' } }, CWD))).toEqual([
+      { sessionUpdate: 'terminal_update', terminalId: 's1', command: 'ls', cwd: CWD },
+      {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 's1',
+        title: 'ls',
+        name: 'bash',
+        kind: 'execute',
+        status: 'in_progress',
+        rawInput: { command: 'ls' },
+        content: [{ type: 'terminal', terminalId: 's1' }],
+      },
+    ])
 
-    const delta = shellProgress('s1', { content: [{ type: 'text', text: 'a\nb' }] }, 'a')
+    const delta = shellProgress('s1', { content: [{ type: 'text', text: 'a\né' }] }, 'a')
     const replace = shellProgress('s1', { content: [{ type: 'text', text: 'c' }] }, 'a')
-    for (const { update } of [delta, replace]) {
-      if (update === undefined) throw new Error('shellProgress sent nothing')
-      expect(translate(update)).toEqual({ sessionUpdate: 'tool_call_update', toolCallId: 's1' })
-    }
+    expect(delta.update && translateAll(delta.update)).toEqual([{ sessionUpdate: 'terminal_output_chunk', terminalId: 's1', data: base64('\né') }])
+    expect(replace.update && translateAll(replace.update)).toEqual([{ sessionUpdate: 'terminal_update', terminalId: 's1', output: { data: base64('c') } }])
 
     const result = { content: [{ type: 'text', text: 'out\n\nCommand exited with code 2' }] }
-    expect(translate(toolCallEnded({ toolCallId: 's1', toolName: 'bash', result, isError: true, args: {} }))).toEqual({
-      sessionUpdate: 'tool_call_update',
-      toolCallId: 's1',
-      status: 'failed',
-      rawOutput: result,
-    })
+    expect(translateAll(toolCallEnded({ toolCallId: 's1', toolName: 'bash', result, isError: true, args: {} }))).toEqual([
+      { sessionUpdate: 'tool_call_update', toolCallId: 's1', status: 'failed', rawOutput: result },
+      { sessionUpdate: 'terminal_update', terminalId: 's1', output: { data: base64('out') }, exitStatus: { exitCode: 2 }, capabilities: null },
+    ])
+  })
+
+  it('makes a backgrounded terminal cancellable until its exit, keeping the flag on the tool call', () => {
+    const result = { content: [{ type: 'text', text: 'Running in the background as sh-1' }], details: { logPath: '/l', processId: 'sh-1', background: true } }
+    expect(translateAll(toolCallEnded({ toolCallId: 's2', toolName: 'bash', result, isError: false, args: {}, logStreamed: true }))).toEqual([
+      { sessionUpdate: 'tool_call_update', toolCallId: 's2', status: 'completed', rawOutput: result, _meta: { acpStack: { backgrounded: true } } },
+      { sessionUpdate: 'terminal_update', terminalId: 's2', capabilities: { cancel: {} } },
+    ])
+    expect(translateAll(terminalChunk('s2', 'late\n'))).toEqual([{ sessionUpdate: 'terminal_output_chunk', terminalId: 's2', data: base64('late\n') }])
+    expect(translateAll(terminalExited('s2', null))).toEqual([
+      { sessionUpdate: 'terminal_update', terminalId: 's2', exitStatus: {}, capabilities: null },
+    ])
   })
 })
 
-describe('toV2Update session state', () => {
+describe('toV2Updates session state', () => {
   it('requires a messageId on agent chunks', () => {
     const chunk: SessionUpdate = { sessionUpdate: 'agent_thought_chunk', messageId: 'm1', content: { type: 'text', text: 'hm' } }
     expect(translate(chunk)).toEqual(chunk)
     const bare: SessionUpdate = { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hi' } }
     expect(acpV2.SessionUpdate.isAgentMessageChunk(bare as acpV2.SessionUpdate)).toBe(false)
-    expect(() => toV2Update(bare)).toThrow('v2 mapping: agent_message_chunk has no messageId')
+    expect(() => toV2Updates(bare)).toThrow('v2 mapping: agent_message_chunk has no messageId')
   })
 
   it('tags commands and their text input', () => {
@@ -173,7 +196,7 @@ describe('toV2Update session state', () => {
 
   it('throws for a kind with no translation yet', () => {
     const cursor = forkCursorUpdate('e1', { type: 'tool_call', toolCallId: 't1' }, 'after')
-    expect(() => toV2Update(cursor)).toThrow('v2 mapping: no translation for session update "cursor_update"')
+    expect(() => toV2Updates(cursor)).toThrow('v2 mapping: no translation for session update "cursor_update"')
   })
 })
 
@@ -239,7 +262,7 @@ describe('toV2Replay', () => {
           { type: 'text', text: 'Then editing.' },
         ],
       },
-      toV2Update(toolCallStarted({ toolCallId: 't1', toolName: 'read', args: { path: '/repo/a.ts' } }, CWD)),
+      ...toV2Updates(toolCallStarted({ toolCallId: 't1', toolName: 'read', args: { path: '/repo/a.ts' } }, CWD)),
       {
         sessionUpdate: 'tool_call_update',
         toolCallId: 't1',
@@ -255,14 +278,17 @@ describe('toV2Replay', () => {
           { type: 'image', data: 'YmFzZTY0', mimeType: 'image/png' },
         ],
       },
-      toV2Update(toolCallStarted({ toolCallId: 'e1', toolName: 'edit', args: editArgs }, CWD)),
+      ...toV2Updates(toolCallStarted({ toolCallId: 'e1', toolName: 'edit', args: editArgs }, CWD)),
       // The edit's diff has no v2 form, as live.
       { sessionUpdate: 'tool_call_update', toolCallId: 'e1', status: 'completed', rawOutput: { content: [{ type: 'text', text: 'edited' }] } },
     ])
   })
 
-  it("drops a shell log's replayed terminal output, which has no v2 form yet", () => {
-    expect(translateReplay([terminalSnapshot('s1', 'out\n'), terminalChunk('s1', 'more\n')])).toEqual([])
+  it("replays a shell log as the terminal's output snapshot and the chunks after it", () => {
+    expect(translateReplay([terminalSnapshot('s1', 'out\n'), terminalChunk('s1', 'more\n')])).toEqual([
+      { sessionUpdate: 'terminal_update', terminalId: 's1', output: { data: base64('out\n') } },
+      { sessionUpdate: 'terminal_output_chunk', terminalId: 's1', data: base64('more\n') },
+    ])
   })
 
   it('drops cursors and throws for a kind that is no replayed history', () => {
