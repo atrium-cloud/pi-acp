@@ -174,7 +174,23 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
             - A finish goes to exactly one place: a live `wait_subagent`, else the event channel.
             - A wait whose turn was cancelled is dropped, and the finish takes the event channel.
             - One `wait_subagent` runs at a time per main session; the `interval` floor is 30 seconds.
-        - [ ] Persistence: subagent session files in their own directory, replay on `session/load`, announcement on `session/resume`.
+        - [x] Persistence: subagent session files in their own directory, replay on `session/load`, announcement on `session/resume` (v1).
+            - A main session opened again finds its stored subagents in its subagent directory, read once per opening at the first list, message or load.
+                - A stored one lists as idle with its last outcome unknown, and `message_subagent` reopens it from its file under the limit.
+                - The adapter names a subagent's Pi session with its title, manual session titles or not.
+            - `session/load` for a client that advertised `subagents` replays each subagent the session owns.
+                - Its `subagent_update` comes before the `start_subagent` call's completion, then its stored history on its own id.
+                - Its history is the file's active branch in full, without a compaction cut.
+                - The start task is a linked `session_message` pair; a follow-up task is the subagent's incoming view only.
+                - A stored result message is the `session_message` from the subagent to the main session.
+                - An id a tool result names that the session's directory lacks gets no announce and no reference.
+                - After the response, each subagent still live gets a `subagent_update` with its current state.
+            - `session/resume` of a session still live re-sends `subagent_update` for its live subagents after the response.
+            - `session/delete` removes the session's subagent directory after its file.
+            - Accepted limits
+                - A finish taken by `wait_subagent` leaves no stored message, so a load replays no reply for it.
+                - A `start_subagent` call compacted out of the main transcript replays without its subagent.
+                - A launch env that moves Pi's agent directory leaves earlier subagent directories where they were.
         - [ ] v2: `state_update` on each subagent, the `background` list, `replay_complete` per subagent.
         - [ ] Live tier, user docs and the changelog.
     - Verified live against Pi 1.10.0 (2026-12-14), with no model call

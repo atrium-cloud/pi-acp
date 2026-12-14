@@ -22,6 +22,7 @@ import {
   SESSION_FILE_VERSION,
   SESSION_INFO_LOAD_CONCURRENCY,
 } from '../constants.js'
+import type { ReplayMessage } from './replay.js'
 import { uuidv7 } from './uuidv7.js'
 
 // The adapter's view of Pi's session store, mirroring Pi's own session-manager
@@ -517,6 +518,17 @@ export function branchPromptKeys(entries: readonly SessionFileEntry[], leafId: s
     if (typeof key === 'string' && typeof messageId === 'string' && userEntryIds.has(messageId)) keys.set(key, messageId)
   }
   return keys
+}
+
+/** The messages on the branch that ends at the file's last entry, as Pi reads the
+ * file. A compaction cuts nothing here: a replay shows what was said, not what the
+ * model still sees. Throws on a broken parent chain. */
+export function branchMessages(entries: readonly SessionFileEntry[]): ReplayMessage[] {
+  const leafId = entries.filter((entry) => entry.type !== SESSION_ENTRY_TYPE_HEADER).at(-1)?.id
+  if (typeof leafId !== 'string') return []
+  return branchEntries(entries, leafId).flatMap((entry) =>
+    entry.type === SESSION_ENTRY_TYPE_MESSAGE && isMessageWithContent(entry.message) ? [entry.message as ReplayMessage] : [],
+  )
 }
 
 function branchUserEntries(entries: readonly SessionFileEntry[], leafId: string | null): SessionFileEntry[] {

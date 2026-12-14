@@ -9,10 +9,12 @@ import {
   ENV_PI_SESSION_DIR,
   PI_SESSIONS_DIR_NAME,
   PI_SETTINGS_FILE_NAME,
+  SUBAGENT_SESSION_DIR_SEGMENTS,
 } from '../constants.js'
 import type { SessionDirs, SessionFileEntry } from '../session/sessionDirectory.js'
 import {
   branchEntriesBefore,
+  branchMessages,
   branchUserEntryIds,
   branchUserEntryMatcher,
   findSessionFile,
@@ -576,6 +578,39 @@ describe('branchUserEntryIds', () => {
 
   it('returns nothing for an empty tree', () => {
     expect(branchUserEntryIds([], null)).toEqual([])
+  })
+})
+
+describe('branchMessages', () => {
+  it("lists the messages on the branch ending at the file's last entry, compacted ones included", () => {
+    const entries = [
+      header('sub-1', '/workspace/project') as SessionFileEntry,
+      node('u1', null, 'user', 'first'),
+      node('a1', 'u1', 'assistant', 'answer one'),
+      node('u2', 'a1', 'user', 'abandoned'),
+      { type: 'compaction', id: 'c1', parentId: 'a1', timestamp: HEADER_TIME, summary: 'summary', firstKeptEntryId: 'a1', tokensBefore: 1 },
+      node('u3', 'c1', 'user', 'retry'),
+    ]
+
+    expect(branchMessages(entries).map((entry) => entry.role === 'user' && entry.content)).toEqual(['first', false, 'retry'])
+    expect(branchMessages([entries[0] as SessionFileEntry])).toEqual([])
+  })
+})
+
+describe('session/list and subagent sessions', () => {
+  it('never lists a subagent session, filed under <agent dir>/pi-acp/subagents, in any store configuration', async () => {
+    const agentDir = join(root, 'agent')
+    const subagentsRoot = join(agentDir, ...SUBAGENT_SESSION_DIR_SEGMENTS)
+    writeSession(sessionDirForCwd(join(agentDir, PI_SESSIONS_DIR_NAME), PARENT_CWD), 'main-1', [header('main-1', PARENT_CWD)])
+    writeSession(join(subagentsRoot, 'main-1'), 'sub-1', [header('sub-1', PARENT_CWD)])
+    const env = { [ENV_PI_AGENT_DIR]: agentDir }
+    const listed = async (dirs: SessionDirs): Promise<string[]> => (await listSessions({ dirs })).map((info) => info.id)
+
+    expect(await listed(resolveSessionDirs(env, root))).toEqual(['main-1'])
+    // A flat store is read one level deep; the subagent files lie two below the agent dir's.
+    expect(await listed(resolveSessionDirs({ ...env, [ENV_PI_SESSION_DIR]: agentDir }, root))).toEqual([])
+    writeFileSync(join(agentDir, PI_SETTINGS_FILE_NAME), JSON.stringify({ sessionDir: subagentsRoot }))
+    expect(await listed(resolveSessionDirs(env, root))).toEqual([])
   })
 })
 

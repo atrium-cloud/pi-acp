@@ -1,3 +1,5 @@
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import * as acp from '@agentclientprotocol/sdk/unstable'
@@ -11,6 +13,7 @@ import {
   LAUNCH_ENV_METHOD,
   MS_PER_SECOND,
   PERMISSION_OPTION_ALLOW_ONCE,
+  PI_SESSION_ARG,
   PI_SESSION_DIR_ARG,
   PI_SESSION_ID_ARG,
   JSONRPC_INTERNAL_ERROR,
@@ -29,6 +32,7 @@ import { encodeSentinelTitle } from '../permissions/gate.js'
 import type { RpcExtensionUIResponse } from '../pi/types.js'
 import { v1ClientSink } from '../server/clientSink.js'
 import type { CreatePiClient } from '../session/SessionConnection.js'
+import { sessionDirForCwd } from '../session/sessionDirectory.js'
 import { encodeSubagentTitle, type StartParams } from '../subagents/extension.js'
 import {
   type AcpRecord,
@@ -89,10 +93,13 @@ interface ScenarioOptions {
   readonly idleTimeoutMs?: number
   /** Whether the client advertises `subagents`. */
   readonly exposed?: boolean
+  /** A real agent dir, for a test that stores subagent session files. */
+  readonly agentDir?: string
 }
 
 let scenario: Scenario | null = null
 let dialogs = 0
+const tempDirs: string[] = []
 
 beforeEach(() => {
   vi.spyOn(console, 'error').mockImplementation(() => {})
@@ -102,6 +109,7 @@ afterEach(async () => {
   vi.useRealTimers()
   await scenario?.fixture.close()
   scenario = null
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
   vi.restoreAllMocks()
 })
 
@@ -131,7 +139,7 @@ async function startScenario(options: ScenarioOptions = {}): Promise<Scenario> {
     createPiClient,
     ...(options.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: options.idleTimeoutMs }),
     subagents: {
-      subagentRuntime: { extensionPath: EXTENSION_PATH, agentDir: AGENT_DIR },
+      subagentRuntime: { extensionPath: EXTENSION_PATH, agentDir: options.agentDir ?? AGENT_DIR },
       subagents: options.subagents,
       subagentLimit: options.subagentLimit,
     },
@@ -972,6 +980,216 @@ describe('a client that does not advertise subagents', () => {
 
     await expect(response).resolves.toEqual({ stopReason: 'cancelled' })
     expect(commandTypes(subagent)).not.toContain('abort')
+  })
+})
+
+describe('stored subagents', () => {
+  const STORED_ID = 'sub-stored'
+  const GHOST_ID = 'sub-ghost'
+  const FILE_TIMESTAMP = '2026-12-01T00-00-00-000Z'
+  const ENTRY_TIME = '2026-12-01T00:00:00.000Z'
+  const DELEGATE = 'Delegate the call site search'
+  const RESULT_TEXT = 'The subagent found two call sites'
+  /** A subagent's file as Pi writes it: its task, its reply and its name. */
+  const SUBAGENT_ENTRIES = [
+    { type: 'message', id: 'e1', parentId: null, timestamp: ENTRY_TIME, message: { role: 'user', content: TASK, timestamp: 1 } },
+    { type: 'message', id: 'e2', parentId: 'e1', timestamp: ENTRY_TIME, message: { role: 'assistant', content: [{ type: 'text', text: FINAL_TEXT }], stopReason: 'stop', timestamp: 2 } },
+    { type: 'session_info', id: 'e3', parentId: 'e2', timestamp: ENTRY_TIME, name: TITLE },
+  ]
+
+  function tempAgentDir(): string {
+    const dir = mkdtempSync(join(tmpdir(), 'pi-acp-subagents-'))
+    tempDirs.push(dir)
+    return dir
+  }
+
+  function writeSessionFile(dir: string, id: string, entries: readonly unknown[] = []): string {
+    mkdirSync(dir, { recursive: true })
+    const path = join(dir, `${FILE_TIMESTAMP}_${id}.jsonl`)
+    const header = { type: 'session', version: 3, id, timestamp: ENTRY_TIME, cwd: CWD }
+    writeFileSync(path, [header, ...entries].map((entry) => JSON.stringify(entry)).join('\n') + '\n')
+    return path
+  }
+
+  function subagentDirOf(agentDir: string): string {
+    return join(agentDir, ...SUBAGENT_SESSION_DIR_SEGMENTS, TEST_SESSION_ID)
+  }
+
+  /** `get_messages` of a main session that started `subagentId`, listed it and a ghost id, and took its result. */
+  function mainHistory(subagentId: string): unknown[] {
+    const startResult = (toolCallId: string, id: string) => ({
+      role: 'toolResult',
+      toolCallId,
+      toolName: SUBAGENT_TOOL_START,
+      content: [{ type: 'text', text: STARTED_TEXT }],
+      details: { subagentId: id, title: TITLE },
+      isError: false,
+    })
+    const listed = [subagentId, GHOST_ID].map((id) => ({ subagentId: id, title: TITLE, state: 'idle', outcome: 'end_turn' }))
+    return [
+      { role: 'user', content: DELEGATE },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'toolCall', id: 'tc-1', name: SUBAGENT_TOOL_START, arguments: { task: TASK, title: TITLE } },
+          { type: 'toolCall', id: 'tc-2', name: SUBAGENT_TOOL_START, arguments: { task: TASK, title: TITLE } },
+        ],
+      },
+      startResult('tc-1', subagentId),
+      startResult('tc-2', GHOST_ID),
+      { role: 'custom', customType: SUBAGENT_RESULT_MESSAGE_TYPE, content: 'ended', display: true, details: finishOf(subagentId, FINAL_TEXT) },
+      { role: 'assistant', content: [{ type: 'toolCall', id: 'tc-l', name: SUBAGENT_TOOL_LIST, arguments: {} }] },
+      { role: 'toolResult', toolCallId: 'tc-l', toolName: SUBAGENT_TOOL_LIST, content: [{ type: 'text', text: 'listed' }], details: { subagents: listed }, isError: false },
+      { role: 'assistant', content: [{ type: 'text', text: RESULT_TEXT }] },
+    ]
+  }
+
+  /** A main session whose subagent `sub-1` ran to its end and is still live, its file written. */
+  async function finishedSubagent(exposed: boolean): Promise<Scenario> {
+    const agentDir = tempAgentDir()
+    const sessionFile = writeSessionFile(subagentDirOf(agentDir), 'sub-1', SUBAGENT_ENTRIES)
+    const started = await startScenario({ exposed, agentDir, mainSpec: { messages: mainHistory('sub-1') }, subagentSpec: { state: { sessionId: 'sub-1', thinkingLevel: TEST_THINKING_LEVEL, sessionFile } } })
+    announceStarts(started.main, ['tc-1'])
+    await start(started.main, 'tc-1')
+    runTurn(await promptSent(started.subagents[0]), FINAL_TEXT)
+    await finished(started.subagents[0] as FakePiClient)
+    await started.fixture.flushAnnouncements()
+    started.fixture.clearTranscript()
+    return started
+  }
+
+  function load(fixture: AcpTestFixture): Promise<unknown> {
+    return fixture.client.request(acp.methods.agent.session.load, { sessionId: TEST_SESSION_ID, cwd: CWD, mcpServers: [] })
+  }
+
+  it("are replayed on session/load: announced before their start ends, with their history on their own id, then their current state", async () => {
+    const { fixture } = await finishedSubagent(true)
+
+    await load(fixture)
+    const replayed = fixture.transcript(MESSAGE_IDS)
+    await fixture.flushAnnouncements()
+
+    const startEnd = (toolCallId: string, references: unknown[]) =>
+      frame(TEST_SESSION_ID, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId,
+        status: 'completed',
+        rawOutput: { content: [{ type: 'text', text: STARTED_TEXT }], details: { subagentId: toolCallId === 'tc-1' ? 'sub-1' : GHOST_ID, title: TITLE } },
+        content: [{ type: 'content', content: { type: 'text', text: STARTED_TEXT } }, ...references],
+      })
+    expect(replayed).toEqual([
+      frame(TEST_SESSION_ID, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: DELEGATE } }),
+      frame(TEST_SESSION_ID, expect.objectContaining({ sessionUpdate: 'tool_call', toolCallId: 'tc-1' })),
+      frame(TEST_SESSION_ID, expect.objectContaining({ sessionUpdate: 'tool_call', toolCallId: 'tc-2' })),
+      frame(TEST_SESSION_ID, { sessionUpdate: 'subagent_update', sessionId: 'sub-1', title: TITLE }),
+      frame(TEST_SESSION_ID, { sessionUpdate: 'session_message', messageId: 'messageId', senderSessionId: TEST_SESSION_ID, recipientSessionId: 'sub-1', recipientMessageId: 'recipientMessageId', content: [{ type: 'text', text: TASK }] }),
+      frame('sub-1', { sessionUpdate: 'session_message', messageId: 'messageId', senderSessionId: TEST_SESSION_ID, recipientSessionId: 'sub-1', senderMessageId: 'senderMessageId', content: [{ type: 'text', text: TASK }] }),
+      frame('sub-1', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: FINAL_TEXT } }),
+      startEnd('tc-1', [{ type: 'session', sessionId: 'sub-1' }]),
+      // The ghost id names no session in this main session's directory.
+      startEnd('tc-2', []),
+      frame(TEST_SESSION_ID, { sessionUpdate: 'session_message', messageId: 'messageId', senderSessionId: 'sub-1', recipientSessionId: TEST_SESSION_ID, content: [{ type: 'text', text: FINAL_TEXT }] }),
+      frame(TEST_SESSION_ID, expect.objectContaining({ sessionUpdate: 'tool_call', toolCallId: 'tc-l' })),
+      frame(TEST_SESSION_ID, expect.objectContaining({ toolCallId: 'tc-l', content: [{ type: 'content', content: { type: 'text', text: 'listed' } }, { type: 'session', sessionId: 'sub-1' }] })),
+      frame(TEST_SESSION_ID, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: RESULT_TEXT } }),
+    ])
+    // The start task's two views name each other.
+    const [outgoing, incoming] = updatesOf(fixture).flatMap(({ update }) => (update.sessionUpdate === 'session_message' ? [update] : []))
+    expect(outgoing?.recipientMessageId).toBe(incoming?.messageId)
+    expect(incoming?.senderMessageId).toBe(outgoing?.messageId)
+    expect(fixture.transcript().slice(replayed.length)).toEqual([
+      frame(TEST_SESSION_ID, expect.objectContaining({ sessionUpdate: 'available_commands_update' })),
+      frame(TEST_SESSION_ID, { sessionUpdate: 'subagent_update', sessionId: 'sub-1', title: TITLE, state: { state: 'idle', stopReason: 'end_turn' }, capabilities: { cancel: null } }),
+    ])
+  })
+
+  it('leave the load replay of a client without the subagents capability as it was', async () => {
+    const { fixture } = await finishedSubagent(false)
+
+    await load(fixture)
+    await fixture.flushAnnouncements()
+
+    expect(updatesOf(fixture).map(({ sessionId, update }) => [sessionId, update.sessionUpdate])).toEqual([
+      [TEST_SESSION_ID, 'user_message_chunk'],
+      [TEST_SESSION_ID, 'tool_call'],
+      [TEST_SESSION_ID, 'tool_call'],
+      [TEST_SESSION_ID, 'tool_call_update'],
+      [TEST_SESSION_ID, 'tool_call_update'],
+      [TEST_SESSION_ID, 'tool_call'],
+      [TEST_SESSION_ID, 'tool_call_update'],
+      [TEST_SESSION_ID, 'agent_message_chunk'],
+      [TEST_SESSION_ID, 'available_commands_update'],
+    ])
+    expect(JSON.stringify(fixture.transcript())).not.toContain('"type":"session"')
+  })
+
+  it('are replayed from their file alone, listed, and relaunched by message_subagent after their main session was closed and resumed', async () => {
+    const agentDir = tempAgentDir()
+    const storedFile = writeSessionFile(subagentDirOf(agentDir), STORED_ID, SUBAGENT_ENTRIES)
+    const { fixture, main, subagents } = await startScenario({
+      exposed: true,
+      agentDir,
+      mainSpec: { messages: mainHistory(STORED_ID) },
+      subagentSpec: { sessionIdFromSessionFile: true },
+    })
+    writeSessionFile(sessionDirForCwd(fixture.sessionRoot, CWD), TEST_SESSION_ID)
+    await fixture.client.request(acp.methods.agent.session.close, { sessionId: TEST_SESSION_ID })
+    await fixture.client.request(acp.methods.agent.session.resume, { sessionId: TEST_SESSION_ID, cwd: CWD, mcpServers: [] })
+    await fixture.flushAnnouncements()
+    fixture.clearTranscript()
+
+    await load(fixture)
+    await fixture.flushAnnouncements()
+    // Announced as history only: a stored subagent has no current state to report.
+    expect(stateUpdates(fixture)).toEqual([{ sessionUpdate: 'subagent_update', sessionId: STORED_ID, title: TITLE }])
+    expect(updatesOf(fixture).filter(({ sessionId }) => sessionId === STORED_ID).map(({ update }) => update.sessionUpdate)).toEqual([
+      'session_message',
+      'agent_message_chunk',
+    ])
+    expect(subagents).toHaveLength(0)
+    fixture.clearTranscript()
+    announceStarts(main, [])
+    announce(main, 'tc-l', SUBAGENT_TOOL_LIST)
+
+    expect(valueOf(await dialog(main, encodeSubagentTitle({ operation: 'list', toolCallId: 'tc-l' })))).toEqual({
+      text: `- "${TITLE}" (id ${STORED_ID}): idle, how its last turn ended is unknown`,
+      details: { subagents: [{ subagentId: STORED_ID, title: TITLE, state: 'idle', outcome: null }] },
+    })
+
+    announce(main, 'tc-m', SUBAGENT_TOOL_MESSAGE)
+    expect(valueOf(await message(main, 'tc-m', STORED_ID))).toMatchObject({ details: { subagentId: STORED_ID, delivery: 'prompted' } })
+    const relaunched = await promptSent(subagents[0])
+    expect(relaunched.spawns.map((spawn) => spawn.args)).toEqual([[PI_SESSION_DIR_ARG, subagentDirOf(agentDir), PI_SESSION_ARG, storedFile]])
+    expect(prompts(relaunched)).toEqual([FOLLOW_UP])
+    expect(commandTypes(relaunched).filter((type) => type === 'set_model' || type === 'set_thinking_level')).toEqual([])
+    const frames = updatesOf(fixture).filter(({ sessionId, update }) => sessionId === STORED_ID || JSON.stringify(update).includes(STORED_ID))
+    expect(frames[0]).toEqual({ sessionId: TEST_SESSION_ID, update: { sessionUpdate: 'subagent_update', sessionId: STORED_ID, title: TITLE, state: RUNNING, capabilities: { cancel: {} } } })
+  })
+
+  it('re-announces live subagents with their current state on session/resume of a live session', async () => {
+    const { fixture, main, subagents } = await startScenario({ exposed: true })
+    announceStarts(main, ['tc-1'])
+    await start(main, 'tc-1')
+    await promptSent(subagents[0])
+    await fixture.flushAnnouncements()
+    fixture.clearTranscript()
+
+    await fixture.client.request(acp.methods.agent.session.resume, { sessionId: TEST_SESSION_ID, cwd: CWD, mcpServers: [] })
+    await fixture.flushAnnouncements()
+
+    expect(stateUpdates(fixture)).toEqual([{ sessionUpdate: 'subagent_update', sessionId: 'sub-1', title: TITLE, state: RUNNING, capabilities: { cancel: {} } }])
+  })
+
+  it('are removed with their main session by session/delete', async () => {
+    const agentDir = tempAgentDir()
+    writeSessionFile(subagentDirOf(agentDir), STORED_ID, SUBAGENT_ENTRIES)
+    const { fixture } = await startScenario({ agentDir })
+    writeSessionFile(sessionDirForCwd(fixture.sessionRoot, CWD), TEST_SESSION_ID)
+
+    await fixture.client.request(acp.methods.agent.session.delete, { sessionId: TEST_SESSION_ID })
+
+    expect(existsSync(subagentDirOf(agentDir))).toBe(false)
+    expect(existsSync(join(agentDir, ...SUBAGENT_SESSION_DIR_SEGMENTS))).toBe(true)
   })
 })
 

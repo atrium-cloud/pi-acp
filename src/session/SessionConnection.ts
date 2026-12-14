@@ -61,7 +61,7 @@ import type { FlattenedPrompt } from '../turn/promptContent.js'
 import { type CursorEntity, cursorEntityOf, cursorIdForEntry, forkCursorUpdate } from '../turn/cursors.js'
 import { type AnnouncedToolCall, type TurnEventSink, TurnHandler } from '../turn/TurnHandler.js'
 import { type BuiltinCommand, BuiltinCommandRun, formatSessionInfo, parseBuiltinCommand } from './builtinCommands.js'
-import { type ReplayIds, replayUpdates } from './replay.js'
+import { type ReplayIds, type ReplayMessage, replayFrames, replayUpdates, type SubagentReplay } from './replay.js'
 import { branchPromptKeys, branchUserEntryIds, branchUserEntryMatcher, type UnsettledTurn } from './sessionDirectory.js'
 import { SteerLedger } from './steerLedger.js'
 import { deriveTitle } from './title.js'
@@ -243,6 +243,7 @@ export class SessionConnection {
   private readonly selfStartedTurnListeners = new Set<(outcome: Promise<PromptOutcome>) => void>()
   private readonly onSelfStartedTurn: SelfStartedTurnHook | undefined
   private readonly subagentHost: SubagentHost | undefined
+  private readonly adapterTitled: boolean
   /** Tool names the client allowed always. */
   private readonly grantedTools = new Set<string>()
   /** Set once the subprocess dies; a later request answers with this cause. */
@@ -297,6 +298,9 @@ export class SessionConnection {
     relaunch: Relaunch
     onSelfStartedTurn?: SelfStartedTurnHook | undefined
     subagentHost?: SubagentHost | undefined
+    /** A subagent's session: the adapter names it whatever the client's setting,
+     * since its stored name is how the subagent is found again by title. */
+    adapterTitled?: boolean | undefined
   }) {
     this.sink = init.sink
     this.cwd = init.cwd
@@ -309,6 +313,7 @@ export class SessionConnection {
     this.relaunch = init.relaunch
     this.onSelfStartedTurn = init.onSelfStartedTurn
     this.subagentHost = init.subagentHost
+    this.adapterTitled = init.adapterTitled === true
   }
 
   attach(launched: LaunchedPi): void {
@@ -350,6 +355,11 @@ export class SessionConnection {
 
   get clientSink(): ClientSink {
     return this.sink
+  }
+
+  /** Pi's own file for the session, undefined when Pi persists nothing. */
+  get sessionFilePath(): string | undefined {
+    return this.sessionFile
   }
 
   /** The current model, undefined until Pi resolves one. */
@@ -437,14 +447,18 @@ export class SessionConnection {
   /** Replays the stored transcript for `session/load`. ACP puts the history
    * before the response, so unlike `emit` these are awaited in order rather than
    * fired and forgotten, and a failure fails the load. */
-  async replayHistory(): Promise<void> {
+  async replayHistory(subagents?: (messages: readonly ReplayMessage[]) => Promise<SubagentReplay>): Promise<void> {
     await this.whileBusy(async () => {
-      const updates = await this.readHistory(false)
+      const { messages, ids } = await this.readHistory(false)
+      const frames =
+        subagents === undefined
+          ? replayUpdates(messages, this.cwd, ids).map((update) => ({ sessionId: this.sessionId, update }))
+          : replayFrames(messages, this.cwd, await subagents(messages), ids)
       // The replay rebuilds what the client holds, so its anchors start over.
       this.lastEntity = undefined
-      for (const update of updates) {
-        this.track(update)
-        await this.sink.update(this.sessionId, update)
+      for (const { sessionId, update } of frames) {
+        if (sessionId === this.sessionId) this.track(update)
+        await this.sink.update(sessionId, update)
       }
     })
   }
@@ -453,16 +467,21 @@ export class SessionConnection {
    * that sends them itself, with the tool calls still running, whose ends the
    * live turn reports. Wakes a dormant session. */
   async historyUpdates(): Promise<SessionUpdate[]> {
-    return await this.whileBusy(() => this.readHistory(true))
+    return await this.whileBusy(async () => {
+      const { messages, ids, running } = await this.readHistory(true)
+      return replayUpdates(messages, this.cwd, ids, running)
+    })
   }
 
-  private async readHistory(withRunningToolCalls: boolean): Promise<SessionUpdate[]> {
+  private async readHistory(
+    withRunningToolCalls: boolean,
+  ): Promise<{ messages: readonly ReplayMessage[]; ids: ReplayIds | undefined; running: ReadonlySet<string> | undefined }> {
     const client = await this.awakeClient()
     const history = await client.request({ type: 'get_messages' })
     // Taken as the history lands: Pi answers after the events that wrote it.
     const running = withRunningToolCalls && this.activeTurn instanceof TurnHandler ? this.activeTurn.runningToolCallIds() : undefined
     const ids = this.chunkMessageIds ? await this.replayIds(client) : undefined
-    return replayUpdates(history.data.messages, this.cwd, ids, running)
+    return { messages: history.data.messages, ids, running }
   }
 
   private async replayIds(client: PiClientLike): Promise<ReplayIds> {
@@ -1097,7 +1116,7 @@ export class SessionConnection {
    * Fire-and-forget: the resulting `session_info_changed` drives the update.
    * Manual session titles leave the naming to the client. */
   private async maybeSetTitle(client: PiClientLike, firstText: string): Promise<void> {
-    if (!this.needsTitle || this.launchEnvironment().manualSessionTitles) return
+    if (!this.needsTitle || (this.launchEnvironment().manualSessionTitles && !this.adapterTitled)) return
     const title = deriveTitle(firstText)
     if (title === '') return
     this.needsTitle = false

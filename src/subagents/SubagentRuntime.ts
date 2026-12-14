@@ -1,4 +1,5 @@
-import { join } from 'node:path'
+import { rm } from 'node:fs/promises'
+import { basename, dirname, join } from 'node:path'
 
 import type { ContentBlock, SessionConfigOption, SessionUpdate, StopReason, Usage } from '@agentclientprotocol/sdk/unstable'
 
@@ -38,8 +39,9 @@ import type {
   SubagentDialogRequest,
   SubagentHost,
 } from '../session/SessionConnection.js'
-import { resolveAgentDir } from '../session/sessionDirectory.js'
-import { establishSession, type SessionSetupDeps, type SessionSetupRequest } from '../session/sessionSetup.js'
+import { type OwnedSubagent, type ReplayMessage, startedSubagentIds, type SubagentReplay } from '../session/replay.js'
+import { branchMessages, listSessions, readSessionEntries, resolveAgentDir } from '../session/sessionDirectory.js'
+import { type EstablishedSession, establishSession, type SessionSetupDeps, type SessionSetupRequest } from '../session/sessionSetup.js'
 import { uuidv7 } from '../session/uuidv7.js'
 import {
   type MessageParams,
@@ -59,6 +61,7 @@ const NO_TOKENS = 0
 const NO_SUBAGENTS_TEXT = 'This session has no subagents.'
 const NOTHING_RUNNING_TEXT = 'No subagent of this session is running, and no result is waiting.'
 const NO_ACTIVITY_TEXT = 'no output yet'
+const UNKNOWN_OUTCOME_TEXT = 'idle, how its last turn ended is unknown'
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -94,10 +97,11 @@ export interface SubagentFinish {
   readonly usage: PiUsage | null
 }
 
-/** A subagent as `list_subagents` reports it. */
+/** A subagent as `list_subagents` reports it. A stored one this adapter has not
+ * run has a null outcome: how its last turn ended is unknown. */
 export type SubagentListing =
   | { readonly subagentId: string; readonly title: string; readonly state: 'running' }
-  | { readonly subagentId: string; readonly title: string; readonly state: 'idle'; readonly outcome: SubagentFinish['outcome'] }
+  | { readonly subagentId: string; readonly title: string; readonly state: 'idle'; readonly outcome: SubagentFinish['outcome'] | null }
 
 /** A running subagent in a `wait_subagent` progress snapshot. */
 export interface SubagentProgress {
@@ -184,6 +188,19 @@ interface MainSession {
   unreportedTimer: NodeJS.Timeout | undefined
   /** Resolved once the session has no subagent work left. */
   readonly idleWaiters: Set<() => void>
+  /** Its directory's subagent sessions no live subagent stands for, read on first
+   * need; one leaves it when it is relaunched. */
+  stored: Promise<Map<string, StoredSubagent>> | undefined
+  /** Relaunches in flight by subagent id, so one file never gets two Pis; each never rejects. */
+  readonly relaunching: Map<string, Promise<MessageAnswer>>
+}
+
+/** A subagent session file in a main session's directory, idle, its last outcome unknown. */
+interface StoredSubagent {
+  readonly id: string
+  /** Pi's name for the session, undefined when it has none. */
+  readonly name: string | undefined
+  readonly path: string
 }
 
 interface Subagent {
@@ -201,6 +218,8 @@ interface Subagent {
   running: boolean
   /** How its last turn ended; undefined until one has. */
   lastOutcome: SubagentFinish['outcome'] | undefined
+  /** The idle state its last turn ended in, as the client was told. */
+  lastIdleState: SubagentState | undefined
   /** The last steer sent to it; the next one goes after it. */
   lastSteer: Promise<unknown>
 }
@@ -208,6 +227,7 @@ interface Subagent {
 type TurnEnding = { readonly stopReason: StopReason; readonly usage: Usage | undefined } | { readonly error: unknown }
 
 type SubagentPatch = Omit<Extract<SessionUpdate, { sessionUpdate: 'subagent_update' }>, 'sessionUpdate' | 'sessionId'>
+type SubagentState = NonNullable<SubagentPatch['state']>
 
 // ── Recording sink ────────────────────────────────────────────────────────────
 
@@ -305,10 +325,10 @@ export class SubagentRuntime implements SubagentHost {
         }
       case SUBAGENT_OPERATION_MESSAGE:
         if (!this.accepts(main, sentinel.toolCallId, SUBAGENT_TOOL_MESSAGE)) return cancelled(request.id)
-        return answered(request.id, await this.message(main, sentinel.params))
+        return answered(request.id, await this.message(main, sentinel.toolCallId, sentinel.params))
       case SUBAGENT_OPERATION_LIST:
         if (!this.accepts(main, sentinel.toolCallId, SUBAGENT_TOOL_LIST)) return cancelled(request.id)
-        return answered(request.id, list(main))
+        return answered(request.id, list(main, await this.storedSubagents(main)))
       case SUBAGENT_OPERATION_WAIT:
         if (!this.accepts(main, sentinel.toolCallId, SUBAGENT_TOOL_WAIT)) return cancelled(request.id)
         return await this.wait(main, request.id, sentinel.toolCallId, sentinel.params)
@@ -402,6 +422,74 @@ export class SubagentRuntime implements SubagentHost {
     await Promise.all([...this.closing])
   }
 
+  // ── Persistence ─────────────────────────────────────────────────────────────
+
+  /** What a `session/load` replay of a main session may name: each subagent a
+   * `start_subagent` result in `messages` names that the session owns, live or
+   * stored in its directory, with the history its session file holds. */
+  async replaySubagents(connection: SessionConnection, messages: readonly ReplayMessage[]): Promise<SubagentReplay> {
+    const main = this.mainOf(connection)
+    const stored = await this.storedSubagents(main)
+    const owned = new Map<string, OwnedSubagent>()
+    for (const subagentId of startedSubagentIds(messages)) {
+      if (owned.has(subagentId)) continue
+      const live = [...main.subagents].find((subagent) => subagent.id === subagentId)
+      const source = live === undefined ? stored.get(subagentId) : { name: live.shownTitle, path: live.connection.sessionFilePath }
+      if (source !== undefined) owned.set(subagentId, { title: source.name, messages: await storedHistory(subagentId, source.path) })
+    }
+    return { sessionId: connection.id, owned, mintMessageId: uuidv7, chunkMessageIds: connection.chunkMessageIds }
+  }
+
+  /** Each live subagent's title and current state, once the `session/load` or
+   * `session/resume` response is out: the client may have dropped what it held. */
+  announceCurrent(connection: SessionConnection): void {
+    setTimeout(() => {
+      const main = this.mains.get(connection)
+      if (main === undefined) return
+      for (const subagent of main.subagents) {
+        if (subagent.announced) this.report(subagent, { title: subagent.shownTitle, ...currentState(subagent) })
+      }
+    }, 0)
+  }
+
+  /** `session/delete` of a main session: its subagent sessions go with it. They
+   * stopped with it, and their Pis are let exit first so none writes afterwards. */
+  async deleteStored(sessionId: string): Promise<void> {
+    await Promise.all([...this.closing])
+    await rm(this.subagentDir(sessionId, this.options.launchEnvironment()), { recursive: true, force: true })
+  }
+
+  /** Read once per main session, off `start_subagent`'s path. A failed read logs
+   * and leaves the session with no stored subagents. */
+  private storedSubagents(main: MainSession): Promise<Map<string, StoredSubagent>> {
+    main.stored ??= this.readStored(main).catch((error: unknown) => {
+      console.error(subagentLogLine(main.connection.id, `reading the stored subagent sessions failed: ${asMessage(error)}`))
+      return new Map<string, StoredSubagent>()
+    })
+    return main.stored
+  }
+
+  private async readStored(main: MainSession): Promise<Map<string, StoredSubagent>> {
+    const dir = this.subagentDir(main.connection.id, this.options.launchEnvironment())
+    const sessions = await listSessions({ dirs: { mode: 'flat', dir } })
+    const live = new Set([...main.subagents].map((subagent) => subagent.id))
+    const stored = new Map<string, StoredSubagent>()
+    // Listed by last activity, newest first; kept least recent first.
+    for (const info of sessions.reverse()) {
+      if (!live.has(info.id)) stored.set(info.id, { id: info.id, name: info.name, path: info.path })
+    }
+    return stored
+  }
+
+  /** Where a main session's subagents are filed: under the launch env's agent dir,
+   * then the main session's id, which must stay one path segment. */
+  private subagentDir(sessionId: string, environment: LaunchEnvironment): string {
+    const root = join(agentDirOf(this.options.agentDir, environment), ...SUBAGENT_SESSION_DIR_SEGMENTS)
+    const dir = join(root, sessionId)
+    if (dirname(dir) !== root || basename(dir) !== sessionId) throw new Error(`session id "${sessionId}" names no subagent directory`)
+    return dir
+  }
+
   private mainOf(connection: SessionConnection): MainSession {
     let main = this.mains.get(connection)
     if (main === undefined) {
@@ -420,6 +508,8 @@ export class SubagentRuntime implements SubagentHost {
         unreported: 0,
         unreportedTimer: undefined,
         idleWaiters: new Set(),
+        stored: undefined,
+        relaunching: new Map(),
       }
       this.mains.set(connection, main)
     }
@@ -561,23 +651,9 @@ export class SubagentRuntime implements SubagentHost {
     readonly inherited: { readonly model: string | undefined; readonly level: string | undefined }
   }): Promise<StartAnswer> {
     const { main, start, toolCallId, params } = request
-    const sessionId = main.connection.id
     const recorder = new SubagentRecorder()
-    // The sink exists before the subagent does, and forwards nothing until it is announced.
     const holder: { subagent: Subagent | undefined } = { subagent: undefined }
-    const sessionDir = join(agentDirOf(this.options.agentDir, request.environment), ...SUBAGENT_SESSION_DIR_SEGMENTS, sessionId)
-    const deps: SessionSetupDeps = {
-      ...this.options.setupDeps(this.subagentSink(recorder, main, holder)),
-      clientSupportsNotices: false,
-      clientSupportsCursors: false,
-      clientSupportsSubagents: false,
-      // The recorder tells a turn's assistant messages apart by these ids.
-      chunkMessageIds: true,
-      onSelfStartedTurn: undefined,
-      subagentHost: undefined,
-      subagentExtensionPath: undefined,
-      subagentSessionDir: sessionDir,
-    }
+    const deps = this.subagentDeps(main, recorder, holder, request.environment)
     const established = await establishSession({ cwd: main.connection.cwd, mcpServers: request.setup.mcpServers }, deps)
     const connection = established.connection
     let refused: string | undefined
@@ -595,49 +671,99 @@ export class SubagentRuntime implements SubagentHost {
       await this.closeConnection(connection)
       return refusal(SUBAGENT_TOOL_START, 'the start was cancelled')
     }
+    const subagent = this.adopt(main, established, params.title, recorder, holder)
+    // Announces it before the answer reaches Pi, whose tool call end then names it.
+    this.run(subagent, params.task)
+    return { subagentId: subagent.id, title: subagent.title }
+  }
+
+  /** A subagent's session deps: its own sink, and every launch filed in the main
+   * session's directory without the subagent extension. */
+  private subagentDeps(
+    main: MainSession,
+    recorder: SubagentRecorder,
+    holder: { readonly subagent: Subagent | undefined },
+    environment: LaunchEnvironment,
+  ): SessionSetupDeps {
+    return {
+      // The sink exists before the subagent does, and forwards nothing until it is announced.
+      ...this.options.setupDeps(this.subagentSink(recorder, main, holder)),
+      clientSupportsNotices: false,
+      clientSupportsCursors: false,
+      clientSupportsSubagents: false,
+      // The recorder tells a turn's assistant messages apart by these ids.
+      chunkMessageIds: true,
+      onSelfStartedTurn: undefined,
+      subagentHost: undefined,
+      subagentExtensionPath: undefined,
+      subagentSessionDir: this.subagentDir(main.connection.id, environment),
+    }
+  }
+
+  private adopt(
+    main: MainSession,
+    established: EstablishedSession,
+    title: string,
+    recorder: SubagentRecorder,
+    holder: { subagent: Subagent | undefined },
+  ): Subagent {
     const subagent: Subagent = {
       id: established.sessionId,
-      title: params.title,
+      title,
       main,
-      connection,
+      connection: established.connection,
       recorder,
-      shownTitle: params.title,
+      shownTitle: title,
       announced: false,
       pendingPermissions: 0,
       running: false,
       lastOutcome: undefined,
+      lastIdleState: undefined,
       lastSteer: Promise.resolve(),
     }
     holder.subagent = subagent
     main.subagents.add(subagent)
     this.live.add(subagent)
-    if (this.options.idleTimeoutMs !== undefined) connection.enableIdleTeardown(this.options.idleTimeoutMs)
-    // Announces it before the answer reaches Pi, whose tool call end then names it.
-    this.run(subagent, params.task)
-    return { subagentId: subagent.id, title: subagent.title }
+    if (this.options.idleTimeoutMs !== undefined) established.connection.enableIdleTeardown(this.options.idleTimeoutMs)
+    return subagent
   }
 
   // ── Message ─────────────────────────────────────────────────────────────────
 
   /** An idle subagent runs the message as its next prompt, under the limit like a
    * start; a running one gets it steered into its turn. */
-  private async message(main: MainSession, params: MessageParams): Promise<MessageAnswer> {
+  private async message(main: MainSession, toolCallId: string, params: MessageParams): Promise<MessageAnswer> {
+    const stored = await this.storedSubagents(main)
+    const relaunching = main.relaunching.get(params.subagentId)
+    if (relaunching !== undefined) {
+      await relaunching
+      return await this.message(main, toolCallId, params)
+    }
     const subagents = [...main.subagents]
     const subagent = subagents.find((candidate) => candidate.id === params.subagentId)
     if (subagent === undefined) {
-      const known = listOf(subagents.map((candidate) => candidate.id))
-      return refusal(SUBAGENT_TOOL_MESSAGE, `no subagent "${params.subagentId}" in this session; known subagents: ${known}`)
+      const storedSubagent = stored.get(params.subagentId)
+      if (storedSubagent === undefined) {
+        const known = listOf([...subagents.map((candidate) => candidate.id), ...stored.keys()])
+        return refusal(SUBAGENT_TOOL_MESSAGE, `no subagent "${params.subagentId}" in this session; known subagents: ${known}`)
+      }
+      const working = limitReached(main, this.options.launchEnvironment())
+      if (working !== undefined) return refusal(SUBAGENT_TOOL_MESSAGE, limitReason(working, 'message this one'))
+      const relaunch = this.relaunch(main, stored, storedSubagent, toolCallId, params.message)
+      main.relaunching.set(params.subagentId, relaunch)
+      try {
+        return await relaunch
+      } finally {
+        main.relaunching.delete(params.subagentId)
+      }
     }
-    const named = `subagent "${subagent.title}" (id ${subagent.id})`
     if (!subagent.running) {
       const working = limitReached(main, this.options.launchEnvironment())
       if (working !== undefined) return refusal(SUBAGENT_TOOL_MESSAGE, limitReason(working, 'message this one'))
       this.run(subagent, params.message)
-      return {
-        text: `Sent the message to ${named}. Its reply arrives as a message when it finishes.`,
-        details: { subagentId: subagent.id, title: subagent.title, delivery: 'prompted' },
-      }
+      return prompted(subagent)
     }
+    const named = `subagent "${subagent.title}" (id ${subagent.id})`
     try {
       await this.steer(subagent, params.message)
     } catch (error) {
@@ -648,6 +774,49 @@ export class SubagentRuntime implements SubagentHost {
     return {
       text: `Delivered the message to running ${named}.`,
       details: { subagentId: subagent.id, title: subagent.title, delivery: 'steered' },
+    }
+  }
+
+  /** Reopens a stored subagent from its file and runs the message as its next
+   * prompt. Pi restores its model and level from the file; nothing is re-applied.
+   * Holds a place under the limit while it launches, as a start does. Never rejects. */
+  private async relaunch(
+    main: MainSession,
+    stored: Map<string, StoredSubagent>,
+    storedSubagent: StoredSubagent,
+    toolCallId: string,
+    message: string,
+  ): Promise<MessageAnswer> {
+    const setup = this.options.setupOf(main.connection.id)
+    if (setup === undefined) return refusal(SUBAGENT_TOOL_MESSAGE, 'the session is not registered')
+    const start: Start = { cancelled: false }
+    main.starts.add(start)
+    this.updateHold(main)
+    try {
+      const recorder = new SubagentRecorder()
+      const holder: { subagent: Subagent | undefined } = { subagent: undefined }
+      let established: EstablishedSession
+      try {
+        const deps = this.subagentDeps(main, recorder, holder, this.options.launchEnvironment())
+        const target = { kind: 'open', sessionFile: storedSubagent.path, expectedSessionId: storedSubagent.id } as const
+        established = await establishSession({ cwd: main.connection.cwd, mcpServers: setup.mcpServers }, deps, target)
+      } catch (error) {
+        console.error(subagentLogLine(main.connection.id, `relaunching subagent ${storedSubagent.id} failed: ${asMessage(error)}`))
+        return refusal(SUBAGENT_TOOL_MESSAGE, `relaunching the subagent failed: ${asMessage(error)}`)
+      }
+      if (start.cancelled || main.ended || this.stopped || main.connection.announcedToolCall(toolCallId) === undefined) {
+        await this.closeConnection(established.connection)
+        return refusal(SUBAGENT_TOOL_MESSAGE, 'the message was cancelled')
+      }
+      stored.delete(storedSubagent.id)
+      const subagent = this.adopt(main, established, storedSubagent.name ?? storedSubagent.id, recorder, holder)
+      // Run before the place is given back, so a pending wait never sees nothing running.
+      this.run(subagent, message)
+      return prompted(subagent)
+    } finally {
+      main.starts.delete(start)
+      this.updateHold(main)
+      this.endWaitIfNothingRuns(main)
     }
   }
 
@@ -748,7 +917,8 @@ export class SubagentRuntime implements SubagentHost {
       if ('error' in ending) console.error(subagentLogLine(subagent.id, `the subagent's turn failed: ${asMessage(ending.error)}`))
       const event = finishEvent(subagent, ending)
       subagent.lastOutcome = event.outcome
-      this.report(subagent, { state: idleState(ending), capabilities: { cancel: null } })
+      subagent.lastIdleState = idleState(ending)
+      this.report(subagent, { state: subagent.lastIdleState, capabilities: { cancel: null } })
       if (event.text !== '') {
         this.send(main.connection.id, {
           sessionUpdate: 'session_message',
@@ -927,7 +1097,31 @@ function hasWork(main: MainSession): boolean {
   return isWorking(main) || (!main.ended && main.unreported > 0)
 }
 
-function idleState(ending: TurnEnding): NonNullable<SubagentPatch['state']> {
+function currentState(subagent: Subagent): SubagentPatch {
+  if (!subagent.running) return { state: subagent.lastIdleState ?? { state: 'idle' }, capabilities: { cancel: null } }
+  return { state: { state: subagent.pendingPermissions > 0 ? 'requires_action' : 'running' }, capabilities: { cancel: {} } }
+}
+
+function prompted(subagent: Subagent): MessageAnswer {
+  return {
+    text: `Sent the message to subagent "${subagent.title}" (id ${subagent.id}). Its reply arrives as a message when it finishes.`,
+    details: { subagentId: subagent.id, title: subagent.title, delivery: 'prompted' },
+  }
+}
+
+/** The messages a subagent's session file holds; none when it has no file yet or
+ * cannot be read, which the replay then skips. */
+async function storedHistory(subagentId: string, path: string | undefined): Promise<ReplayMessage[]> {
+  if (path === undefined) return []
+  try {
+    return branchMessages(await readSessionEntries(path))
+  } catch (error) {
+    console.error(subagentLogLine(subagentId, `reading the subagent's stored history for a replay failed: ${asMessage(error)}`))
+    return []
+  }
+}
+
+function idleState(ending: TurnEnding): SubagentState {
   if ('error' in ending) return { state: 'idle', stopReason: 'error', error: { code: JSONRPC_INTERNAL_ERROR, message: asMessage(ending.error) } }
   return { state: 'idle', stopReason: ending.stopReason }
 }
@@ -947,14 +1141,17 @@ function limitReason(working: number, action: string): string {
   return `${working} subagents of this session are already running, as many as ${ENV_SUBAGENT_LIMIT} allows; ${action} after one finishes`
 }
 
-function list(main: MainSession): ListAnswer {
-  const subagents = [...main.subagents].map((subagent): SubagentListing => {
+function list(main: MainSession, stored: ReadonlyMap<string, StoredSubagent>): ListAnswer {
+  const live = [...main.subagents].map((subagent): SubagentListing => {
     const base = { subagentId: subagent.id, title: subagent.title }
     if (subagent.running || subagent.lastOutcome === undefined) return { ...base, state: 'running' }
     return { ...base, state: 'idle', outcome: subagent.lastOutcome }
   })
+  const unrun = [...stored.values()].map((subagent): SubagentListing => ({ subagentId: subagent.id, title: subagent.name ?? subagent.id, state: 'idle', outcome: null }))
+  const subagents = [...live, ...unrun]
   const lines = subagents.map((listing) => {
-    const state = listing.state === 'running' ? 'running' : `idle, its last turn ended with ${listing.outcome}`
+    const state =
+      listing.state === 'running' ? 'running' : listing.outcome === null ? UNKNOWN_OUTCOME_TEXT : `idle, its last turn ended with ${listing.outcome}`
     return `- "${listing.title}" (id ${listing.subagentId}): ${state}`
   })
   return { text: lines.length === 0 ? NO_SUBAGENTS_TEXT : lines.join(LINE_SEPARATOR), details: { subagents } }

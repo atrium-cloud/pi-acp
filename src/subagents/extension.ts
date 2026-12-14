@@ -37,7 +37,6 @@ const START_TOOL_PARAMETERS = {
     thinking_level: { type: 'string', description: "The subagent's thinking level; unset takes this session's level" },
   },
   required: ['task', 'title'],
-  additionalProperties: false,
 }
 const MESSAGE_TOOL_LABEL = 'Message subagent'
 const MESSAGE_TOOL_DESCRIPTION =
@@ -53,13 +52,14 @@ const MESSAGE_TOOL_PARAMETERS = {
     message: { type: 'string', minLength: 1, description: 'The message for the subagent' },
   },
   required: ['subagent_id', 'message'],
-  additionalProperties: false,
 }
 const LIST_TOOL_LABEL = 'List subagents'
 const LIST_TOOL_DESCRIPTION = "List this session's subagents with their ids, titles and states."
 const LIST_TOOL_SNIPPET = "List this session's subagents"
 const LIST_TOOL_GUIDELINES: readonly string[] = [`${SUBAGENT_TOOL_LIST} shows each subagent's id and whether it is running or idle.`]
-const LIST_TOOL_PARAMETERS = { type: 'object', properties: {}, additionalProperties: false }
+// No schema forbids extra fields: a model carries a stray one over from another
+// tool (seen live: `interval: null` on this one), and Pi would fail the call.
+const LIST_TOOL_PARAMETERS = { type: 'object', properties: {} }
 const WAIT_TOOL_LABEL = 'Wait for subagent'
 const WAIT_TOOL_DESCRIPTION = `Wait until the next subagent of this session finishes and return its result. With interval, return a progress snapshot of the running subagents when none finishes within that many seconds (at least ${SUBAGENT_WAIT_INTERVAL_FLOOR_SECONDS}).`
 const WAIT_TOOL_SNIPPET = 'Wait for a subagent result this turn needs'
@@ -74,7 +74,6 @@ const WAIT_TOOL_PARAMETERS = {
       description: `Seconds before a progress snapshot, at least ${SUBAGENT_WAIT_INTERVAL_FLOOR_SECONDS}; unset waits until a subagent finishes`,
     },
   },
-  additionalProperties: false,
 }
 const NO_DIALOG_TEXT = "The subagent tools need the dialogs Pi's RPC mode offers, which this session lacks."
 const UNANSWERED_TEXT = 'The adapter did not answer this call.'

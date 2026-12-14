@@ -58,6 +58,7 @@ import {
   SESSION_ENTRY_TYPE_HEADER,
   SESSION_LIST_CURSOR_PATTERN,
   SESSION_LIST_PAGE_SIZE,
+  subagentLogLine,
 } from '../constants.js'
 import type { PiLaunch } from '../pi/errors.js'
 import { startupTimingLogLine } from '../pi/startupTimings.js'
@@ -100,7 +101,7 @@ import { entryIdOfCursor } from '../turn/cursors.js'
 import { addUsage } from '../turn/mappers.js'
 import { type FlattenedPrompt, flattenPromptContent } from '../turn/promptContent.js'
 import { type ClientSink, v1ClientSink } from './clientSink.js'
-import { toRequestError } from './errors.js'
+import { asMessage, toRequestError } from './errors.js'
 
 export interface PiAcpServerOptions {
   readonly launch: PiLaunch
@@ -391,6 +392,8 @@ export class PiAcpServer {
   async resumeSession(context: { params: ResumeSessionRequest; sink: ClientSink }): Promise<ResumeSessionResponse> {
     const session = await this.openSession(context.params, context.sink)
     session.connection.announceCommands()
+    // A session opened from disk has no live subagents; a stored one is announced when it runs again.
+    if (session.connection.exposesSubagents) this.subagents?.announceCurrent(session.connection)
     return { configOptions: session.connection.configOptions }
   }
 
@@ -403,12 +406,15 @@ export class PiAcpServer {
   }
 
   async loadSession(context: { params: LoadSessionRequest; sink: ClientSink }): Promise<LoadSessionResponse> {
-    const session = await this.openSession(context.params, context.sink)
+    const connection = (await this.openSession(context.params, context.sink)).connection
+    const subagents = connection.exposesSubagents ? this.subagents : undefined
     // ACP puts the replayed history before the response, so this is awaited here
     // rather than deferred the way available_commands_update is.
-    await session.connection.replayHistory()
-    session.connection.announceCommands()
-    return { configOptions: session.connection.configOptions }
+    await connection.replayHistory(subagents === undefined ? undefined : (messages) => subagents.replaySubagents(connection, messages))
+    connection.announceCommands()
+    // What the replay announced is history; each live subagent's current state follows the response.
+    subagents?.announceCurrent(connection)
+    return { configOptions: connection.configOptions }
   }
 
   /** The adapter materializes the fork's file itself rather than handing Pi the
@@ -485,7 +491,12 @@ export class PiAcpServer {
       await session.connection.close()
       sessionFile = await findSessionFile({ dirs: this.options.sessionDirs, id: sessionId })
     }
-    if (sessionFile !== null) await unlink(sessionFile)
+    if (sessionFile === null) return {}
+    await unlink(sessionFile)
+    // Left behind, the subagent sessions are unreachable rather than harmful.
+    await this.subagents?.deleteStored(sessionId).catch((error: unknown) => {
+      console.error(subagentLogLine(sessionId, `removing the subagent sessions of a deleted session failed: ${asMessage(error)}`))
+    })
     return {}
   }
 

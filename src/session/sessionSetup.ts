@@ -167,6 +167,7 @@ export async function establishSession(
     relaunch: (target, servers) => launchPi(connection, plan, { target, mcpServers: servers }, 'wake'),
     onSelfStartedTurn: deps.onSelfStartedTurn,
     subagentHost: deps.subagentHost,
+    adapterTitled: deps.subagentSessionDir !== undefined,
   })
   const target: LaunchTarget =
     mode.kind === 'open'
