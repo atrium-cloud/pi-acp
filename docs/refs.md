@@ -53,7 +53,10 @@ Shell tools (`bash`, `powershell`) render as terminal entries via the Zed `_meta
 - Shell progress/end updates carry no `content` blocks (`rawInput`/`rawOutput` still carried). A client that skips deltas of a call without a log still converges on the closing `terminal_output` replace.
 - `session/load` replays a log-backed call from its log, before its end update.
     - The first chunk goes out as `terminal_output`, the rest as deltas.
-    - `PI_ACP_TERMINAL_REPLAY=tail` (the default) replays the last `PI_ACP_TERMINAL_REPLAY_LINES` lines (default 2000).
+    - `PI_ACP_TERMINAL_REPLAY=tail` (the default) replays the end of the log the way Pi's `truncateTail` cuts a shell result.
+        - Caps: `PI_ACP_TERMINAL_REPLAY_LINES` lines (default 2000, Pi's `DEFAULT_MAX_LINES`) and `PI_ACP_TERMINAL_REPLAY_BYTES` bytes (default 51200, Pi's `DEFAULT_MAX_BYTES`); the smaller one applies.
+        - Whole last lines are kept while they fit; a last line alone over the byte cap keeps its tail, from a UTF-8 character boundary.
+        - The log is scanned backwards in blocks, never read whole.
     - `PI_ACP_TERMINAL_REPLAY=full` replays the whole log.
     - A call whose log is gone replays its result text.
     - A backgrounded call replays its stored exit entry as `terminal_exit`, nothing while its process still runs, and a null `exit_code` otherwise.

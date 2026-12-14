@@ -225,11 +225,21 @@ export const TERMINAL_CHUNK_MAX_BYTES = 1_048_576
 /** How much of each log `session/load` replays: `tail` (the last lines) or `full`. */
 export const ENV_TERMINAL_REPLAY = 'PI_ACP_TERMINAL_REPLAY'
 export const ENV_TERMINAL_REPLAY_LINES = 'PI_ACP_TERMINAL_REPLAY_LINES'
-// The line limit of a tool result's content block, so a tail replay shows what the model saw.
+export const ENV_TERMINAL_REPLAY_BYTES = 'PI_ACP_TERMINAL_REPLAY_BYTES'
+// Pi's `DEFAULT_MAX_LINES` and `DEFAULT_MAX_BYTES`, the limits of a shell result's
+// content block, so a tail replay shows what the model saw. The adapter bundle
+// may not import Pi values, so they are restated here.
 export const TERMINAL_REPLAY_LINES_DEFAULT = 2_000
+export const TERMINAL_REPLAY_BYTES_DEFAULT = 51_200
 export const TERMINAL_REPLAY_MODES = ['tail', 'full'] as const
-export type TerminalReplay = { readonly mode: 'tail'; readonly lines: number } | { readonly mode: 'full' }
-export const DEFAULT_TERMINAL_REPLAY: TerminalReplay = { mode: 'tail', lines: TERMINAL_REPLAY_LINES_DEFAULT }
+export type TerminalReplay =
+  | { readonly mode: 'tail'; readonly lines: number; readonly bytes: number }
+  | { readonly mode: 'full' }
+export const DEFAULT_TERMINAL_REPLAY: TerminalReplay = {
+  mode: 'tail',
+  lines: TERMINAL_REPLAY_LINES_DEFAULT,
+  bytes: TERMINAL_REPLAY_BYTES_DEFAULT,
+}
 /** `_meta.acpStack.backgrounded` on the end of a call whose process moved to the background. */
 export const META_KEY_BACKGROUNDED = 'backgrounded'
 export const terminalLogLine = (sessionId: string, message: string): string =>
@@ -615,21 +625,25 @@ export function resolveBashAutoBackgroundSeconds(env: NodeJS.ProcessEnv): number
   return seconds
 }
 
-/** `tail` with the default lines when unset or empty; the lines are validated in either mode. */
+/** `tail` with the default caps when unset or empty; the caps are validated in either mode. */
 export function resolveTerminalReplay(env: NodeJS.ProcessEnv): TerminalReplay {
-  const rawLines = env[ENV_TERMINAL_REPLAY_LINES]?.trim()
-  let lines = TERMINAL_REPLAY_LINES_DEFAULT
-  if (rawLines !== undefined && rawLines !== '') {
-    lines = Number(rawLines)
-    if (!/^\d+$/.test(rawLines) || lines <= 0 || !Number.isSafeInteger(lines)) {
-      throw new Error(`${ENV_TERMINAL_REPLAY_LINES}="${rawLines}" must be a whole number of lines greater than zero`)
-    }
-  }
+  const lines = readReplayCap(env, ENV_TERMINAL_REPLAY_LINES, 'lines') ?? TERMINAL_REPLAY_LINES_DEFAULT
+  const bytes = readReplayCap(env, ENV_TERMINAL_REPLAY_BYTES, 'bytes') ?? TERMINAL_REPLAY_BYTES_DEFAULT
   const raw = env[ENV_TERMINAL_REPLAY]?.trim()
-  if (raw === undefined || raw === '') return { mode: 'tail', lines }
+  if (raw === undefined || raw === '') return { mode: 'tail', lines, bytes }
   const mode = TERMINAL_REPLAY_MODES.find((candidate) => candidate === raw)
   if (mode === undefined) throw new Error(`${ENV_TERMINAL_REPLAY}="${raw}" must be one of ${TERMINAL_REPLAY_MODES.join(', ')}`)
-  return mode === 'full' ? { mode } : { mode, lines }
+  return mode === 'full' ? { mode } : { mode, lines, bytes }
+}
+
+function readReplayCap(env: NodeJS.ProcessEnv, name: string, unit: string): number | undefined {
+  const raw = env[name]?.trim()
+  if (raw === undefined || raw === '') return undefined
+  const value = Number(raw)
+  if (!/^\d+$/.test(raw) || value <= 0 || !Number.isSafeInteger(value)) {
+    throw new Error(`${name}="${raw}" must be a whole number of ${unit} greater than zero`)
+  }
+  return value
 }
 
 export function resolveStartupTiming(env: NodeJS.ProcessEnv): boolean {

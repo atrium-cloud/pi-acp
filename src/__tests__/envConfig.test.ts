@@ -12,6 +12,7 @@ import {
   ENV_SUBAGENT_LIMIT,
   ENV_SUBAGENTS,
   ENV_TERMINAL_REPLAY,
+  ENV_TERMINAL_REPLAY_BYTES,
   ENV_TERMINAL_REPLAY_LINES,
   ENV_WARM_SPARE_MAX_AGE_MS,
   resolveBashAutoBackgroundSeconds,
@@ -23,6 +24,7 @@ import {
   resolveSubagents,
   resolveTerminalReplay,
   resolveWarmSpareMaxAgeMs,
+  TERMINAL_REPLAY_BYTES_DEFAULT,
   TERMINAL_REPLAY_LINES_DEFAULT,
 } from '../constants.js'
 
@@ -115,16 +117,22 @@ describe('resolveBashAutoBackgroundSeconds', () => {
 })
 
 describe('resolveTerminalReplay', () => {
-  it('replays the default tail when unset, and takes either mode with whole lines', () => {
-    expect(resolveTerminalReplay({})).toEqual({ mode: 'tail', lines: TERMINAL_REPLAY_LINES_DEFAULT })
-    expect(resolveTerminalReplay({ [ENV_TERMINAL_REPLAY]: ' tail ', [ENV_TERMINAL_REPLAY_LINES]: '50' })).toEqual({ mode: 'tail', lines: 50 })
+  it('replays the default tail when unset, and takes either mode with whole caps', () => {
+    expect(resolveTerminalReplay({})).toEqual({ mode: 'tail', lines: TERMINAL_REPLAY_LINES_DEFAULT, bytes: TERMINAL_REPLAY_BYTES_DEFAULT })
+    expect(
+      resolveTerminalReplay({ [ENV_TERMINAL_REPLAY]: ' tail ', [ENV_TERMINAL_REPLAY_LINES]: '50', [ENV_TERMINAL_REPLAY_BYTES]: ' 4096 ' }),
+    ).toEqual({ mode: 'tail', lines: 50, bytes: 4_096 })
     expect(resolveTerminalReplay({ [ENV_TERMINAL_REPLAY]: 'full' })).toEqual({ mode: 'full' })
   })
 
-  it('rejects an unknown mode, and zero or a fraction of lines in either mode, naming the setting', () => {
+  it('rejects an unknown mode, and zero or a fraction of lines or bytes in either mode, naming the setting', () => {
     expect(() => resolveTerminalReplay({ [ENV_TERMINAL_REPLAY]: 'head' })).toThrow(`${ENV_TERMINAL_REPLAY}="head" must be one of tail, full`)
     expect(() => resolveTerminalReplay({ [ENV_TERMINAL_REPLAY_LINES]: '0' })).toThrow(ENV_TERMINAL_REPLAY_LINES)
     expect(() => resolveTerminalReplay({ [ENV_TERMINAL_REPLAY]: 'full', [ENV_TERMINAL_REPLAY_LINES]: '1.5' })).toThrow(/whole number/)
+    expect(() => resolveTerminalReplay({ [ENV_TERMINAL_REPLAY_BYTES]: '0' })).toThrow(
+      `${ENV_TERMINAL_REPLAY_BYTES}="0" must be a whole number of bytes greater than zero`,
+    )
+    expect(() => resolveTerminalReplay({ [ENV_TERMINAL_REPLAY]: 'full', [ENV_TERMINAL_REPLAY_BYTES]: '50KB' })).toThrow(ENV_TERMINAL_REPLAY_BYTES)
   })
 })
 

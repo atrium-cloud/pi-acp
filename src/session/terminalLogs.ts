@@ -166,7 +166,7 @@ function wholeCharacterBytes(bytes: Buffer): number {
 }
 
 /** A log as replay chunks of at most `TERMINAL_CHUNK_MAX_BYTES`: all of it, or
- * its last lines, up to `endBytes` when given (a tailed log's sent text). Undefined
+ * its tail, up to `endBytes` when given (a tailed log's sent text). Undefined
  * when it is gone (quietly) or unreadable (logged). */
 export function readLogForReplay(path: string, replay: TerminalReplay, sessionId: string, endBytes?: number): string[] | undefined {
   let fd: number
@@ -180,7 +180,7 @@ export function readLogForReplay(path: string, replay: TerminalReplay, sessionId
     const size = Math.min(fstatSync(fd).size, endBytes ?? Number.POSITIVE_INFINITY)
     const decoder = new StringDecoder('utf8')
     const chunks: string[] = []
-    let offset = replay.mode === 'full' ? 0 : tailStart(fd, size, replay.lines)
+    let offset = replay.mode === 'full' ? 0 : tailStart(fd, size, replay.lines, replay.bytes)
     while (offset < size) {
       const buffer = Buffer.allocUnsafe(Math.min(size - offset, TERMINAL_CHUNK_MAX_BYTES))
       const bytesRead = readSync(fd, buffer, 0, buffer.length, offset)
@@ -200,22 +200,40 @@ export function readLogForReplay(path: string, replay: TerminalReplay, sessionId
   }
 }
 
-/** The offset of the last `lines` lines, scanned backwards in blocks so a large
- * log is never read whole. A final newline ends the last line rather than starting another. */
-function tailStart(fd: number, size: number, lines: number): number {
+/** Where Pi's `truncateTail` would start: the last whole lines within both caps,
+ * or, when the last line alone is over `bytes`, its tail from a character boundary.
+ * Scanned backwards in blocks so a large log is never read whole. A final newline
+ * ends the last line rather than starting another, and counts toward neither cap. */
+function tailStart(fd: number, size: number, lines: number, bytes: number): number {
   const buffer = Buffer.allocUnsafe(Math.min(size, TERMINAL_CHUNK_MAX_BYTES))
+  let contentEnd = size
   let newlines = 0
+  let fitting: number | undefined
   for (let end = size; end > 0; ) {
     const start = Math.max(0, end - buffer.length)
     // A log that shrank under the scan yields fewer bytes; only those are scanned.
     const bytesRead = readSync(fd, buffer, 0, end - start, start)
+    if (end === size && start + bytesRead === size && buffer[bytesRead - 1] === LINE_FEED_BYTE) contentEnd = size - 1
     for (let index = bytesRead - 1; index >= 0; index--) {
-      if (buffer[index] !== LINE_FEED_BYTE || start + index === size - 1) continue
-      if (++newlines === lines) return start + index + 1
+      const at = start + index
+      if (buffer[index] !== LINE_FEED_BYTE || at >= contentEnd) continue
+      if (contentEnd - (at + 1) > bytes) return fitting ?? characterStart(fd, contentEnd - bytes, size)
+      fitting = at + 1
+      if (++newlines === lines) return fitting
     }
     end = start
   }
-  return 0
+  if (contentEnd <= bytes) return 0
+  return fitting ?? characterStart(fd, contentEnd - bytes, size)
+}
+
+/** `offset`, moved past continuation bytes to the next character's first byte. */
+function characterStart(fd: number, offset: number, size: number): number {
+  const bytes = Buffer.allocUnsafe(UTF8_MAX_SEQUENCE_BYTES)
+  const bytesRead = readSync(fd, bytes, 0, Math.min(bytes.length, size - offset), offset)
+  let skipped = 0
+  while (skipped < bytesRead && ((bytes[skipped] ?? 0) & UTF8_CONTINUATION_MASK) === UTF8_CONTINUATION_BITS) skipped++
+  return offset + skipped
 }
 
 function isMissing(error: unknown): boolean {

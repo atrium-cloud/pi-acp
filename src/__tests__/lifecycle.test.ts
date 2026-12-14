@@ -21,6 +21,7 @@ import {
   SESSION_LIST_PAGE_SIZE,
   SESSION_TITLE_MAX_CHARS,
   TERMINAL_LOG_POLL_MS,
+  TERMINAL_REPLAY_BYTES_DEFAULT,
 } from '../constants.js'
 import { type ClientSink, v1ClientSink } from '../server/clientSink.js'
 import { PiAcpServer } from '../server/PiAcpServer.js'
@@ -395,7 +396,7 @@ describe('session/load', () => {
       hiddenCommands: new Set(),
       logStartupTiming: false,
       createPiClient: fake.createPiClient,
-      terminalReplay: { mode: 'tail', lines: 1 },
+      terminalReplay: { mode: 'tail', lines: 1, bytes: TERMINAL_REPLAY_BYTES_DEFAULT },
     })
     const notify = vi.fn(async () => {})
     const sink = v1ClientSink({ notify } as unknown as AgentContext)

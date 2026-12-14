@@ -549,8 +549,10 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
     - Settings
         - `PI_ACP_BASH_AUTO_BACKGROUND_SECONDS`: the threshold; default 120, `0` turns automatic backgrounding off.
         - `PI_ACP_TERMINAL_REPLAY`: how much of a log `session/load` replays; `tail` (the default) or `full`.
-        - `PI_ACP_TERMINAL_REPLAY_LINES`: the lines `tail` replays from the end of each log; default 2000, the line limit of the result's content block.
-        - A malformed value of any of the three fails startup.
+        - `PI_ACP_TERMINAL_REPLAY_LINES`: the most lines `tail` replays from the end of each log; default 2000, Pi's line limit of the result's content block.
+        - `PI_ACP_TERMINAL_REPLAY_BYTES`: the most bytes `tail` replays from the end of each log; default 50 KiB, Pi's byte limit of that block.
+            - The smaller cap applies, as in Pi's `truncateTail`: whole last lines while they fit, or the tail of a last line over the byte cap, from a character boundary.
+        - A malformed value of any of the four fails startup.
         - The live stream is complete under either replay value.
     - ACP surface on v1 (contract in docs/refs.md, Terminal entries)
         - A shell call whose first partial result names a log streams from that log.
@@ -566,7 +568,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
             - The hold outlasts the exit by one agent-start grace (10 s), so the turn the exit message starts takes it over before a teardown.
             - A subagent's background process holds its main session too, so the result its exit brings has a main session to reach.
         - A subagent's terminals stream and replay on the subagent's own id, for a client shown subagents.
-        - `session/load` replays each shell call's log, its last lines or the whole of it by `PI_ACP_TERMINAL_REPLAY`.
+        - `session/load` replays each shell call's log, its tail or the whole of it by `PI_ACP_TERMINAL_REPLAY`.
             - The first chunk goes out as `terminal_output`, the rest as deltas.
             - A call whose log is gone replays its result text.
             - A backgrounded call replays its stored exit entry as `terminal_exit`, nothing while its process still runs, and a null `exit_code` otherwise.

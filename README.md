@@ -45,7 +45,8 @@ Each shell call's terminal streams its complete output, also after the call comp
 
 - `PI_ACP_BASH_AUTO_BACKGROUND_SECONDS`: seconds a command runs before it moves to the background; default 120, `0` turns this off.
 - `PI_ACP_TERMINAL_REPLAY`: how much of each shell call's output `session/load` replays, `tail` (the default) or `full`.
-- `PI_ACP_TERMINAL_REPLAY_LINES`: the lines `tail` replays from the end of each output; default 2000.
+- `PI_ACP_TERMINAL_REPLAY_LINES`: the most lines `tail` replays from the end of each output; default 2000.
+- `PI_ACP_TERMINAL_REPLAY_BYTES`: the most bytes `tail` replays from the end of each output; default 51200 (50 KiB). The smaller of the two caps applies, as in Pi's own truncated output.
 
 Output logs live beside the session file, in `<session file without .jsonl>.bash/sh-<n>.log`, at most 64 MiB per command; a subagent's sit beside its own session file. Past 512 MiB per session the oldest logs of ended commands are deleted, and `session/delete` removes them all. A session without a file logs under the system temp directory.
 

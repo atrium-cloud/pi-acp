@@ -2,9 +2,10 @@ import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from '@earendil-works/pi-coding-agent'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { TERMINAL_CHUNK_MAX_BYTES } from '../constants.js'
+import { TERMINAL_CHUNK_MAX_BYTES, TERMINAL_REPLAY_BYTES_DEFAULT, TERMINAL_REPLAY_LINES_DEFAULT } from '../constants.js'
 import { readLogForReplay, TerminalLogs } from '../session/terminalLogs.js'
 
 const TEMP_PREFIX = 'pi-acp-terminal-logs-'
@@ -104,18 +105,39 @@ describe('TerminalLogs', () => {
 })
 
 describe('readLogForReplay', () => {
+  const tail = (lines: number, bytes = TERMINAL_REPLAY_BYTES_DEFAULT) => ({ mode: 'tail', lines, bytes }) as const
+
+  it("defaults its byte cap to the limit of Pi's own tail truncation", () => {
+    expect(TERMINAL_REPLAY_BYTES_DEFAULT).toBe(DEFAULT_MAX_BYTES)
+    expect(TERMINAL_REPLAY_LINES_DEFAULT).toBe(DEFAULT_MAX_LINES)
+  })
+
   it('returns the last lines in tail mode, a final newline ending the last line, and all of it in full mode', () => {
     writeFileSync(logPath, 'a\nb\nc\n')
-    expect(readLogForReplay(logPath, { mode: 'tail', lines: 2 }, SESSION_ID)).toEqual(['b\nc\n'])
-    expect(readLogForReplay(logPath, { mode: 'tail', lines: 5 }, SESSION_ID)).toEqual(['a\nb\nc\n'])
+    expect(readLogForReplay(logPath, tail(2), SESSION_ID)).toEqual(['b\nc\n'])
+    expect(readLogForReplay(logPath, tail(5), SESSION_ID)).toEqual(['a\nb\nc\n'])
     expect(readLogForReplay(logPath, { mode: 'full' }, SESSION_ID)).toEqual(['a\nb\nc\n'])
     writeFileSync(logPath, 'a\nb\nc')
-    expect(readLogForReplay(logPath, { mode: 'tail', lines: 2 }, SESSION_ID)).toEqual(['b\nc'])
+    expect(readLogForReplay(logPath, tail(2), SESSION_ID)).toEqual(['b\nc'])
+  })
+
+  it('keeps the whole last lines within whichever cap is smaller, lines or bytes', () => {
+    writeFileSync(logPath, 'aaaa\nbbbb\ncccc\n')
+    expect(readLogForReplay(logPath, tail(2, 100), SESSION_ID)).toEqual(['bbbb\ncccc\n'])
+    // Pi counts the joined lines without the final newline: `bbbb\ncccc` is 9 bytes.
+    expect(readLogForReplay(logPath, tail(3, 9), SESSION_ID)).toEqual(['bbbb\ncccc\n'])
+    expect(readLogForReplay(logPath, tail(3, 8), SESSION_ID)).toEqual(['cccc\n'])
+  })
+
+  it('keeps the tail of a last line over the byte cap, from a character boundary', () => {
+    writeFileSync(logPath, `first\nx${EURO.repeat(4)}\n`)
+    // 7 bytes back lands inside the second `€`, so the tail starts at the third.
+    expect(readLogForReplay(logPath, tail(10, 7), SESSION_ID)).toEqual([`${EURO.repeat(2)}\n`])
   })
 
   it('stops at the bytes a tailer has sent, taking the last lines within them', () => {
     writeFileSync(logPath, 'a\nb\nc\n')
-    expect(readLogForReplay(logPath, { mode: 'tail', lines: 1 }, SESSION_ID, 4)).toEqual(['b\n'])
+    expect(readLogForReplay(logPath, tail(1), SESSION_ID, 4)).toEqual(['b\n'])
     expect(readLogForReplay(logPath, { mode: 'full' }, SESSION_ID, 4)).toEqual(['a\nb\n'])
   })
 
