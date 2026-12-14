@@ -114,6 +114,8 @@ export interface SubagentHost {
   /** `ended` when the session never runs Pi again (an exit, a close or a stop);
    * otherwise an idle teardown, which a wake follows. */
   piStopped(connection: SessionConnection, ended: boolean): void
+  /** The session's turn was asked to abort; Pi ends that turn's dialogs unannounced. */
+  turnCancelled(connection: SessionConnection): void
 }
 
 /** A started Pi subprocess and what a session is built from. */
@@ -1090,6 +1092,7 @@ export class SessionConnection {
     for (const waiter of [...this.promptWaiters]) waiter.cancel()
     if (this.activeTurn === null) return
     this.activeTurn.cancel()
+    this.subagentHost?.turnCancelled(this)
     this.requestAbort()
   }
 

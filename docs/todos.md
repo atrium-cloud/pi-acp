@@ -151,9 +151,20 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
                 - A turn Pi starts before the session is registered, during setup or in a warm spare, gets no v2 state frames.
                 - On v1, a turn an extension starts with a user message while a prompted turn's usage is being read can take that prompt's cursor.
                 - On v2, a failed one sends the `error` notice as well as `idle` with the error.
-        - [ ] Runtime: the extension with `start_subagent` and the event channel, subagent launch with model and level, both settings, usage roll-up, cancel.
+        - [x] Runtime: the extension with `start_subagent` and the event channel, subagent launch with model and level, both settings, usage roll-up, cancel.
+            - The extension ships inside the bundle as a source string and is written to the adapter's temp directory at startup, like the gate.
+            - A subagent's session files go under `<agent-dir>/pi-acp/subagents/<main session id>/`, passed with `--session-dir`.
+            - A given model with no given level keeps the main session's level when that model has it, else the level Pi resolves for the model.
+            - A main session is held against idle teardown and a stale relaunch while a subagent starts or runs, or a finish is undelivered.
+            - A finish with no channel dialog open is queued and delivered when the extension opens the next one.
+            - A subagent whose Pi exits mid-turn finishes with the error and no usage.
+            - Until the ACP surface lands, a subagent's output stays inside the adapter and its permission requests reach the client on the main session.
         - [ ] ACP surface for a client that advertises `subagents`, and the tool-call form for one that does not.
-        - [ ] `message_subagent`, `list_subagents`, `wait_subagent`.
+        - [x] `message_subagent`, `list_subagents`, `wait_subagent`.
+            - `message_subagent` runs the message as an idle subagent's next prompt, under the limit, or steers it into a running one.
+            - A finish goes to exactly one place: a live `wait_subagent`, else the event channel.
+            - A wait whose turn was cancelled is dropped, and the finish takes the event channel.
+            - One `wait_subagent` runs at a time per main session; the `interval` floor is 30 seconds.
         - [ ] Persistence: subagent session files in their own directory, replay on `session/load`, announcement on `session/resume`.
         - [ ] v2: `state_update` on each subagent, the `background` list, `replay_complete` per subagent.
         - [ ] Live tier, user docs and the changelog.

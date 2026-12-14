@@ -9,19 +9,24 @@ import {
   ENV_SUBAGENTS,
   JSONRPC_INVALID_PARAMS,
   LAUNCH_ENV_METHOD,
+  MS_PER_SECOND,
   PERMISSION_OPTION_ALLOW_ONCE,
   PI_SESSION_DIR_ARG,
   PI_SESSION_ID_ARG,
   PROTOCOL_VERSION,
   SUBAGENT_SESSION_DIR_SEGMENTS,
+  SUBAGENT_TOOL_LIST,
+  SUBAGENT_TOOL_MESSAGE,
   SUBAGENT_TOOL_START,
+  SUBAGENT_TOOL_WAIT,
+  SUBAGENT_WAIT_INTERVAL_FLOOR_SECONDS,
 } from '../constants.js'
 import { encodeSentinelTitle } from '../permissions/gate.js'
 import type { RpcExtensionUIResponse } from '../pi/types.js'
 import type { CreatePiClient } from '../session/SessionConnection.js'
 import { encodeSubagentTitle, type StartParams } from '../subagents/extension.js'
 import { type AcpTestFixture, createAcpTestFixture, defaultFakePiSpec, TEST_MODEL, TEST_SESSION_ID, TEST_THINKING_LEVEL } from './acpTestFixture.js'
-import { type FakePiClient, type FakePiSpec, makeFakePiClient } from './fixtures/fakePiClient.js'
+import { type FakePiClient, type FakePiSpec, makeFakePiClient, UNREAD_SOURCE_INFO } from './fixtures/fakePiClient.js'
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -39,6 +44,11 @@ const BASH_CALL_ID = 'tc-bash'
 const DEFAULT_LIMIT_PLUS_ONE = 6
 const CHANGED_ENV_NAME = 'PI_ACP_TEST_PROVIDER_KEY'
 const CHANGED_ENV_VALUE = 'test-key-not-real'
+const FOLLOW_UP = 'Also check the test files'
+const ACTIVITY = 'Reading src/config.ts'
+const SHORT_INTERVAL_SECONDS = 5
+/** Long enough for the main session to start its turn before it would idle out. */
+const IDLE_TEARDOWN_MS = 100
 
 const EVENTS_TITLE = encodeSubagentTitle({ operation: 'events' })
 
@@ -55,6 +65,7 @@ interface ScenarioOptions {
   readonly subagentSpec?: Partial<FakePiSpec>
   readonly subagents?: boolean
   readonly subagentLimit?: number
+  readonly idleTimeoutMs?: number
 }
 
 let scenario: Scenario | null = null
@@ -65,6 +76,7 @@ beforeEach(() => {
 })
 
 afterEach(async () => {
+  vi.useRealTimers()
   await scenario?.fixture.close()
   scenario = null
   vi.restoreAllMocks()
@@ -74,19 +86,27 @@ afterEach(async () => {
 async function startScenario(options: ScenarioOptions = {}): Promise<Scenario> {
   const main = makeFakePiClient({ ...defaultFakePiSpec(), models: [TEST_MODEL, OTHER_MODEL], levels: [TEST_THINKING_LEVEL, HIGH_LEVEL] })
   const subagents: FakePiClient[] = []
+  const subagentsById = new Map<string, FakePiClient>()
   const createPiClient: CreatePiClient = (clientOptions) => {
-    if (!(clientOptions.args ?? []).includes(PI_SESSION_DIR_ARG)) return main.createPiClient(clientOptions)
+    const args = clientOptions.args ?? []
+    if (!args.includes(PI_SESSION_DIR_ARG)) return main.createPiClient(clientOptions)
+    // A wake reopens the subagent its idle teardown stopped.
+    const woken = args.includes(PI_SESSION_ID_ARG) ? subagentsById.get(args[args.indexOf(PI_SESSION_ID_ARG) + 1] ?? '') : undefined
+    if (woken !== undefined) return woken.createPiClient(clientOptions)
+    const sessionId = `sub-${subagents.length + 1}`
     const subagent = makeFakePiClient({
       ...defaultFakePiSpec(),
       models: [TEST_MODEL, OTHER_MODEL],
       ...options.subagentSpec,
-      state: { sessionId: `sub-${subagents.length + 1}`, thinkingLevel: TEST_THINKING_LEVEL, model: TEST_MODEL, ...options.subagentSpec?.state },
+      state: { sessionId, thinkingLevel: TEST_THINKING_LEVEL, model: TEST_MODEL, ...options.subagentSpec?.state },
     })
     subagents.push(subagent)
+    subagentsById.set(sessionId, subagent)
     return subagent.createPiClient(clientOptions)
   }
   const fixture = createAcpTestFixture({}, {
     createPiClient,
+    ...(options.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: options.idleTimeoutMs }),
     subagents: {
       subagentRuntime: { extensionPath: EXTENSION_PATH, agentDir: AGENT_DIR },
       subagents: options.subagents,
@@ -126,8 +146,31 @@ function settleMainTurn(main: FakePiClient, toolCallIds: readonly string[]): voi
   main.emit({ type: 'agent_settled', aborted: false } as never)
 }
 
+/** Another tool call of the main turn already running. */
+function announce(main: FakePiClient, toolCallId: string, toolName: string): void {
+  main.emit({ type: 'tool_execution_start', toolCallId, toolName, args: {} } as never)
+}
+
 function start(main: FakePiClient, toolCallId: string, startParams: StartParams = params()): Promise<RpcExtensionUIResponse> {
   return dialog(main, encodeSubagentTitle({ operation: 'start', toolCallId, params: startParams }))
+}
+
+function message(main: FakePiClient, toolCallId: string, subagentId: string, text = FOLLOW_UP): Promise<RpcExtensionUIResponse> {
+  return dialog(main, encodeSubagentTitle({ operation: 'message', toolCallId, params: { subagentId, message: text } }))
+}
+
+function wait(main: FakePiClient, toolCallId: string, interval?: number): Promise<RpcExtensionUIResponse> {
+  return dialog(main, encodeSubagentTitle({ operation: 'wait', toolCallId, params: { interval } }))
+}
+
+/** Lets a finished turn's usage reads land, so its finish is queued or delivered. */
+async function finished(fake: FakePiClient, turns = 1): Promise<void> {
+  await vi.waitFor(() => expect(commandTypes(fake).filter((type) => type === 'get_session_stats')).toHaveLength(2 * turns))
+  await new Promise((resolve) => setTimeout(resolve, 0))
+}
+
+function prompts(fake: FakePiClient): unknown[] {
+  return fake.calls.filter((call) => call['type'] === 'prompt').map((call) => call['message'])
 }
 
 function valueOf(response: RpcExtensionUIResponse): unknown {
@@ -346,6 +389,232 @@ describe('a running subagent', () => {
     await fixture.client.request(acp.methods.agent.session.close, { sessionId: TEST_SESSION_ID })
 
     await vi.waitFor(() => expect(subagent.wasStopped()).toBe(true))
+  })
+})
+
+describe('message_subagent', () => {
+  it('runs a follow-up to an idle subagent as its next prompt and delivers its finish', async () => {
+    const { main, subagents } = await startScenario()
+    const channel = dialog(main, EVENTS_TITLE)
+    announceStarts(main, ['tc-1'])
+    await start(main, 'tc-1')
+    const subagent = await promptSent(subagents[0])
+    runTurn(subagent, FINAL_TEXT)
+    await channel
+
+    announce(main, 'tc-m', SUBAGENT_TOOL_MESSAGE)
+    expect(valueOf(await message(main, 'tc-m', 'sub-1'))).toEqual({
+      text: `Sent the message to subagent "${TITLE}" (id sub-1). Its reply arrives as a message when it finishes.`,
+      details: { subagentId: 'sub-1', title: TITLE, delivery: 'prompted' },
+    })
+    await vi.waitFor(() => expect(prompts(subagent)).toEqual([TASK, FOLLOW_UP]))
+    const next = dialog(main, EVENTS_TITLE)
+    runTurn(subagent, 'Found one more in the tests')
+
+    expect(valueOf(await next)).toMatchObject(finishOf('sub-1', 'Found one more in the tests'))
+    expect(subagents).toHaveLength(1)
+  })
+
+  it("steers a message into a running subagent, and refuses with Pi's reason one Pi does not queue", async () => {
+    const { main, subagents } = await startScenario({ subagentSpec: { commands: [{ name: 'deploy', source: 'extension', sourceInfo: UNREAD_SOURCE_INFO }] } })
+    announceStarts(main, ['tc-1'])
+    await start(main, 'tc-1')
+    const subagent = await promptSent(subagents[0])
+    subagent.emit({ type: 'agent_start' } as never)
+
+    announce(main, 'tc-m', SUBAGENT_TOOL_MESSAGE)
+    expect(valueOf(await message(main, 'tc-m', 'sub-1'))).toEqual({
+      text: `Delivered the message to running subagent "${TITLE}" (id sub-1).`,
+      details: { subagentId: 'sub-1', title: TITLE, delivery: 'steered' },
+    })
+    expect(subagent.steering).toEqual([FOLLOW_UP])
+    expect(prompts(subagent)).toEqual([TASK])
+
+    announce(main, 'tc-m2', SUBAGENT_TOOL_MESSAGE)
+    expect(valueOf(await message(main, 'tc-m2', 'sub-1', '/deploy'))).toEqual({
+      error: `${SUBAGENT_TOOL_MESSAGE}: the running subagent did not take the message: Extension command "/deploy" cannot be queued.`,
+    })
+  })
+
+  it('refuses an unknown id with the known ones, and cancels an unannounced call', async () => {
+    const { main } = await startScenario()
+    announceStarts(main, ['tc-1'])
+    await start(main, 'tc-1')
+    announce(main, 'tc-m', SUBAGENT_TOOL_MESSAGE)
+
+    expect(valueOf(await message(main, 'tc-m', 'sub-9'))).toEqual({
+      error: `${SUBAGENT_TOOL_MESSAGE}: no subagent "sub-9" in this session; known subagents: sub-1`,
+    })
+    await expect(message(main, 'tc-unknown', 'sub-1')).resolves.toMatchObject({ cancelled: true })
+  })
+
+  it('counts a follow-up against the limit', async () => {
+    const { main, subagents } = await startScenario({ subagentLimit: 1 })
+    announceStarts(main, ['tc-1'])
+    await start(main, 'tc-1')
+    runTurn(await promptSent(subagents[0]), FINAL_TEXT)
+    await finished(subagents[0] as FakePiClient)
+    announce(main, 'tc-2', SUBAGENT_TOOL_START)
+    await start(main, 'tc-2')
+
+    announce(main, 'tc-m', SUBAGENT_TOOL_MESSAGE)
+    expect(valueOf(await message(main, 'tc-m', 'sub-1'))).toEqual({
+      error: `${SUBAGENT_TOOL_MESSAGE}: 1 subagents of this session are already running, as many as ${ENV_SUBAGENT_LIMIT} allows; message this one after one finishes`,
+    })
+  })
+
+  it('wakes a subagent its idle teardown stopped, in its own session dir', async () => {
+    const { main, subagents } = await startScenario({ idleTimeoutMs: IDLE_TEARDOWN_MS })
+    const channel = dialog(main, EVENTS_TITLE)
+    announceStarts(main, ['tc-1'])
+    await start(main, 'tc-1')
+    const subagent = await promptSent(subagents[0])
+    runTurn(subagent, FINAL_TEXT)
+    await channel
+    await vi.waitFor(() => expect(subagent.wasStopped()).toBe(true))
+
+    announce(main, 'tc-m', SUBAGENT_TOOL_MESSAGE)
+    expect(valueOf(await message(main, 'tc-m', 'sub-1'))).toMatchObject({ details: { delivery: 'prompted' } })
+
+    await vi.waitFor(() => expect(prompts(subagent)).toEqual([TASK, FOLLOW_UP]))
+    expect(subagent.spawns.map((spawn) => spawn.args)).toEqual([
+      [PI_SESSION_DIR_ARG, SUBAGENT_DIR],
+      [PI_SESSION_DIR_ARG, SUBAGENT_DIR, PI_SESSION_ID_ARG, 'sub-1'],
+    ])
+    expect(subagents).toHaveLength(1)
+  })
+})
+
+describe('list_subagents', () => {
+  it('shows each subagent running or idle with how its last turn ended', async () => {
+    const { main, subagents } = await startScenario()
+    const channel = dialog(main, EVENTS_TITLE)
+    announceStarts(main, ['tc-1', 'tc-2'])
+    await start(main, 'tc-1')
+    await start(main, 'tc-2', params({ title: 'Tests' }))
+    runTurn(await promptSent(subagents[0]), FINAL_TEXT)
+    await channel
+
+    announce(main, 'tc-l', SUBAGENT_TOOL_LIST)
+    expect(valueOf(await dialog(main, encodeSubagentTitle({ operation: 'list', toolCallId: 'tc-l' })))).toEqual({
+      text: `- "${TITLE}" (id sub-1): idle, its last turn ended with end_turn\n- "Tests" (id sub-2): running`,
+      details: {
+        subagents: [
+          { subagentId: 'sub-1', title: TITLE, state: 'idle', outcome: 'end_turn' },
+          { subagentId: 'sub-2', title: 'Tests', state: 'running' },
+        ],
+      },
+    })
+  })
+})
+
+describe('wait_subagent', () => {
+  it('returns the next finish, which the channel then never delivers', async () => {
+    const { main, subagents } = await startScenario()
+    let channelAnswered = false
+    void dialog(main, EVENTS_TITLE).then(() => {
+      channelAnswered = true
+    })
+    announceStarts(main, ['tc-1'])
+    await start(main, 'tc-1')
+    const subagent = await promptSent(subagents[0])
+    announce(main, 'tc-w', SUBAGENT_TOOL_WAIT)
+    const waited = wait(main, 'tc-w')
+
+    runTurn(subagent, FINAL_TEXT)
+
+    expect(valueOf(await waited)).toEqual({ finish: expect.objectContaining(finishOf('sub-1', FINAL_TEXT)) })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(channelAnswered).toBe(false)
+  })
+
+  it('returns a queued finish at once, and says so when nothing runs', async () => {
+    const { main, subagents } = await startScenario()
+    announceStarts(main, ['tc-1'])
+    await start(main, 'tc-1')
+    const subagent = await promptSent(subagents[0])
+    runTurn(subagent, FINAL_TEXT)
+    await finished(subagent)
+
+    announce(main, 'tc-w1', SUBAGENT_TOOL_WAIT)
+    expect(valueOf(await wait(main, 'tc-w1'))).toMatchObject({ finish: finishOf('sub-1', FINAL_TEXT) })
+    announce(main, 'tc-w2', SUBAGENT_TOOL_WAIT)
+    expect(valueOf(await wait(main, 'tc-w2'))).toEqual({
+      text: 'No subagent of this session is running, and no result is waiting.',
+      details: { subagents: [] },
+    })
+  })
+
+  it('returns a progress snapshot after an interval raised to the floor', async () => {
+    const { main, subagents } = await startScenario()
+    announceStarts(main, ['tc-1'])
+    await start(main, 'tc-1')
+    const subagent = await promptSent(subagents[0])
+    subagent.emit({ type: 'agent_start' } as never)
+    subagent.emit({ type: 'message_start', message: { role: 'assistant' } } as never)
+    subagent.emit({ type: 'message_update', usage: {}, assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: ACTIVITY } } as never)
+    announce(main, 'tc-w', SUBAGENT_TOOL_WAIT)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    let settled = false
+    const waited = wait(main, 'tc-w', SHORT_INTERVAL_SECONDS)
+    void waited.then(() => {
+      settled = true
+    })
+
+    await vi.advanceTimersByTimeAsync(SUBAGENT_WAIT_INTERVAL_FLOOR_SECONDS * MS_PER_SECOND - 1)
+    expect(settled).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
+
+    expect(valueOf(await waited)).toEqual({
+      text: `No subagent finished within ${SUBAGENT_WAIT_INTERVAL_FLOOR_SECONDS} seconds. Still running:\n- "${TITLE}" (id sub-1), 30s: ${ACTIVITY}\nCall ${SUBAGENT_TOOL_WAIT} again to keep waiting.`,
+      details: { subagents: [{ subagentId: 'sub-1', title: TITLE, secondsRunning: 30, activity: ACTIVITY }] },
+    })
+  })
+
+  it('refuses a second concurrent wait', async () => {
+    const { main, subagents } = await startScenario()
+    announceStarts(main, ['tc-1'])
+    await start(main, 'tc-1')
+    await promptSent(subagents[0])
+    announce(main, 'tc-w1', SUBAGENT_TOOL_WAIT)
+    announce(main, 'tc-w2', SUBAGENT_TOOL_WAIT)
+    void wait(main, 'tc-w1')
+
+    expect(valueOf(await wait(main, 'tc-w2'))).toEqual({ error: `${SUBAGENT_TOOL_WAIT}: another ${SUBAGENT_TOOL_WAIT} call is already waiting` })
+  })
+
+  it('leaves a finish to the channel once the wait has ended without an answer', async () => {
+    const { main, subagents } = await startScenario()
+    const channel = dialog(main, EVENTS_TITLE)
+    announceStarts(main, ['tc-1'])
+    await start(main, 'tc-1')
+    const subagent = await promptSent(subagents[0])
+    announce(main, 'tc-w', SUBAGENT_TOOL_WAIT)
+    const waited = wait(main, 'tc-w')
+    // Pi ended the call on an abort the adapter did not send.
+    main.emit({ type: 'tool_execution_end', toolCallId: 'tc-w', toolName: SUBAGENT_TOOL_WAIT, result: {}, isError: false } as never)
+
+    runTurn(subagent, FINAL_TEXT)
+
+    expect(valueOf(await channel)).toMatchObject(finishOf('sub-1', FINAL_TEXT))
+    await expect(waited).resolves.toMatchObject({ cancelled: true })
+  })
+
+  it('is dropped by session/cancel, and the cancelled finish goes to the channel', async () => {
+    const { fixture, main, subagents } = await startScenario()
+    const channel = dialog(main, EVENTS_TITLE)
+    announceStarts(main, ['tc-1'])
+    await start(main, 'tc-1')
+    const subagent = await promptSent(subagents[0])
+    announce(main, 'tc-w', SUBAGENT_TOOL_WAIT)
+    const waited = wait(main, 'tc-w')
+
+    await fixture.client.notify(acp.methods.agent.session.cancel, { sessionId: TEST_SESSION_ID })
+    await expect(waited).resolves.toMatchObject({ cancelled: true })
+    await vi.waitFor(() => expect(commandTypes(subagent)).toContain('abort'))
+    subagent.emit({ type: 'agent_settled', aborted: true } as never)
+
+    expect(valueOf(await channel)).toMatchObject(finishOf('sub-1', '', 'cancelled'))
   })
 })
 

@@ -324,7 +324,18 @@ export const selfStartedTurnFailedLogLine = (sessionId: string, message: string)
 export const SUBAGENT_SENTINEL_PREFIX = 'pi-acp-subagent:'
 export const SUBAGENT_OPERATION_START = 'start'
 export const SUBAGENT_OPERATION_EVENTS = 'events'
+export const SUBAGENT_OPERATION_MESSAGE = 'message'
+export const SUBAGENT_OPERATION_LIST = 'list'
+export const SUBAGENT_OPERATION_WAIT = 'wait'
 export const SUBAGENT_TOOL_START = 'start_subagent'
+export const SUBAGENT_TOOL_MESSAGE = 'message_subagent'
+export const SUBAGENT_TOOL_LIST = 'list_subagents'
+export const SUBAGENT_TOOL_WAIT = 'wait_subagent'
+/** The shortest `interval` a `wait_subagent` waits before its progress snapshot. */
+export const SUBAGENT_WAIT_INTERVAL_FLOOR_SECONDS = 30
+/** How much of a subagent's latest activity a progress snapshot carries. */
+export const SUBAGENT_ACTIVITY_MAX_CHARS = 200
+export const MS_PER_SECOND = 1_000
 export const SUBAGENT_EXTENSION_FILENAME = 'subagents.mjs'
 /** The `customType` of the message that hands a subagent's result to its main agent. */
 export const SUBAGENT_RESULT_MESSAGE_TYPE = 'pi-acp-subagent-result'

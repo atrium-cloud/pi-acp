@@ -8,7 +8,10 @@ import {
   SUBAGENT_EXTENSION_FILENAME,
   SUBAGENT_RESULT_MESSAGE_TYPE,
   SUBAGENT_SENTINEL_PREFIX,
+  SUBAGENT_TOOL_LIST,
+  SUBAGENT_TOOL_MESSAGE,
   SUBAGENT_TOOL_START,
+  SUBAGENT_TOOL_WAIT,
   SUBAGENT_USAGE_KIND,
 } from '../constants.js'
 import {
@@ -42,7 +45,7 @@ interface FakeCtx {
 }
 
 interface FakePi {
-  tool: RegisteredTool | undefined
+  tools: Map<string, RegisteredTool>
   sessionStart: ((event: unknown, ctx: FakeCtx) => void) | undefined
   usage: unknown[]
   messages: unknown[][]
@@ -52,10 +55,10 @@ interface FakePi {
 function loadExtension(): FakePi {
   const body = SUBAGENT_EXTENSION_SOURCE.replace('export default function', 'return function')
   const factory = (new Function(body) as () => (pi: unknown) => void)()
-  const fake: FakePi = { tool: undefined, sessionStart: undefined, usage: [], messages: [], failAppendUsage: false }
+  const fake: FakePi = { tools: new Map(), sessionStart: undefined, usage: [], messages: [], failAppendUsage: false }
   factory({
     registerTool: (tool: RegisteredTool) => {
-      fake.tool = tool
+      fake.tools.set(tool.name, tool)
     },
     on: (event: string, handler: FakePi['sessionStart']) => {
       if (event === 'session_start') fake.sessionStart = handler
@@ -118,8 +121,26 @@ describe('subagent sentinel', () => {
     })
   })
 
+  it('round-trips a message, a list and a wait, with and without an interval', () => {
+    const sentinels = [
+      { operation: 'message' as const, toolCallId: 'tc-1', params: { subagentId: 'sub-1', message: 'Also check the tests' } },
+      { operation: 'list' as const, toolCallId: 'tc-2' },
+      { operation: 'wait' as const, toolCallId: 'tc-3', params: { interval: 45 } },
+      { operation: 'wait' as const, toolCallId: 'tc-4', params: { interval: undefined } },
+    ]
+    for (const sentinel of sentinels) expect(decodeSubagentTitle(encodeSubagentTitle(sentinel))).toEqual(sentinel)
+  })
+
   it('refuses a malformed payload rather than guessing', () => {
-    for (const payload of ['not json', '{"operation":"stop"}', '{"operation":"start","toolCallId":"tc-1"}', '{"operation":"start","toolCallId":"tc-1","params":{"task":1,"title":"t"}}']) {
+    for (const payload of [
+      'not json',
+      '{"operation":"stop"}',
+      '{"operation":"start","toolCallId":"tc-1"}',
+      '{"operation":"start","toolCallId":"tc-1","params":{"task":1,"title":"t"}}',
+      '{"operation":"message","toolCallId":"tc-1","params":{"subagent_id":"sub-1"}}',
+      '{"operation":"list"}',
+      '{"operation":"wait","toolCallId":"tc-1","params":{"interval":"soon"}}',
+    ]) {
       expect(decodeSubagentTitle(`${SUBAGENT_SENTINEL_PREFIX}${payload}`)).toBeNull()
     }
     expect(decodeSubagentTitle('{"operation":"events"}')).toBeNull()
@@ -128,15 +149,14 @@ describe('subagent sentinel', () => {
 
 describe('start_subagent tool', () => {
   it('registers its schema with task and title required', () => {
-    const tool = loadExtension().tool
-    expect(tool?.name).toBe(SUBAGENT_TOOL_START)
+    const tool = loadExtension().tools.get(SUBAGENT_TOOL_START)
     expect(tool?.parameters.required).toEqual(['task', 'title'])
     expect(Object.keys(tool?.parameters.properties ?? {})).toEqual(['task', 'title', 'model', 'thinking_level'])
     expect(tool?.promptGuidelines.join(' ')).toContain('Leave model and thinking_level unset unless the user named them.')
   })
 
   it("asks the adapter with the call's sentinel and signal, and returns the started subagent", async () => {
-    const tool = loadExtension().tool
+    const tool = loadExtension().tools.get(SUBAGENT_TOOL_START)
     const ctx = ctxAnswering([JSON.stringify({ subagentId: 'sub-1', title: 'Call sites' })])
     const signal = new AbortController().signal
 
@@ -149,11 +169,56 @@ describe('start_subagent tool', () => {
   })
 
   it('returns an error result on a refusal, a cancelled dialog, and a session without dialogs', async () => {
-    const tool = loadExtension().tool
+    const tool = loadExtension().tools.get(SUBAGENT_TOOL_START)
     const refused = await tool?.execute('tc-1', PARAMS, undefined, undefined, ctxAnswering([JSON.stringify({ error: 'start_subagent: no model "x"' })]))
     expect(refused).toMatchObject({ isError: true, content: [{ type: 'text', text: 'start_subagent: no model "x"' }] })
     await expect(tool?.execute('tc-1', PARAMS, undefined, undefined, ctxAnswering([undefined]))).resolves.toMatchObject({ isError: true })
     await expect(tool?.execute('tc-1', PARAMS, undefined, undefined, { ...ctxAnswering([]), hasUI: false })).resolves.toMatchObject({ isError: true })
+  })
+})
+
+describe('message_subagent, list_subagents and wait_subagent tools', () => {
+  it('register their schemas and guidance', () => {
+    const { tools } = loadExtension()
+    expect([...tools.keys()]).toEqual([SUBAGENT_TOOL_START, SUBAGENT_TOOL_MESSAGE, SUBAGENT_TOOL_LIST, SUBAGENT_TOOL_WAIT])
+    expect(tools.get(SUBAGENT_TOOL_MESSAGE)?.parameters.required).toEqual(['subagent_id', 'message'])
+    expect(Object.keys(tools.get(SUBAGENT_TOOL_LIST)?.parameters.properties ?? {})).toEqual([])
+    expect(Object.keys(tools.get(SUBAGENT_TOOL_WAIT)?.parameters.properties ?? {})).toEqual(['interval'])
+    expect(tools.get(SUBAGENT_TOOL_WAIT)?.promptGuidelines.join(' ')).toContain('otherwise end the turn')
+  })
+
+  it("return the adapter's text and details for a message and a list", async () => {
+    const { tools } = loadExtension()
+    const details = { subagentId: 'sub-1', title: 'Call sites', delivery: 'steered' }
+    const ctx = ctxAnswering([JSON.stringify({ text: 'Delivered.', details }), JSON.stringify({ text: 'No subagents.', details: { subagents: [] } })])
+
+    const message = await tools.get(SUBAGENT_TOOL_MESSAGE)?.execute('tc-1', { subagent_id: 'sub-1', message: 'More' }, undefined, undefined, ctx)
+    const list = await tools.get(SUBAGENT_TOOL_LIST)?.execute('tc-2', {}, undefined, undefined, ctx)
+
+    expect(ctx.titles.map(decodeSubagentTitle)).toEqual([
+      { operation: 'message', toolCallId: 'tc-1', params: { subagentId: 'sub-1', message: 'More' } },
+      { operation: 'list', toolCallId: 'tc-2' },
+    ])
+    expect(message).toEqual({ content: [{ type: 'text', text: 'Delivered.' }], details })
+    expect(list).toEqual({ content: [{ type: 'text', text: 'No subagents.' }], details: { subagents: [] } })
+  })
+
+  it('records a waited finish as usage and words it as the channel does, and returns a snapshot or a refusal as is', async () => {
+    const pi = loadExtension()
+    const wait = pi.tools.get(SUBAGENT_TOOL_WAIT)
+    const snapshot = { text: 'Still running.', details: { subagents: [] } }
+    const ctx = ctxAnswering([JSON.stringify({ finish: FINISH }), JSON.stringify(snapshot), JSON.stringify({ error: 'wait_subagent: another call is waiting' })])
+
+    const finished = await wait?.execute('tc-1', {}, undefined, undefined, ctx)
+    const progress = await wait?.execute('tc-2', { interval: 60 }, undefined, undefined, ctx)
+    const refused = await wait?.execute('tc-3', {}, undefined, undefined, ctx)
+
+    expect(decodeSubagentTitle(ctx.titles[1] ?? '')).toEqual({ operation: 'wait', toolCallId: 'tc-2', params: { interval: 60 } })
+    expect(finished).toEqual({ content: [{ type: 'text', text: 'Subagent "Call sites" (id sub-1) ended with end_turn.\n\nFound two' }], details: FINISH })
+    expect(pi.usage).toEqual([{ kind: SUBAGENT_USAGE_KIND, provider: 'anthropic', model: 'claude-sonnet-5', usage: FINISH.usage, note: 'sub-1' }])
+    expect(pi.messages).toEqual([])
+    expect(progress).toEqual({ content: [{ type: 'text', text: 'Still running.' }], details: snapshot.details })
+    expect(refused).toMatchObject({ isError: true, content: [{ type: 'text', text: 'wait_subagent: another call is waiting' }] })
   })
 })
 
