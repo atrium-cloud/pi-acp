@@ -1404,9 +1404,10 @@ describe('stored subagents', () => {
     expect(prompts(relaunched)).toEqual([FOLLOW_UP])
     expect(commandTypes(relaunched).filter((type) => type === 'set_model' || type === 'set_thinking_level')).toEqual([])
     // Past the message call's own announce, which carries the id in its input.
-    const frames = updatesOf(fixture).filter(({ sessionId, update }) => sessionId === STORED_ID || (update.sessionUpdate !== 'tool_call' && JSON.stringify(update).includes(STORED_ID)))
-    // The load announced it, so its relaunch only patches its state.
-    expect(frames[0]).toEqual({ sessionId: TEST_SESSION_ID, update: { sessionUpdate: 'subagent_update', sessionId: STORED_ID, state: RUNNING, capabilities: { cancel: {} } } })
+    const frames = () => updatesOf(fixture).filter(({ sessionId, update }) => sessionId === STORED_ID || (update.sessionUpdate !== 'tool_call' && JSON.stringify(update).includes(STORED_ID)))
+    // The load announced it, so its relaunch only patches its state. The report
+    // precedes the prompt but crosses the transport after it.
+    await vi.waitFor(() => expect(frames()[0]).toEqual({ sessionId: TEST_SESSION_ID, update: { sessionUpdate: 'subagent_update', sessionId: STORED_ID, state: RUNNING, capabilities: { cancel: {} } } }))
   })
 
   it('reference only the subagents the client was announced when list_subagents completes after a resume', async () => {
