@@ -13,20 +13,33 @@ import {
   PERMISSION_OPTION_ALLOW_ONCE,
   PI_SESSION_DIR_ARG,
   PI_SESSION_ID_ARG,
+  JSONRPC_INTERNAL_ERROR,
   PROTOCOL_VERSION,
+  SUBAGENT_RESULT_MESSAGE_TYPE,
+  SUBAGENT_RESULT_REPORT_TIMEOUT_MS,
   SUBAGENT_SESSION_DIR_SEGMENTS,
   SUBAGENT_TOOL_LIST,
   SUBAGENT_TOOL_MESSAGE,
   SUBAGENT_TOOL_START,
   SUBAGENT_TOOL_WAIT,
   SUBAGENT_WAIT_INTERVAL_FLOOR_SECONDS,
+  USAGE_COST_CURRENCY,
 } from '../constants.js'
 import { encodeSentinelTitle } from '../permissions/gate.js'
 import type { RpcExtensionUIResponse } from '../pi/types.js'
+import { v1ClientSink } from '../server/clientSink.js'
 import type { CreatePiClient } from '../session/SessionConnection.js'
 import { encodeSubagentTitle, type StartParams } from '../subagents/extension.js'
-import { type AcpTestFixture, createAcpTestFixture, defaultFakePiSpec, TEST_MODEL, TEST_SESSION_ID, TEST_THINKING_LEVEL } from './acpTestFixture.js'
-import { type FakePiClient, type FakePiSpec, makeFakePiClient, UNREAD_SOURCE_INFO } from './fixtures/fakePiClient.js'
+import {
+  type AcpRecord,
+  type AcpTestFixture,
+  createAcpTestFixture,
+  defaultFakePiSpec,
+  TEST_MODEL,
+  TEST_SESSION_ID,
+  TEST_THINKING_LEVEL,
+} from './acpTestFixture.js'
+import { DEFAULT_STATS, DEFAULT_TURN_TOKENS, DEFAULT_TURN_USAGE, type FakePiClient, type FakePiSpec, makeFakePiClient, UNREAD_SOURCE_INFO } from './fixtures/fakePiClient.js'
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -51,6 +64,13 @@ const SHORT_INTERVAL_SECONDS = 5
 const IDLE_TEARDOWN_MS = 100
 
 const EVENTS_TITLE = encodeSubagentTitle({ operation: 'events' })
+const RESULT_MESSAGE = { role: 'custom', customType: SUBAGENT_RESULT_MESSAGE_TYPE, content: 'Subagent "Call sites" ended with end_turn.', display: true }
+const READ_PATH = '/workspace/project/src/config.ts'
+const READ_RESULT = { content: [{ type: 'text', text: 'export function parseConfig() {}' }] }
+const STARTED_TEXT = `Started subagent "${TITLE}" (id sub-1). Its result arrives as a message when it finishes.`
+const MESSAGE_IDS = ['messageId', 'senderMessageId', 'recipientMessageId']
+const SUBAGENT_USAGE_UPDATE = { sessionUpdate: 'usage_update', used: 1234, size: 200_000, cost: { amount: 0.05, currency: USAGE_COST_CURRENCY } }
+const RUNNING = { state: 'running' }
 
 // ── Scenario ──────────────────────────────────────────────────────────────────
 
@@ -62,10 +82,13 @@ interface Scenario {
 }
 
 interface ScenarioOptions {
+  readonly mainSpec?: Partial<FakePiSpec>
   readonly subagentSpec?: Partial<FakePiSpec>
   readonly subagents?: boolean
   readonly subagentLimit?: number
   readonly idleTimeoutMs?: number
+  /** Whether the client advertises `subagents`. */
+  readonly exposed?: boolean
 }
 
 let scenario: Scenario | null = null
@@ -84,7 +107,7 @@ afterEach(async () => {
 
 /** A main fake Pi, and a fresh subagent fake for each launch into the subagent dir. */
 async function startScenario(options: ScenarioOptions = {}): Promise<Scenario> {
-  const main = makeFakePiClient({ ...defaultFakePiSpec(), models: [TEST_MODEL, OTHER_MODEL], levels: [TEST_THINKING_LEVEL, HIGH_LEVEL] })
+  const main = makeFakePiClient({ ...defaultFakePiSpec(), models: [TEST_MODEL, OTHER_MODEL], levels: [TEST_THINKING_LEVEL, HIGH_LEVEL], ...options.mainSpec })
   const subagents: FakePiClient[] = []
   const subagentsById = new Map<string, FakePiClient>()
   const createPiClient: CreatePiClient = (clientOptions) => {
@@ -114,7 +137,8 @@ async function startScenario(options: ScenarioOptions = {}): Promise<Scenario> {
     },
   })
   scenario = { fixture, main, subagents }
-  await fixture.client.request(acp.methods.agent.initialize, { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} })
+  const clientCapabilities = options.exposed === true ? { subagents: {} } : {}
+  await fixture.client.request(acp.methods.agent.initialize, { protocolVersion: PROTOCOL_VERSION, clientCapabilities })
   await fixture.client.request(acp.methods.agent.session.new, { cwd: CWD, mcpServers: [] })
   await fixture.flushAnnouncements()
   fixture.clearTranscript()
@@ -198,6 +222,38 @@ function runTurn(fake: FakePiClient, text: string): void {
 
 function finishOf(subagentId: string, text: string, outcome = 'end_turn'): Record<string, unknown> {
   return { subagentId, title: TITLE, outcome, text, provider: TEST_MODEL.provider, model: TEST_MODEL.id }
+}
+
+/** Pi ends a subagent tool call with the text and details the extension returned. */
+function endTool(main: FakePiClient, toolCallId: string, toolName: string, text: string, details: unknown): void {
+  main.emit({ type: 'tool_execution_end', toolCallId, toolName, result: { content: [{ type: 'text', text }], details }, isError: false } as never)
+}
+
+/** The run an extension triggers with a subagent's result message on an idle main session. */
+function runResultTurn(main: FakePiClient, text: string, stopReason = 'stop', errorMessage?: string): void {
+  main.emit({ type: 'agent_start' } as never)
+  main.emit({ type: 'message_start', message: RESULT_MESSAGE } as never)
+  main.emit({ type: 'message_end', message: RESULT_MESSAGE } as never)
+  main.emit({ type: 'message_start', message: { role: 'assistant' } } as never)
+  main.emit({ type: 'message_update', usage: {}, assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: text } } as never)
+  main.emit({ type: 'message_end', message: { role: 'assistant', stopReason, errorMessage } } as never)
+  main.emit({ type: 'agent_settled', aborted: false } as never)
+}
+
+function frame(sessionId: string, update: unknown): AcpRecord {
+  return { kind: 'notification', method: acp.methods.client.session.update, params: { sessionId, update } }
+}
+
+function updatesOf(fixture: AcpTestFixture): acp.SessionNotification[] {
+  return fixture.transcript().flatMap((entry) => (entry.kind === 'notification' ? [entry.params as acp.SessionNotification] : []))
+}
+
+function stateUpdates(fixture: AcpTestFixture): unknown[] {
+  return updatesOf(fixture).flatMap(({ update }) => (update.sessionUpdate === 'subagent_update' ? [update] : []))
+}
+
+function commandCount(fake: FakePiClient, type: string): number {
+  return commandTypes(fake).filter((candidate) => candidate === type).length
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -362,7 +418,7 @@ describe('a running subagent', () => {
     ])
   })
 
-  it('holds its main session against a stale relaunch until the extension has taken its finish', async () => {
+  it("holds its main session against a stale relaunch until the result's turn has run", async () => {
     const { fixture, main, subagents } = await startScenario()
     announceStarts(main, ['tc-1'])
     await start(main, 'tc-1')
@@ -375,8 +431,12 @@ describe('a running subagent', () => {
     await channel
     expect(main.wasStopped()).toBe(false)
 
-    // The extension reopens the channel once it has handed the finish to Pi.
+    // The extension reopens the channel before Pi starts the result's turn.
     void dialog(main, EVENTS_TITLE)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(main.wasStopped()).toBe(false)
+
+    runResultTurn(main, 'Noted')
     await vi.waitFor(() => expect(main.wasStopped()).toBe(true))
   })
 
@@ -615,6 +675,303 @@ describe('wait_subagent', () => {
     subagent.emit({ type: 'agent_settled', aborted: true } as never)
 
     expect(valueOf(await channel)).toMatchObject(finishOf('sub-1', '', 'cancelled'))
+  })
+})
+
+describe('a client that advertises subagents', () => {
+  it('is shown a subagent as a session of its own, announced before any of its frames', async () => {
+    const { fixture, main, subagents } = await startScenario({ exposed: true })
+    announceStarts(main, ['tc-1'])
+    await start(main, 'tc-1')
+    endTool(main, 'tc-1', SUBAGENT_TOOL_START, STARTED_TEXT, { subagentId: 'sub-1', title: TITLE })
+    const subagent = await promptSent(subagents[0])
+    subagent.emit({ type: 'agent_start' } as never)
+    subagent.emit({ type: 'message_start', message: { role: 'assistant' } } as never)
+    subagent.emit({ type: 'tool_execution_start', toolCallId: 'tc-read', toolName: 'read', args: { path: READ_PATH } } as never)
+    subagent.emit({ type: 'tool_execution_end', toolCallId: 'tc-read', toolName: 'read', result: READ_RESULT, isError: false } as never)
+    runTurn(subagent, FINAL_TEXT)
+    await finished(subagent)
+
+    expect(fixture.transcript(MESSAGE_IDS)).toEqual([
+      frame(TEST_SESSION_ID, { sessionUpdate: 'tool_call', toolCallId: 'tc-1', title: SUBAGENT_TOOL_START, name: SUBAGENT_TOOL_START, kind: 'other', status: 'in_progress', rawInput: {} }),
+      frame(TEST_SESSION_ID, { sessionUpdate: 'subagent_update', sessionId: 'sub-1', title: TITLE, state: RUNNING, capabilities: { cancel: {} } }),
+      frame(TEST_SESSION_ID, {
+        sessionUpdate: 'session_message',
+        messageId: 'messageId',
+        senderSessionId: TEST_SESSION_ID,
+        recipientSessionId: 'sub-1',
+        recipientMessageId: 'recipientMessageId',
+        content: [{ type: 'text', text: TASK }],
+      }),
+      frame('sub-1', {
+        sessionUpdate: 'session_message',
+        messageId: 'messageId',
+        senderSessionId: TEST_SESSION_ID,
+        recipientSessionId: 'sub-1',
+        senderMessageId: 'senderMessageId',
+        content: [{ type: 'text', text: TASK }],
+      }),
+      frame(TEST_SESSION_ID, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-1',
+        status: 'completed',
+        rawOutput: { content: [{ type: 'text', text: STARTED_TEXT }], details: { subagentId: 'sub-1', title: TITLE } },
+        content: [{ type: 'content', content: { type: 'text', text: STARTED_TEXT } }, { type: 'session', sessionId: 'sub-1' }],
+      }),
+      frame('sub-1', { sessionUpdate: 'tool_call', toolCallId: 'tc-read', title: `read ${READ_PATH}`, name: 'read', kind: 'read', status: 'in_progress', rawInput: { path: READ_PATH }, locations: [{ path: READ_PATH }] }),
+      frame('sub-1', { sessionUpdate: 'tool_call_update', toolCallId: 'tc-read', status: 'completed', rawOutput: READ_RESULT, content: [{ type: 'content', content: { type: 'text', text: READ_RESULT.content[0]?.text } }] }),
+      frame('sub-1', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: FINAL_TEXT } }),
+      frame('sub-1', SUBAGENT_USAGE_UPDATE),
+      frame(TEST_SESSION_ID, { sessionUpdate: 'subagent_update', sessionId: 'sub-1', state: { state: 'idle', stopReason: 'end_turn' }, capabilities: { cancel: null } }),
+      frame(TEST_SESSION_ID, { sessionUpdate: 'session_message', messageId: 'messageId', senderSessionId: 'sub-1', recipientSessionId: TEST_SESSION_ID, content: [{ type: 'text', text: FINAL_TEXT }] }),
+    ])
+    // The task's two views name each other.
+    const [outgoing, incoming] = updatesOf(fixture).flatMap(({ update }) => (update.sessionUpdate === 'session_message' ? [update] : []))
+    expect(outgoing?.recipientMessageId).toBe(incoming?.messageId)
+    expect(incoming?.senderMessageId).toBe(outgoing?.messageId)
+  })
+
+  it('asks permission on the subagent id, reporting it requires_action until the answer', async () => {
+    const { fixture, main, subagents } = await startScenario({ exposed: true })
+    fixture.setPermissionResponse({ outcome: { outcome: 'selected', optionId: PERMISSION_OPTION_ALLOW_ONCE } })
+    announceStarts(main, ['tc-1'])
+    await start(main, 'tc-1')
+    const subagent = await promptSent(subagents[0])
+    subagent.emit({ type: 'agent_start' } as never)
+    subagent.emit({ type: 'tool_execution_start', toolCallId: BASH_CALL_ID, toolName: 'bash', args: { command: 'ls' } } as never)
+    await fixture.flushAnnouncements()
+    fixture.clearTranscript()
+
+    await subagent.requestUi({ type: 'extension_ui_request', id: 'gate-1', method: 'select', title: encodeSentinelTitle({ toolCallId: BASH_CALL_ID, toolName: 'bash' }), options: [] })
+
+    await vi.waitFor(() => expect(fixture.transcript()).toHaveLength(3))
+    expect(fixture.transcript().map((entry) => [entry.method, entry.params])).toEqual([
+      [acp.methods.client.session.update, { sessionId: TEST_SESSION_ID, update: { sessionUpdate: 'subagent_update', sessionId: 'sub-1', state: { state: 'requires_action' } } }],
+      [acp.methods.client.session.requestPermission, expect.objectContaining({ sessionId: 'sub-1', toolCall: expect.objectContaining({ toolCallId: BASH_CALL_ID }) })],
+      [acp.methods.client.session.update, { sessionId: TEST_SESSION_ID, update: { sessionUpdate: 'subagent_update', sessionId: 'sub-1', state: RUNNING } }],
+    ])
+  })
+
+  it('reports a subagent whose Pi exits mid-turn idle with the error', async () => {
+    const { fixture, main, subagents } = await startScenario({ exposed: true })
+    announceStarts(main, ['tc-1'])
+    await start(main, 'tc-1')
+    const subagent = await promptSent(subagents[0])
+
+    subagent.exit(new Error('Pi exited with code 1'))
+
+    await vi.waitFor(() => expect(stateUpdates(fixture)).toHaveLength(2))
+    expect(stateUpdates(fixture)[1]).toEqual({
+      sessionUpdate: 'subagent_update',
+      sessionId: 'sub-1',
+      state: { state: 'idle', stopReason: 'error', error: { code: JSONRPC_INTERNAL_ERROR, message: 'Pi exited with code 1' } },
+      capabilities: { cancel: null },
+    })
+  })
+
+  it('takes session/cancel on a running subagent for it alone, and ignores one on an idle subagent', async () => {
+    const { fixture, main, subagents } = await startScenario({ exposed: true })
+    announceStarts(main, ['tc-1', 'tc-2'])
+    await start(main, 'tc-1')
+    await start(main, 'tc-2', params({ title: 'Tests' }))
+    const [first, second] = [await promptSent(subagents[0]), await promptSent(subagents[1])]
+    first.emit({ type: 'agent_start' } as never)
+
+    await fixture.client.notify(acp.methods.agent.session.cancel, { sessionId: 'sub-1' })
+    await vi.waitFor(() => expect(commandTypes(first)).toContain('abort'))
+    first.emit({ type: 'agent_settled', aborted: true } as never)
+    await finished(first)
+
+    expect(stateUpdates(fixture).at(-1)).toEqual({
+      sessionUpdate: 'subagent_update',
+      sessionId: 'sub-1',
+      state: { state: 'idle', stopReason: 'cancelled' },
+      capabilities: { cancel: null },
+    })
+    await fixture.client.notify(acp.methods.agent.session.cancel, { sessionId: 'sub-1' })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(commandCount(first, 'abort')).toBe(1)
+    expect(commandTypes(second)).not.toContain('abort')
+    expect(commandTypes(main)).not.toContain('abort')
+  })
+
+  it('reports message_subagent running an idle subagent again, with the message and its reference', async () => {
+    const { fixture, main, subagents } = await startScenario({ exposed: true })
+    announceStarts(main, ['tc-1'])
+    await start(main, 'tc-1')
+    const subagent = await promptSent(subagents[0])
+    runTurn(subagent, FINAL_TEXT)
+    await finished(subagent)
+    announce(main, 'tc-m', SUBAGENT_TOOL_MESSAGE)
+    await fixture.flushAnnouncements()
+    fixture.clearTranscript()
+
+    const answer = valueOf(await message(main, 'tc-m', 'sub-1')) as { text: string; details: unknown }
+    endTool(main, 'tc-m', SUBAGENT_TOOL_MESSAGE, answer.text, answer.details)
+
+    await vi.waitFor(() => expect(fixture.transcript()).toHaveLength(4))
+    expect(fixture.transcript(MESSAGE_IDS)).toEqual([
+      frame(TEST_SESSION_ID, { sessionUpdate: 'subagent_update', sessionId: 'sub-1', state: RUNNING, capabilities: { cancel: {} } }),
+      frame(TEST_SESSION_ID, { sessionUpdate: 'session_message', messageId: 'messageId', senderSessionId: TEST_SESSION_ID, recipientSessionId: 'sub-1', recipientMessageId: 'recipientMessageId', content: [{ type: 'text', text: FOLLOW_UP }] }),
+      frame('sub-1', { sessionUpdate: 'session_message', messageId: 'messageId', senderSessionId: TEST_SESSION_ID, recipientSessionId: 'sub-1', senderMessageId: 'senderMessageId', content: [{ type: 'text', text: FOLLOW_UP }] }),
+      frame(TEST_SESSION_ID, expect.objectContaining({ toolCallId: 'tc-m', content: [{ type: 'content', content: { type: 'text', text: answer.text } }, { type: 'session', sessionId: 'sub-1' }] })),
+    ])
+  })
+
+  it('refuses every other session method naming a subagent with -32602', async () => {
+    const { fixture, main, subagents } = await startScenario({ exposed: true })
+    announceStarts(main, ['tc-1'])
+    await start(main, 'tc-1')
+    await promptSent(subagents[0])
+    const sessionId = 'sub-1'
+    const requests: Array<[string, () => Promise<unknown>]> = [
+      ['session/prompt', () => fixture.client.request(acp.methods.agent.session.prompt, { sessionId, prompt: [{ type: 'text', text: FOLLOW_UP }] })],
+      ['session/load', () => fixture.client.request(acp.methods.agent.session.load, { sessionId, cwd: CWD, mcpServers: [] })],
+      ['session/resume', () => fixture.client.request(acp.methods.agent.session.resume, { sessionId, cwd: CWD, mcpServers: [] })],
+      ['session/close', () => fixture.client.request(acp.methods.agent.session.close, { sessionId })],
+      ['session/delete', () => fixture.client.request(acp.methods.agent.session.delete, { sessionId })],
+      ['session/set_config_option', () => fixture.client.request(acp.methods.agent.session.setConfigOption, { sessionId, configId: CONFIG_ID_THOUGHT_LEVEL, value: TEST_THINKING_LEVEL })],
+      ['session/fork', () => fixture.client.request(acp.methods.agent.session.fork, { sessionId, cwd: CWD, mcpServers: [] })],
+    ]
+
+    for (const [method, request] of requests) {
+      await expect(request(), method).rejects.toMatchObject({
+        code: JSONRPC_INVALID_PARAMS,
+        message: `session "${sessionId}" is a subagent session run by its parent session; a client may only cancel it`,
+      })
+    }
+    expect(prompts(subagents[0] as FakePiClient)).toEqual([TASK])
+  })
+})
+
+describe('a client that does not advertise subagents', () => {
+  const DELEGATE = 'Delegate the call site search'
+  /** The prompted turn calls start_subagent and stays open until the test settles it. */
+  const delegatingPrompt: FakePiSpec['onPrompt'] = (emit) => {
+    emit({ type: 'agent_start' } as never)
+    emit({ type: 'message_end', message: { role: 'user', content: DELEGATE } } as never)
+    emit({ type: 'tool_execution_start', toolCallId: 'tc-1', toolName: SUBAGENT_TOOL_START, args: {} } as never)
+  }
+  // Read 1 ends the prompted turn; read 3 ends the result turn, which spent one turn's tokens more.
+  const twoTurnStats: FakePiSpec['stats'] = (read) =>
+    read < 3
+      ? {}
+      : {
+          tokens: Object.fromEntries(
+            Object.entries(DEFAULT_STATS.tokens).map(([key, value]) => [key, value + 2 * DEFAULT_TURN_TOKENS[key as keyof typeof DEFAULT_TURN_TOKENS]]),
+          ) as typeof DEFAULT_STATS.tokens,
+        }
+
+  /** A prompt whose turn starts one subagent and settles with it still running. */
+  async function delegate(scenario: Scenario, signal?: AbortSignal): Promise<{ response: Promise<unknown>; subagent: FakePiClient }> {
+    const { fixture, main, subagents } = scenario
+    const params = { sessionId: TEST_SESSION_ID, prompt: [{ type: 'text' as const, text: DELEGATE }] }
+    const response =
+      signal === undefined
+        ? fixture.client.request(acp.methods.agent.session.prompt, params)
+        : fixture.server.prompt({ params, signal, sink: v1ClientSink(fixture.agent) })
+    await vi.waitFor(() => expect(commandTypes(main)).toContain('prompt'))
+    await start(main, 'tc-1')
+    endTool(main, 'tc-1', SUBAGENT_TOOL_START, STARTED_TEXT, { subagentId: 'sub-1', title: TITLE })
+    settleMainTurn(main, [])
+    return { response, subagent: await promptSent(subagents[0]) }
+  }
+
+  /** The subagent's finish reaches the extension, which reopens its channel before Pi starts the result turn. */
+  async function deliverFinish(main: FakePiClient, channel: Promise<RpcExtensionUIResponse>): Promise<void> {
+    await channel
+    void dialog(main, EVENTS_TITLE)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  }
+
+  it('gets none of the subagent frames, and its prompt stays open until the result turn has streamed', async () => {
+    const scenario = await startScenario({ mainSpec: { onPrompt: delegatingPrompt, stats: twoTurnStats } })
+    const { fixture, main } = scenario
+    const channel = dialog(main, EVENTS_TITLE)
+    const { response, subagent } = await delegate(scenario)
+    let answered = false
+    void response.then(() => {
+      answered = true
+    })
+
+    runTurn(subagent, FINAL_TEXT)
+    await deliverFinish(main, channel)
+    expect(answered).toBe(false)
+    runResultTurn(main, 'The subagent found two call sites')
+
+    await expect(response).resolves.toEqual({
+      stopReason: 'end_turn',
+      usage: Object.fromEntries(Object.entries(DEFAULT_TURN_USAGE).map(([key, value]) => [key, 2 * (value as number)])),
+    })
+    expect(updatesOf(fixture).map(({ sessionId, update }) => [sessionId, update.sessionUpdate])).toEqual([
+      [TEST_SESSION_ID, 'tool_call'],
+      [TEST_SESSION_ID, 'tool_call_update'],
+      [TEST_SESSION_ID, 'usage_update'],
+      [TEST_SESSION_ID, 'agent_message_chunk'],
+      [TEST_SESSION_ID, 'usage_update'],
+    ])
+    expect(JSON.stringify(fixture.transcript())).not.toContain('"type":"session"')
+  })
+
+  it('fails a held prompt with the error of a result turn that fails', async () => {
+    const scenario = await startScenario({ mainSpec: { onPrompt: delegatingPrompt } })
+    const { main } = scenario
+    const channel = dialog(main, EVENTS_TITLE)
+    const { response, subagent } = await delegate(scenario)
+
+    runTurn(subagent, FINAL_TEXT)
+    await deliverFinish(main, channel)
+    runResultTurn(main, '', 'error', 'provider overloaded')
+
+    await expect(response).rejects.toMatchObject({ code: JSONRPC_INTERNAL_ERROR, message: 'provider overloaded' })
+  })
+
+  it('answers a held prompt once Pi has reported no result message within the bound', async () => {
+    const scenario = await startScenario({ mainSpec: { onPrompt: delegatingPrompt } })
+    const { main } = scenario
+    const channel = dialog(main, EVENTS_TITLE)
+    const { response, subagent } = await delegate(scenario)
+    let answered = false
+    void response.then(() => {
+      answered = true
+    })
+    runTurn(subagent, FINAL_TEXT)
+    await channel
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    void dialog(main, EVENTS_TITLE)
+    await vi.advanceTimersByTimeAsync(SUBAGENT_RESULT_REPORT_TIMEOUT_MS - 1)
+    expect(answered).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
+    vi.useRealTimers()
+
+    await expect(response).resolves.toMatchObject({ stopReason: 'end_turn' })
+  })
+
+  it('answers a prompt held past a session/cancel cancelled once the cancelled result turn has run', async () => {
+    const scenario = await startScenario({ mainSpec: { onPrompt: delegatingPrompt } })
+    const { fixture, main } = scenario
+    const channel = dialog(main, EVENTS_TITLE)
+    const { response, subagent } = await delegate(scenario)
+
+    await fixture.client.notify(acp.methods.agent.session.cancel, { sessionId: TEST_SESSION_ID })
+    await vi.waitFor(() => expect(commandTypes(subagent)).toContain('abort'))
+    subagent.emit({ type: 'agent_settled', aborted: true } as never)
+    await deliverFinish(main, channel)
+    runResultTurn(main, 'The subagent was cancelled')
+
+    await expect(response).resolves.toMatchObject({ stopReason: 'cancelled' })
+  })
+
+  it('answers a prompt cancelled through its own abort at once, leaving the subagent running', async () => {
+    const scenario = await startScenario({ mainSpec: { onPrompt: delegatingPrompt } })
+    const controller = new AbortController()
+    const { response, subagent } = await delegate(scenario, controller.signal)
+
+    controller.abort()
+
+    await expect(response).resolves.toEqual({ stopReason: 'cancelled' })
+    expect(commandTypes(subagent)).not.toContain('abort')
   })
 })
 

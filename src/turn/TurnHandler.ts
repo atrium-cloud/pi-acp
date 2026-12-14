@@ -52,6 +52,8 @@ export interface TurnHandlerOptions {
   /** Called with each user message Pi reports, as Pi stores it; a run with
    * steered messages reports several. */
   readonly onUserMessage?: (message: unknown) => void
+  /** Whether a subagent tool's completing update names its subagents. */
+  readonly sessionReferences?: boolean
 }
 
 /** Translates one Pi turn into ACP `session/update`s and a final `StopReason`.
@@ -72,6 +74,7 @@ export class TurnHandler implements TurnEventSink {
   private readonly messageIds: ChunkMessageIds | undefined
   private readonly onUpdate: ((update: SessionUpdate) => void) | undefined
   private readonly onUserMessage: ((message: unknown) => void) | undefined
+  private readonly sessionReferences: boolean
 
   private done = false
   private startSeen = false
@@ -101,6 +104,7 @@ export class TurnHandler implements TurnEventSink {
     this.messageIds = options.mintMessageId === undefined ? undefined : new ChunkMessageIds(options.mintMessageId)
     this.onUpdate = options.onUpdate
     this.onUserMessage = options.onUserMessage
+    this.sessionReferences = options.sessionReferences === true
     this.settled = new Promise<StopReason>((resolve, reject) => {
       this.resolve = resolve
       this.reject = reject
@@ -220,6 +224,7 @@ export class TurnHandler implements TurnEventSink {
             result: event.result,
             isError: event.isError,
             args: cached?.args,
+            sessionReferences: this.sessionReferences,
           }),
         )
         this.announcedToolCalls.delete(event.toolCallId)

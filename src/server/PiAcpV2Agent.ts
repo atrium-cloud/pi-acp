@@ -179,7 +179,7 @@ export class PiAcpV2Agent {
   }
 
   private initialize(): acpV2.InitializeResponse {
-    this.server.setClientProfile({ notices: true, cursors: false, chunkMessageIds: true })
+    this.server.setClientProfile({ notices: true, cursors: false, chunkMessageIds: true, subagents: false })
     return {
       protocolVersion: acpV2.PROTOCOL_VERSION,
       info: { name: AGENT_NAME, title: AGENT_TITLE, version: AGENT_VERSION },
@@ -217,6 +217,7 @@ export class PiAcpV2Agent {
    * and synchronizes its current state, all ahead of the response. From the
    * request until the state snapshot, every other frame of the session waits. */
   private async resumeSession(params: acpV2.ResumeSessionRequest): Promise<acpV2.ResumeSessionResponse> {
+    this.server.refuseSubagentSession(params.sessionId)
     const replay = replayRequested(params.replayFrom)
     assertSupportedSetup(RESUME_SESSION_METHOD, params)
     const sessionId = params.sessionId
@@ -285,6 +286,7 @@ export class PiAcpV2Agent {
     params: acpV2.SetSessionConfigOptionRequest,
   ): Promise<acpV2.SetSessionConfigOptionResponse> {
     const sessionId = params.sessionId
+    this.server.refuseSubagentSession(sessionId)
     if (this.server.connectionOf(sessionId) === undefined) throw acpV2.RequestError.sessionNotFound(sessionId)
     if (!acpV2.SetSessionConfigOptionRequest.isId(params)) {
       throw invalidParams(`${acpV2.methods.agent.session.setConfigOption}: ${params.type} config option values are not offered`)
@@ -301,6 +303,7 @@ export class PiAcpV2Agent {
   private async prompt(context: acpV2.AgentRequestContext<acpV2.PromptRequest>): Promise<acpV2.PromptResponse> {
     const { sessionId, prompt: content } = context.params
     const key = context.params.idempotencyKey ?? undefined
+    this.server.refuseSubagentSession(sessionId)
     // Captured once: a close drops the session from the server before its run settles.
     const connection = this.server.connectionOf(sessionId)
     if (connection === undefined) throw acpV2.RequestError.sessionNotFound(sessionId)
@@ -702,6 +705,7 @@ export class PiAcpV2Agent {
    * inserted is answered -32800 before the response, and nothing of the
    * session after it. */
   private async closeSession(sessionId: string): Promise<acpV2.CloseSessionResponse> {
+    this.server.refuseSubagentSession(sessionId)
     if (this.server.connectionOf(sessionId) === undefined) {
       // An earlier close may still be sending the run's final frames.
       await this.promptSettled(sessionId)
@@ -718,6 +722,7 @@ export class PiAcpV2Agent {
 
   /** The core delete closes a live session first, which settles its run like a close. */
   private async deleteSession(sessionId: string): Promise<acpV2.DeleteSessionResponse> {
+    this.server.refuseSubagentSession(sessionId)
     const sink = this.requireSink()
     sink.cancelPermissions(sessionId)
     await this.server.deleteSession({ params: { sessionId } })

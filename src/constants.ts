@@ -339,6 +339,9 @@ export const MS_PER_SECOND = 1_000
 export const SUBAGENT_EXTENSION_FILENAME = 'subagents.mjs'
 /** The `customType` of the message that hands a subagent's result to its main agent. */
 export const SUBAGENT_RESULT_MESSAGE_TYPE = 'pi-acp-subagent-result'
+/** How long a delivered finish may go without Pi reporting its result message;
+ * the run it triggers can compact first, as a prompt's preflight can. */
+export const SUBAGENT_RESULT_REPORT_TIMEOUT_MS = PROMPT_ACK_TIMEOUT_MS
 /** The `kind` of the usage record a subagent's turn adds to its main session. */
 export const SUBAGENT_USAGE_KIND = 'subagent'
 /** How a subagent turn that failed ended, beside ACP's stop reasons. */

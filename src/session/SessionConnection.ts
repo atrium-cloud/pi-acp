@@ -36,6 +36,7 @@ import {
   type ProviderModels,
   SELF_STARTED_TURN_NOTICE_SEVERITY,
   selfStartedTurnFailedLogLine,
+  SUBAGENT_RESULT_MESSAGE_TYPE,
   SUBAGENT_SENTINEL_PREFIX,
   subagentLogLine,
 } from '../constants.js'
@@ -116,6 +117,8 @@ export interface SubagentHost {
   piStopped(connection: SessionConnection, ended: boolean): void
   /** The session's turn was asked to abort; Pi ends that turn's dialogs unannounced. */
   turnCancelled(connection: SessionConnection): void
+  /** Pi reported a subagent result message, the one a delivered finish turns into. */
+  resultReported(connection: SessionConnection): void
 }
 
 /** A started Pi subprocess and what a session is built from. */
@@ -207,7 +210,10 @@ export class SessionConnection {
   private readonly sink: ClientSink
   private readonly clientSupportsNotices: boolean
   private readonly clientSupportsCursors: boolean
-  private readonly chunkMessageIds: boolean
+  /** Whether streamed chunks carry a `messageId`. */
+  readonly chunkMessageIds: boolean
+  /** Whether the client takes this session's subagents as ACP subagent sessions. */
+  readonly exposesSubagents: boolean
   /** Read at use, since a parent process can replace it while the session lives. */
   private readonly launchEnvironment: () => LaunchEnvironment
   private readonly relaunch: Relaunch
@@ -234,6 +240,7 @@ export class SessionConnection {
   private activeTurn: TurnEventSink | null = null
   /** The self-started turn until its end-of-turn work is done; `done` never rejects. */
   private selfStartedTurn: { readonly turn: TurnHandler; readonly done: Promise<void> } | null = null
+  private readonly selfStartedTurnListeners = new Set<(outcome: Promise<PromptOutcome>) => void>()
   private readonly onSelfStartedTurn: SelfStartedTurnHook | undefined
   private readonly subagentHost: SubagentHost | undefined
   /** Tool names the client allowed always. */
@@ -284,6 +291,7 @@ export class SessionConnection {
     clientSupportsNotices: boolean
     clientSupportsCursors: boolean
     chunkMessageIds: boolean
+    clientSupportsSubagents: boolean
     launchEnvironment: () => LaunchEnvironment
     mcpServers: readonly McpServerSpec[]
     relaunch: Relaunch
@@ -295,6 +303,7 @@ export class SessionConnection {
     this.clientSupportsNotices = init.clientSupportsNotices
     this.clientSupportsCursors = init.clientSupportsCursors
     this.chunkMessageIds = init.chunkMessageIds
+    this.exposesSubagents = init.clientSupportsSubagents
     this.launchEnvironment = init.launchEnvironment
     this.mcpServers = init.mcpServers
     this.relaunch = init.relaunch
@@ -366,6 +375,13 @@ export class SessionConnection {
       this.relaunchIfStale()
       this.armIdleTimer()
     }
+  }
+
+  /** Hands `listener` the outcome of each self-started turn as it starts, until the
+   * returned stop runs. It runs inline at `agent_start`, so it must not throw. */
+  watchSelfStartedTurns(listener: (outcome: Promise<PromptOutcome>) => void): () => void {
+    this.selfStartedTurnListeners.add(listener)
+    return () => this.selfStartedTurnListeners.delete(listener)
   }
 
   /** True from a teardown until a wake: Pi's queues went with the stopped subprocess. */
@@ -552,6 +568,12 @@ export class SessionConnection {
         if ('role' in event.message && event.message.role === 'user') this.steerLedger.userMessageStarted()
         this.activeTurn?.handleEvent(event)
         return
+      case 'message_end':
+        if ('role' in event.message && event.message.role === 'custom' && event.message.customType === SUBAGENT_RESULT_MESSAGE_TYPE) {
+          this.subagentHost?.resultReported(this)
+        }
+        this.activeTurn?.handleEvent(event)
+        return
       case 'agent_start':
         if (this.canServeSelfStartedTurn) this.serveSelfStartedTurn(event)
         else this.activeTurn?.handleEvent(event)
@@ -562,7 +584,6 @@ export class SessionConnection {
       case 'turn_start':
       case 'turn_end':
       case 'message_update':
-      case 'message_end':
       case 'tool_execution_start':
       case 'tool_execution_update':
       case 'tool_execution_end':
@@ -672,6 +693,7 @@ export class SessionConnection {
       cwd: this.cwd,
       requestAbort: () => this.requestAbort(),
       mintMessageId: this.chunkMessageIds ? uuidv7 : undefined,
+      sessionReferences: this.exposesSubagents,
       onUpdate: (update) => this.track(update),
       onUserMessage: (message) => {
         this.lastReportedUserMessage = message
@@ -771,6 +793,7 @@ export class SessionConnection {
       cwd: this.cwd,
       requestAbort: () => this.requestAbort(),
       mintMessageId: this.chunkMessageIds ? uuidv7 : undefined,
+      sessionReferences: this.exposesSubagents,
       onUpdate: (update) => this.track(update),
       onUserMessage: (message) => {
         this.lastReportedUserMessage = message
@@ -794,6 +817,7 @@ export class SessionConnection {
     this.onSelfStartedTurn?.({ sessionId: this.sessionId, outcome }, (hook) => {
       onUserMessage = hook
     })
+    for (const listener of this.selfStartedTurnListeners) listener(outcome)
     // Marks the turn started, as it does a prompted one; no prompt ack arms a start timer.
     turn.handleEvent(start)
   }

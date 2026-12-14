@@ -97,6 +97,7 @@ import { deriveTitle } from '../session/title.js'
 import { WarmSpare } from '../session/warmSpare.js'
 import { SubagentRuntime } from '../subagents/SubagentRuntime.js'
 import { entryIdOfCursor } from '../turn/cursors.js'
+import { addUsage } from '../turn/mappers.js'
 import { type FlattenedPrompt, flattenPromptContent } from '../turn/promptContent.js'
 import { type ClientSink, v1ClientSink } from './clientSink.js'
 import { toRequestError } from './errors.js'
@@ -149,13 +150,28 @@ export interface PiAcpServerOptions {
   readonly subagentLimit?: number | undefined
 }
 
-/** What the client takes: `notice` updates, `cursor_update`s and replay ids, and
- * a `messageId` on every streamed chunk. */
+/** What the client takes: `notice` updates, `cursor_update`s and replay ids, a
+ * `messageId` on every streamed chunk, and subagent sessions. */
 export interface ClientProfile {
   readonly notices: boolean
   readonly cursors: boolean
   readonly chunkMessageIds: boolean
+  readonly subagents: boolean
 }
+
+/** A v1 prompt held while its session's subagents work; a `session/cancel`
+ * meanwhile makes it answer `cancelled`. */
+interface PromptHold {
+  readonly sessionId: string
+  cancelled: boolean
+  /** Self-started turns not yet counted, oldest first. */
+  readonly turns: Promise<PromptOutcome>[]
+  /** Wakes the hold for a turn that started. */
+  wake: () => void
+}
+
+const ABORTED = Symbol('aborted')
+const CANCELLED_PROMPT: PromptOutcome = { stopReason: 'cancelled', usage: undefined }
 
 /** A registered session, its subprocess live or stopped at idle. The setup
  * request rides along so a warm spare refilled after a prompt starts like it. */
@@ -170,8 +186,9 @@ export class PiAcpServer {
   private readonly warmSpare: WarmSpare | undefined
   private readonly catalogRefresher: CatalogRefresher | undefined
   private readonly subagents: SubagentRuntime | undefined
+  private readonly holds = new Set<PromptHold>()
   private stopped = false
-  private clientProfile: ClientProfile = { notices: false, cursors: false, chunkMessageIds: false }
+  private clientProfile: ClientProfile = { notices: false, cursors: false, chunkMessageIds: false, subagents: false }
   private selfStartedTurnHook: SelfStartedTurnHook | undefined
   /** Replaced whole by each launch env request; every later Pi launch reads it. */
   private launchEnvironment: LaunchEnvironment
@@ -292,6 +309,7 @@ export class PiAcpServer {
       notices: (params.clientCapabilities?.session?.notices ?? null) !== null,
       cursors,
       chunkMessageIds: cursors,
+      subagents: (params.clientCapabilities?.subagents ?? null) !== null,
     })
     return {
       protocolVersion: PROTOCOL_VERSION,
@@ -400,6 +418,7 @@ export class PiAcpServer {
    * promptable when this returns. */
   async forkSession(context: { params: ForkSessionRequest; sink: ClientSink }): Promise<ForkSessionResponse> {
     const request = context.params
+    this.refuseSubagentSession(request.sessionId)
     validateSessionRequest(request)
     const instructions = forkInstructions(request._meta)
 
@@ -444,6 +463,7 @@ export class PiAcpServer {
 
   async closeSession(context: { params: CloseSessionRequest }): Promise<CloseSessionResponse> {
     const sessionId = context.params.sessionId
+    this.refuseSubagentSession(sessionId)
     const session = this.sessions.get(sessionId)
     if (session === undefined) throw invalidParams(`unknown session "${sessionId}"`)
     // Dropped before the teardown so a concurrent request sees it gone rather
@@ -455,6 +475,7 @@ export class PiAcpServer {
 
   async deleteSession(context: { params: DeleteSessionRequest }): Promise<DeleteSessionResponse> {
     const sessionId = context.params.sessionId
+    this.refuseSubagentSession(sessionId)
     // Looked up before the close so a lookup error leaves a live session running,
     // and again after it so a file Pi flushes on exit is found.
     let sessionFile = await findSessionFile({ dirs: this.options.sessionDirs, id: sessionId })
@@ -472,6 +493,7 @@ export class PiAcpServer {
     params: SetSessionConfigOptionRequest
   }): Promise<SetSessionConfigOptionResponse> {
     const params = context.params
+    this.refuseSubagentSession(params.sessionId)
     const session = this.sessions.get(params.sessionId)
     if (session === undefined) throw invalidParams(`unknown session "${params.sessionId}"`)
     if ('type' in params && params.type === 'boolean') {
@@ -486,16 +508,25 @@ export class PiAcpServer {
 
   async prompt(context: { params: PromptRequest; signal: AbortSignal; sink: ClientSink }): Promise<PromptResponse> {
     const sessionId = context.params.sessionId
+    this.refuseSubagentSession(sessionId)
     // Before the flatten, so an unknown session is refused ahead of its content.
-    this.registeredSession(sessionId)
+    const connection = this.registeredSession(sessionId).connection
     const prompt = flattenPromptContent(context.params.prompt)
-    const { stopReason, usage, promptCursorId } = await this.promptSession({ sessionId, prompt, signal: context.signal, sink: context.sink })
-    return {
-      stopReason,
-      ...(usage === undefined ? {} : { usage }),
-      ...(promptCursorId === undefined
-        ? {}
-        : { _meta: { [META_KEY_ACP_STACK_NAMESPACE]: { [META_KEY_PROMPT_CURSOR_ID]: promptCursorId } } }),
+    // A client that takes no subagent sessions can show a turn only inside a prompt.
+    if (this.clientProfile.subagents) return toPromptResponse(await this.promptSession({ sessionId, prompt, signal: context.signal, sink: context.sink }))
+    const hold: PromptHold = { sessionId, cancelled: false, turns: [], wake: () => {} }
+    // Watched from the start, since a turn can start and end in the prompted turn's usage reads.
+    const unwatch = connection.watchSelfStartedTurns((outcome) => {
+      hold.turns.push(outcome)
+      hold.wake()
+    })
+    this.holds.add(hold)
+    try {
+      const prompted = await this.promptSession({ sessionId, prompt, signal: context.signal, sink: context.sink })
+      return toPromptResponse(await this.holdWhileSubagentsWork(hold, connection, prompted, context.signal))
+    } finally {
+      unwatch()
+      this.holds.delete(hold)
     }
   }
 
@@ -519,10 +550,21 @@ export class PiAcpServer {
     return this.sessions.get(sessionId)?.connection
   }
 
-  /** Cancels the session's turn and every subagent it runs. */
+  /** Cancels the session's turn and every subagent it runs, or the one subagent it names. */
   cancel(params: CancelNotification): void {
+    if (this.subagents?.cancelSubagent(params.sessionId) === true) return
+    for (const hold of this.holds) {
+      if (hold.sessionId === params.sessionId) hold.cancelled = true
+    }
     this.sessions.get(params.sessionId)?.connection.cancel()
     this.cancelSubagents(params.sessionId)
+  }
+
+  /** Every session method but `session/cancel` refuses a subagent's id: its parent runs it. */
+  refuseSubagentSession(sessionId: string): void {
+    if (this.subagents?.isSubagent(sessionId) === true) {
+      throw invalidParams(`session "${sessionId}" is a subagent session run by its parent session; a client may only cancel it`)
+    }
   }
 
   cancelSubagents(sessionId: string): void {
@@ -539,6 +581,44 @@ export class PiAcpServer {
     )
   }
 
+  /** Keeps a v1 prompt open past its turn while the session's subagents work, so
+   * the turns their results start stream inside it. Answers with the last turn's
+   * stop reason and the summed usage; its own abort answers `cancelled` at once. */
+  private async holdWhileSubagentsWork(
+    hold: PromptHold,
+    connection: SessionConnection,
+    prompted: PromptOutcome,
+    signal: AbortSignal,
+  ): Promise<PromptOutcome> {
+    const subagents = this.subagents
+    if (subagents === undefined) return prompted
+    const aborted = new Promise<typeof ABORTED>((resolve) => {
+      if (signal.aborted) resolve(ABORTED)
+      else signal.addEventListener('abort', () => resolve(ABORTED), { once: true })
+    })
+    let { stopReason, usage } = prompted
+    let held = false
+    for (;;) {
+      if (signal.aborted) return CANCELLED_PROMPT
+      const turn = hold.turns.shift()
+      if (turn !== undefined) {
+        held = true
+        const outcome = await Promise.race([turn, aborted])
+        if (outcome === ABORTED) return CANCELLED_PROMPT
+        stopReason = outcome.stopReason
+        usage = addUsage(usage, outcome.usage)
+        continue
+      }
+      if (!subagents.hasWork(connection)) break
+      held = true
+      const started = new Promise<void>((resolve) => {
+        hold.wake = resolve
+      })
+      await Promise.race([subagents.untilNoWork(connection), started, aborted])
+    }
+    return { ...prompted, stopReason: held && hold.cancelled ? 'cancelled' : stopReason, usage }
+  }
+
   /** The shared `session/resume` and `session/load` path. A live id is reused
    * rather than opened twice: Pi takes no lock on the file, so a second
    * subprocess on it would interleave appends. */
@@ -546,6 +626,7 @@ export class PiAcpServer {
     request: ResumeSessionRequest | LoadSessionRequest,
     sink: ClientSink,
   ): Promise<LiveSession> {
+    this.refuseSubagentSession(request.sessionId)
     validateSessionRequest(request)
 
     const live = this.sessions.get(request.sessionId)
@@ -619,6 +700,7 @@ export class PiAcpServer {
       clientSupportsNotices: this.clientProfile.notices,
       clientSupportsCursors: this.clientProfile.cursors,
       chunkMessageIds: this.clientProfile.chunkMessageIds,
+      clientSupportsSubagents: this.clientProfile.subagents,
       gateExtensionPath: this.options.gateExtensionPath,
       promptKeyExtensionPath: this.options.promptKeyExtensionPath,
       mcpExtensionPath: this.options.mcpExtensionPath,
@@ -679,6 +761,16 @@ function parseLaunchEnvRequest(
       ? DEFAULT_SUBAGENT_LIMIT
       : (inherited.subagentLimit ?? DEFAULT_SUBAGENT_LIMIT)
   return { env, unset, hiddenProviders: new Set(hideProviders), providerModels, manualSessionTitles, subagents, subagentLimit }
+}
+
+function toPromptResponse({ stopReason, usage, promptCursorId }: PromptOutcome): PromptResponse {
+  return {
+    stopReason,
+    ...(usage === undefined ? {} : { usage }),
+    ...(promptCursorId === undefined
+      ? {}
+      : { _meta: { [META_KEY_ACP_STACK_NAMESPACE]: { [META_KEY_PROMPT_CURSOR_ID]: promptCursorId } } }),
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

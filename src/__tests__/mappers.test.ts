@@ -121,6 +121,36 @@ describe('tool call mappers', () => {
   })
 })
 
+describe('subagent tool session references', () => {
+  const ended = (toolName: string, details: unknown, options: { isError?: boolean; sessionReferences?: boolean } = {}): unknown =>
+    (toolCallEnded({
+      toolCallId: 'ts',
+      toolName,
+      result: { content: [{ type: 'text', text: 'reply' }], details },
+      isError: options.isError ?? false,
+      args: {},
+      sessionReferences: options.sessionReferences ?? true,
+    }) as { content?: unknown }).content
+  const text = { type: 'content', content: { type: 'text', text: 'reply' } }
+  const finish = { subagentId: 'sub-1', title: 'Call sites', outcome: 'end_turn', text: 'done' }
+
+  it.each([
+    ['start_subagent', { subagentId: 'sub-1', title: 'Call sites' }, ['sub-1']],
+    ['message_subagent', { subagentId: 'sub-1', title: 'Call sites', delivery: 'prompted' }, ['sub-1']],
+    ['wait_subagent', finish, ['sub-1']],
+    ['wait_subagent', { subagents: [{ subagentId: 'sub-1', title: 'Call sites', secondsRunning: 30, activity: '' }] }, []],
+    ['list_subagents', { subagents: [{ subagentId: 'sub-1', state: 'running' }, { subagentId: 'sub-2', state: 'running' }] }, ['sub-1', 'sub-2']],
+    ['read', { subagentId: 'sub-1' }, []],
+  ])('%s with %j names %j after its text', (toolName, details, sessionIds) => {
+    expect(ended(toolName, details)).toEqual([text, ...sessionIds.map((sessionId) => ({ type: 'session', sessionId }))])
+  })
+
+  it('names none for a failed call or a client that takes no subagent sessions', () => {
+    expect(ended('start_subagent', { subagentId: 'sub-1' }, { isError: true })).toEqual([text])
+    expect(ended('start_subagent', { subagentId: 'sub-1' }, { sessionReferences: false })).toEqual([text])
+  })
+})
+
 describe('shell tool terminal mappers', () => {
   const ANSI_OUT = '[32mok[0m\n'
   const partial = (text: string) => ({ content: [{ type: 'text', text }] })

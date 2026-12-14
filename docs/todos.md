@@ -133,8 +133,8 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
     - ACP surface
         - `subagent_update` on the main session announces a subagent before any of its traffic.
         - A subagent's updates and permission requests carry its own `sessionId`, which is its Pi session id.
-        - The task and the result are `session_message` updates; `start_subagent` itself is left out of the transcript once its subagent is announced.
-        - `message_subagent` and `wait_subagent` stay visible as tool calls with `session` content naming the subagent.
+        - The task and the result are `session_message` updates.
+        - The four tools stay visible as tool calls with `session` content naming the subagents they operate on.
         - A finished subagent reports `idle` with its stop reason, and stays addressable.
         - A client request naming a subagent is refused with `-32602`, except `session/cancel` while the subagent advertises it.
         - `session/list` returns main sessions only.
@@ -159,7 +159,16 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
             - A finish with no channel dialog open is queued and delivered when the extension opens the next one.
             - A subagent whose Pi exits mid-turn finishes with the error and no usage.
             - Until the ACP surface lands, a subagent's output stays inside the adapter and its permission requests reach the client on the main session.
-        - [ ] ACP surface for a client that advertises `subagents`, and the tool-call form for one that does not.
+        - [x] ACP surface for a client that advertises `subagents`, and the tool-call form for one that does not (v1).
+            - The four tools stay visible on the main session; each completed call names the subagents it operated on with `session` content.
+            - `subagent_update` carries the title, `running` with `capabilities.cancel`, `requires_action` around a permission request, and `idle` with the stop reason and `cancel` cleared.
+            - Forwarded on the subagent's id: message and thought chunks, tool calls, plans and `usage_update`; its session name becomes a title patch.
+            - A task is a linked `session_message` pair; a finished turn's final text is one from the subagent to the main session.
+            - `session/cancel` naming a running subagent stops that one; every other request naming one is `-32602`, on v2 too.
+            - A client without `subagents` has its `session/prompt` held while that session's subagents work and their result turns run.
+                - It answers with the last turn's stop reason and the summed usage; a later failed turn fails it.
+                - Its own cancel request answers `cancelled` at once and leaves the subagents running.
+            - A delivered finish Pi reports no message for within 300 s is taken as dropped, which ends the hold.
         - [x] `message_subagent`, `list_subagents`, `wait_subagent`.
             - `message_subagent` runs the message as an idle subagent's next prompt, under the limit, or steers it into a running one.
             - A finish goes to exactly one place: a live `wait_subagent`, else the event channel.

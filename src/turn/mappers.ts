@@ -9,6 +9,10 @@ import {
   SHELL_FAILURE_EXIT_CODE,
   SHELL_SUCCESS_EXIT_CODE,
   SHELL_TOOL_NAMES,
+  SUBAGENT_TOOL_LIST,
+  SUBAGENT_TOOL_MESSAGE,
+  SUBAGENT_TOOL_START,
+  SUBAGENT_TOOL_WAIT,
   TOOL_KIND_DEFAULT,
   TOOL_KIND_MAP,
   TOOL_NAME_EDIT,
@@ -32,6 +36,9 @@ export interface ToolEnd {
   readonly isError: boolean
   /** The input cached from `tool_execution_start`; `tool_execution_end` omits it. */
   readonly args: unknown
+  /** Whether a subagent tool's result names its subagents as `session` content,
+   * for a client that advertised `subagents`. */
+  readonly sessionReferences?: boolean
 }
 
 /** The result of folding one shell partial into the streamed output so far. */
@@ -100,10 +107,12 @@ export function shellProgress(toolCallId: string, partialResult: unknown, previo
  * output snapshot and exit ride `_meta`. */
 export function toolCallEnded(end: ToolEnd): SessionUpdate {
   if (isShellTool(end.toolName)) return shellEnded(end)
-  const content =
+  const ended =
     end.toolName === TOOL_NAME_EDIT && !end.isError
       ? (editDiffContent(end.args) ?? resultContent(end.result))
       : resultContent(end.result)
+  const references = end.sessionReferences === true && !end.isError ? subagentReferences(end.toolName, fieldOf(end.result, 'details')) : []
+  const content = references.length === 0 ? ended : [...(ended ?? []), ...references]
   return {
     sessionUpdate: 'tool_call_update',
     toolCallId: end.toolCallId,
@@ -137,6 +146,23 @@ export function turnUsage(before: SessionStats['tokens'], after: SessionStats['t
     cachedReadTokens: after.cacheRead - before.cacheRead,
     cachedWriteTokens: after.cacheWrite - before.cacheWrite,
     totalTokens: after.total - before.total,
+  }
+}
+
+/** Both turns' token counts added, the optional ones where either has them. */
+export function addUsage(left: Usage | undefined, right: Usage | undefined): Usage | undefined {
+  if (left === undefined || right === undefined) return left ?? right
+  const optional = (key: 'cachedReadTokens' | 'cachedWriteTokens' | 'thoughtTokens'): Partial<Usage> => {
+    const [a, b] = [left[key], right[key]]
+    return (a ?? null) === null && (b ?? null) === null ? {} : { [key]: (a ?? 0) + (b ?? 0) }
+  }
+  return {
+    inputTokens: left.inputTokens + right.inputTokens,
+    outputTokens: left.outputTokens + right.outputTokens,
+    totalTokens: left.totalTokens + right.totalTokens,
+    ...optional('cachedReadTokens'),
+    ...optional('cachedWriteTokens'),
+    ...optional('thoughtTokens'),
   }
 }
 
@@ -190,6 +216,24 @@ function shellOutcome(text: string, isError: boolean): { data: string; exitCode:
   const data = output === SHELL_EMPTY_OUTPUT_PLACEHOLDER ? '' : output
   if (match !== null) return { data, exitCode: Number(match[1]) }
   return { data, exitCode: isError ? SHELL_FAILURE_EXIT_CODE : SHELL_SUCCESS_EXIT_CODE }
+}
+
+/** The subagents a subagent tool's result `details` name: the one started,
+ * messaged or finished, or every one listed. A wait's progress snapshot names none. */
+function subagentReferences(toolName: string, details: unknown): ToolCallContent[] {
+  const reference = (sessionId: unknown): ToolCallContent[] => (typeof sessionId === 'string' ? [{ type: 'session', sessionId }] : [])
+  switch (toolName) {
+    case SUBAGENT_TOOL_START:
+    case SUBAGENT_TOOL_MESSAGE:
+    case SUBAGENT_TOOL_WAIT:
+      return reference(fieldOf(details, 'subagentId'))
+    case SUBAGENT_TOOL_LIST: {
+      const listed = fieldOf(details, 'subagents')
+      return Array.isArray(listed) ? listed.flatMap((entry) => reference(fieldOf(entry, 'subagentId'))) : []
+    }
+    default:
+      return []
+  }
 }
 
 function toolLocations(args: unknown): ToolCallLocation[] | undefined {

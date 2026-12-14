@@ -1,12 +1,13 @@
 import { join } from 'node:path'
 
-import type { SessionConfigOption, SessionUpdate, StopReason, Usage } from '@agentclientprotocol/sdk/unstable'
+import type { ContentBlock, SessionConfigOption, SessionUpdate, StopReason, Usage } from '@agentclientprotocol/sdk/unstable'
 
 import {
   CONFIG_ID_MODEL,
   CONFIG_ID_THOUGHT_LEVEL,
   ENV_PI_AGENT_DIR,
   ENV_SUBAGENT_LIMIT,
+  JSONRPC_INTERNAL_ERROR,
   META_KEY_ACP_STACK_NAMESPACE,
   META_KEY_TURN_COST,
   MS_PER_SECOND,
@@ -18,6 +19,7 @@ import {
   SUBAGENT_OPERATION_START,
   SUBAGENT_OPERATION_WAIT,
   SUBAGENT_OUTCOME_ERROR,
+  SUBAGENT_RESULT_REPORT_TIMEOUT_MS,
   SUBAGENT_SESSION_DIR_SEGMENTS,
   SUBAGENT_TOOL_LIST,
   SUBAGENT_TOOL_MESSAGE,
@@ -38,6 +40,7 @@ import type {
 } from '../session/SessionConnection.js'
 import { resolveAgentDir } from '../session/sessionDirectory.js'
 import { establishSession, type SessionSetupDeps, type SessionSetupRequest } from '../session/sessionSetup.js'
+import { uuidv7 } from '../session/uuidv7.js'
 import {
   type MessageParams,
   type StartAnswer,
@@ -172,6 +175,15 @@ interface MainSession {
   /** Releases the busy hold the session keeps while it has subagent work. */
   release: (() => void) | undefined
   ended: boolean
+  /** Whether the client takes its subagents as ACP subagent sessions. */
+  readonly exposed: boolean
+  /** Finishes answered to the channel whose result message Pi has not reported:
+   * the extension reopens the channel before the turn it triggered starts. */
+  unreported: number
+  /** Gives up on those once Pi has had long enough to start their turn. */
+  unreportedTimer: NodeJS.Timeout | undefined
+  /** Resolved once the session has no subagent work left. */
+  readonly idleWaiters: Set<() => void>
 }
 
 interface Subagent {
@@ -181,6 +193,11 @@ interface Subagent {
   readonly main: MainSession
   readonly connection: SessionConnection
   readonly recorder: SubagentRecorder
+  /** The title the client was last told, to skip an unchanged one. */
+  shownTitle: string
+  announced: boolean
+  /** Permission requests the client has not answered. */
+  pendingPermissions: number
   running: boolean
   /** How its last turn ended; undefined until one has. */
   lastOutcome: SubagentFinish['outcome'] | undefined
@@ -189,6 +206,8 @@ interface Subagent {
 }
 
 type TurnEnding = { readonly stopReason: StopReason; readonly usage: Usage | undefined } | { readonly error: unknown }
+
+type SubagentPatch = Omit<Extract<SessionUpdate, { sessionUpdate: 'subagent_update' }>, 'sessionUpdate' | 'sessionId'>
 
 // ── Recording sink ────────────────────────────────────────────────────────────
 
@@ -248,25 +267,11 @@ export class SubagentRecorder {
   }
 }
 
-/** A subagent's sink while subagents have no ACP surface: its updates only feed
- * the recorder, and its permission requests reach the client on the main
- * session's id. A sink that also forwards the updates can take its place. */
-export function recordingSink(recorder: SubagentRecorder, main: SessionConnection): ClientSink {
-  return {
-    update: (_sessionId, update) => {
-      recorder.observe(update)
-      return Promise.resolve()
-    },
-    requestPermission: (params, cancellationSignal) =>
-      main.clientSink.requestPermission({ ...params, sessionId: main.id }, cancellationSignal),
-  }
-}
-
 // ── Runtime ───────────────────────────────────────────────────────────────────
 
-/** Starts and runs the subagents of every main session and delivers their
- * finished turns. Subagents are sessions of their own that no client request can
- * name, so the server's session map never holds one. */
+/** Starts and runs the subagents of every main session and delivers their finished
+ * turns. A subagent is never in the server's session map: a client that advertised
+ * `subagents` sees it as a session it may only cancel, any other only as tool calls. */
 export class SubagentRuntime implements SubagentHost {
   private readonly options: SubagentRuntimeOptions
   /** Weak, since a warm spare opens its channel and may be dropped unregistered. */
@@ -316,8 +321,13 @@ export class SubagentRuntime implements SubagentHost {
     // A stopped Pi takes its dialogs with it; an answer written to one is lost.
     main.channel = undefined
     main.awaitingReopen = false
+    main.unreported = 0
+    clearTimeout(main.unreportedTimer)
     takeWait(main)?.cancel()
-    if (!ended) return
+    if (!ended) {
+      this.notifyIfNoWork(main)
+      return
+    }
     main.ended = true
     this.mains.delete(connection)
     main.undelivered.length = 0
@@ -332,6 +342,14 @@ export class SubagentRuntime implements SubagentHost {
     if (main !== undefined) takeWait(main)?.cancel()
   }
 
+  resultReported(connection: SessionConnection): void {
+    const main = this.mains.get(connection)
+    if (main === undefined || main.unreported === 0) return
+    main.unreported--
+    if (main.unreported === 0) clearTimeout(main.unreportedTimer)
+    this.updateHold(main)
+  }
+
   /** `session/cancel` on a main session: every running or starting subagent stops. */
   cancel(connection: SessionConnection): void {
     const main = this.mains.get(connection)
@@ -339,12 +357,36 @@ export class SubagentRuntime implements SubagentHost {
     takeWait(main)?.cancel()
     for (const start of main.starts) start.cancelled = true
     for (const subagent of main.subagents) {
-      if (!subagent.running) continue
-      // A steered message still in Pi's queue would outlive a plain abort.
-      subagent.connection.cancelClearingQueue().catch((error: unknown) => {
-        console.error(subagentLogLine(subagent.id, `failed to clear the subagent's queue on cancel: ${asMessage(error)}`))
-      })
+      if (subagent.running) stopTurn(subagent)
     }
+  }
+
+  /** Whether `sessionId` names a live subagent. */
+  isSubagent(sessionId: string): boolean {
+    return this.liveById(sessionId) !== undefined
+  }
+
+  /** `session/cancel` naming a subagent: a running one the client was shown stops
+   * alone, and anything else is ignored. False when no live subagent has the id. */
+  cancelSubagent(sessionId: string): boolean {
+    const subagent = this.liveById(sessionId)
+    if (subagent === undefined) return false
+    if (subagent.main.exposed && subagent.running) stopTurn(subagent)
+    return true
+  }
+
+  /** Whether the main session has a subagent starting or running, or a finish
+   * whose result turn has not started. */
+  hasWork(connection: SessionConnection): boolean {
+    const main = this.mains.get(connection)
+    return main !== undefined && hasWork(main)
+  }
+
+  /** Resolves once the main session has no subagent work left or has ended. */
+  untilNoWork(connection: SessionConnection): Promise<void> {
+    const main = this.mains.get(connection)
+    if (main === undefined || !hasWork(main)) return Promise.resolve()
+    return new Promise((resolve) => main.idleWaiters.add(resolve))
   }
 
   /** A changed launch env restarts each idle subagent's Pi on its next request. */
@@ -374,6 +416,10 @@ export class SubagentRuntime implements SubagentHost {
         toolCalls: new Set(),
         release: undefined,
         ended: false,
+        exposed: connection.exposesSubagents,
+        unreported: 0,
+        unreportedTimer: undefined,
+        idleWaiters: new Set(),
       }
       this.mains.set(connection, main)
     }
@@ -398,6 +444,7 @@ export class SubagentRuntime implements SubagentHost {
   private openChannel(main: MainSession, requestId: string): Promise<RpcExtensionUIResponse> {
     main.channel?.cancel()
     main.awaitingReopen = false
+    if (main.unreported > 0) this.armUnreportedTimer(main)
     return new Promise<RpcExtensionUIResponse>((resolve) => {
       main.channel = {
         answer: (value) => resolve({ type: 'extension_ui_response', id: requestId, value }),
@@ -422,6 +469,7 @@ export class SubagentRuntime implements SubagentHost {
     } else if (channel !== undefined) {
       main.channel = undefined
       main.awaitingReopen = true
+      main.unreported++
       channel.answer(JSON.stringify(event))
     }
   }
@@ -436,16 +484,12 @@ export class SubagentRuntime implements SubagentHost {
     return undefined
   }
 
-  /** A session with a subagent starting or running, or a finish not yet received,
-   * is kept from idle teardown and stale relaunch, since its Pi holds the channel.
+  /** A session with a subagent starting or running, or a finish Pi has not yet
+   * reported as a message, is kept from idle teardown and stale relaunch: its Pi
+   * holds the channel, then starts the result's turn a moment after taking it.
    * A pending wait needs no hold of its own: its turn keeps the session busy. */
   private updateHold(main: MainSession): void {
-    const working =
-      !main.ended &&
-      (main.starts.size > 0 ||
-        main.undelivered.length > 0 ||
-        main.awaitingReopen ||
-        [...main.subagents].some((subagent) => subagent.running))
+    const working = hasWork(main)
     if (working && main.release === undefined) {
       main.release = main.connection.holdBusy()
     } else if (!working && main.release !== undefined) {
@@ -453,6 +497,26 @@ export class SubagentRuntime implements SubagentHost {
       main.release = undefined
       release()
     }
+    this.notifyIfNoWork(main)
+  }
+
+  /** Pi drops a result whose run fails to start, or whose `sendMessage` throws,
+   * with no event the adapter sees. */
+  private armUnreportedTimer(main: MainSession): void {
+    clearTimeout(main.unreportedTimer)
+    main.unreportedTimer = setTimeout(() => {
+      main.unreportedTimer = undefined
+      console.error(subagentLogLine(main.connection.id, `Pi reported no result message for ${main.unreported} delivered finishes; taking them as dropped`))
+      main.unreported = 0
+      this.updateHold(main)
+    }, SUBAGENT_RESULT_REPORT_TIMEOUT_MS)
+    main.unreportedTimer.unref()
+  }
+
+  private notifyIfNoWork(main: MainSession): void {
+    if (hasWork(main)) return
+    for (const resolve of main.idleWaiters) resolve()
+    main.idleWaiters.clear()
   }
 
   // ── Start ───────────────────────────────────────────────────────────────────
@@ -499,11 +563,14 @@ export class SubagentRuntime implements SubagentHost {
     const { main, start, toolCallId, params } = request
     const sessionId = main.connection.id
     const recorder = new SubagentRecorder()
+    // The sink exists before the subagent does, and forwards nothing until it is announced.
+    const holder: { subagent: Subagent | undefined } = { subagent: undefined }
     const sessionDir = join(agentDirOf(this.options.agentDir, request.environment), ...SUBAGENT_SESSION_DIR_SEGMENTS, sessionId)
     const deps: SessionSetupDeps = {
-      ...this.options.setupDeps(recordingSink(recorder, main.connection)),
+      ...this.options.setupDeps(this.subagentSink(recorder, main, holder)),
       clientSupportsNotices: false,
       clientSupportsCursors: false,
+      clientSupportsSubagents: false,
       // The recorder tells a turn's assistant messages apart by these ids.
       chunkMessageIds: true,
       onSelfStartedTurn: undefined,
@@ -534,13 +601,18 @@ export class SubagentRuntime implements SubagentHost {
       main,
       connection,
       recorder,
+      shownTitle: params.title,
+      announced: false,
+      pendingPermissions: 0,
       running: false,
       lastOutcome: undefined,
       lastSteer: Promise.resolve(),
     }
+    holder.subagent = subagent
     main.subagents.add(subagent)
     this.live.add(subagent)
     if (this.options.idleTimeoutMs !== undefined) connection.enableIdleTeardown(this.options.idleTimeoutMs)
+    // Announces it before the answer reaches Pi, whose tool call end then names it.
     this.run(subagent, params.task)
     return { subagentId: subagent.id, title: subagent.title }
   }
@@ -572,6 +644,7 @@ export class SubagentRuntime implements SubagentHost {
       const reason = error instanceof PiRpcError ? error.piMessage : asMessage(error)
       return refusal(SUBAGENT_TOOL_MESSAGE, `the running subagent did not take the message: ${reason}`)
     }
+    this.reportTask(subagent, params.message)
     return {
       text: `Delivered the message to running ${named}.`,
       details: { subagentId: subagent.id, title: subagent.title, delivery: 'steered' },
@@ -652,6 +725,10 @@ export class SubagentRuntime implements SubagentHost {
     subagent.running = true
     subagent.recorder.reset()
     this.updateHold(subagent.main)
+    // The first report announces the subagent; it precedes every frame bearing its id.
+    this.report(subagent, { ...(subagent.announced ? {} : { title: subagent.title }), state: { state: 'running' }, capabilities: { cancel: {} } })
+    subagent.announced = true
+    this.reportTask(subagent, prompt)
     subagent.connection
       .runPrompt({ message: prompt, images: [], firstText: subagent.title }, new AbortController().signal)
       .then(
@@ -671,10 +748,134 @@ export class SubagentRuntime implements SubagentHost {
       if ('error' in ending) console.error(subagentLogLine(subagent.id, `the subagent's turn failed: ${asMessage(ending.error)}`))
       const event = finishEvent(subagent, ending)
       subagent.lastOutcome = event.outcome
+      this.report(subagent, { state: idleState(ending), capabilities: { cancel: null } })
+      if (event.text !== '') {
+        this.send(main.connection.id, {
+          sessionUpdate: 'session_message',
+          messageId: uuidv7(),
+          senderSessionId: subagent.id,
+          recipientSessionId: main.connection.id,
+          content: [{ type: 'text', text: event.text }],
+        }, subagent)
+      }
       main.undelivered.push(event)
       this.deliver(main)
     }
     this.updateHold(main)
+  }
+
+  // ── ACP surface ─────────────────────────────────────────────────────────────
+
+  /** A subagent's sink: its updates feed the recorder, and for a client that takes
+   * subagent sessions they reach it on the subagent's own id once it is announced.
+   * Any other client gets its permission requests on the main session's id. */
+  private subagentSink(recorder: SubagentRecorder, main: MainSession, holder: { readonly subagent: Subagent | undefined }): ClientSink {
+    return {
+      update: (sessionId, update) => {
+        recorder.observe(update)
+        const subagent = holder.subagent
+        if (subagent?.announced === true) this.forward(subagent, sessionId, update)
+        return Promise.resolve()
+      },
+      requestPermission: async (params, cancellationSignal) => {
+        const sink = main.connection.clientSink
+        if (!main.exposed) return await sink.requestPermission({ ...params, sessionId: main.connection.id }, cancellationSignal)
+        const subagent = holder.subagent
+        if (subagent === undefined || !this.visible(subagent)) return { outcome: { outcome: 'cancelled' } }
+        subagent.pendingPermissions++
+        this.report(subagent, { state: { state: 'requires_action' } })
+        try {
+          return await sink.requestPermission(params, cancellationSignal)
+        } finally {
+          subagent.pendingPermissions--
+          if (subagent.pendingPermissions === 0 && subagent.running) this.report(subagent, { state: { state: 'running' } })
+        }
+      },
+    }
+  }
+
+  /** What of a subagent's own updates its client is shown: never anything it
+   * could only act on in a session it may not address. */
+  private forward(subagent: Subagent, sessionId: string, update: SessionUpdate): void {
+    switch (update.sessionUpdate) {
+      case 'agent_message_chunk':
+      case 'agent_thought_chunk': {
+        if (subagent.main.connection.chunkMessageIds) {
+          this.send(sessionId, update, subagent)
+          return
+        }
+        // Minted for the recorder; this client did not ask for them.
+        const { messageId, ...chunk } = update
+        this.send(sessionId, chunk, subagent)
+        return
+      }
+      case 'tool_call':
+      case 'tool_call_update':
+      case 'usage_update':
+      case 'plan':
+        this.send(sessionId, update, subagent)
+        return
+      case 'session_info_update':
+        if (typeof update.title === 'string' && update.title !== subagent.shownTitle) {
+          subagent.shownTitle = update.title
+          this.report(subagent, { title: update.title })
+        }
+        return
+      // The rest a subagent never sends, or the client could act on only by
+      // addressing the subagent; the task arrives as a session message.
+      case 'user_message_chunk':
+      case 'available_commands_update':
+      case 'config_option_update':
+      case 'current_mode_update':
+      case 'plan_update':
+      case 'plan_removed':
+      case 'notice':
+      case 'compaction_update':
+      case 'compaction_summary_chunk':
+      case 'prompt_suggestions_update':
+      case 'cursor_update':
+      case 'session_rewound':
+      case 'subagent_update':
+      case 'session_message':
+      case 'session_message_chunk':
+        return
+    }
+    const unrecognized: never = update
+    console.error(subagentLogLine(subagent.id, `dropping an unrecognized update: ${JSON.stringify(unrecognized)}`))
+  }
+
+  /** A `subagent_update` patch on the subagent's main session. */
+  private report(subagent: Subagent, patch: SubagentPatch): void {
+    this.send(subagent.main.connection.id, { sessionUpdate: 'subagent_update', sessionId: subagent.id, ...patch }, subagent)
+  }
+
+  /** A message to the subagent, as the outgoing view on the main session and the
+   * incoming view on the subagent's, each naming the other. */
+  private reportTask(subagent: Subagent, text: string): void {
+    const mainId = subagent.main.connection.id
+    const participants = { senderSessionId: mainId, recipientSessionId: subagent.id }
+    const [outgoing, incoming] = [uuidv7(), uuidv7()]
+    const content: ContentBlock[] = [{ type: 'text', text }]
+    this.send(mainId, { sessionUpdate: 'session_message', messageId: outgoing, ...participants, recipientMessageId: incoming, content }, subagent)
+    this.send(subagent.id, { sessionUpdate: 'session_message', messageId: incoming, ...participants, senderMessageId: outgoing, content }, subagent)
+  }
+
+  /** Sends one update for a subagent the client is shown; nothing once its main
+   * session has ended or the subagent closed. */
+  private send(sessionId: string, update: SessionUpdate, subagent: Subagent): void {
+    if (!this.visible(subagent)) return
+    // One sink for all of them, so they reach the client in the order sent.
+    subagent.main.connection.clientSink.update(sessionId, update).catch((error: unknown) => {
+      console.error(subagentLogLine(subagent.id, `failed to send ${update.sessionUpdate}: ${asMessage(error)}`))
+    })
+  }
+
+  private visible(subagent: Subagent): boolean {
+    return subagent.main.exposed && !subagent.main.ended && this.live.has(subagent)
+  }
+
+  private liveById(sessionId: string): Subagent | undefined {
+    return [...this.live].find((subagent) => subagent.id === sessionId)
   }
 
   // ── Teardown ────────────────────────────────────────────────────────────────
@@ -705,6 +906,30 @@ function takeWait(main: MainSession): Wait | undefined {
   main.wait = undefined
   clearTimeout(wait.timer)
   return wait
+}
+
+/** A steered message still in Pi's queue would outlive a plain abort. */
+function stopTurn(subagent: Subagent): void {
+  subagent.connection.cancelClearingQueue().catch((error: unknown) => {
+    console.error(subagentLogLine(subagent.id, `failed to clear the subagent's queue on cancel: ${asMessage(error)}`))
+  })
+}
+
+/** A subagent starting or running, or a finish the extension has not taken. */
+function isWorking(main: MainSession): boolean {
+  return (
+    !main.ended &&
+    (main.starts.size > 0 || main.undelivered.length > 0 || main.awaitingReopen || [...main.subagents].some((subagent) => subagent.running))
+  )
+}
+
+function hasWork(main: MainSession): boolean {
+  return isWorking(main) || (!main.ended && main.unreported > 0)
+}
+
+function idleState(ending: TurnEnding): NonNullable<SubagentPatch['state']> {
+  if ('error' in ending) return { state: 'idle', stopReason: 'error', error: { code: JSONRPC_INTERNAL_ERROR, message: asMessage(ending.error) } }
+  return { state: 'idle', stopReason: ending.stopReason }
 }
 
 /** Subagents starting or running, the count `PI_ACP_SUBAGENT_LIMIT` bounds. */
