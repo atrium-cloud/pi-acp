@@ -72,6 +72,20 @@ export function toV2Update(update: SessionUpdate): acpV2.SessionUpdate {
         ...present('description', update.description),
         ...present('_meta', update._meta),
       }
+    case 'subagent_update':
+      return { sessionUpdate: 'subagent_update', ...toV2SubagentUpdate(update) }
+    case 'session_message':
+      // v1 also defines each null as a clear.
+      return {
+        sessionUpdate: 'session_message',
+        messageId: update.messageId,
+        ...(update.senderSessionId === undefined ? {} : { senderSessionId: update.senderSessionId }),
+        ...(update.recipientSessionId === undefined ? {} : { recipientSessionId: update.recipientSessionId }),
+        ...(update.senderMessageId === undefined ? {} : { senderMessageId: update.senderMessageId }),
+        ...(update.recipientMessageId === undefined ? {} : { recipientMessageId: update.recipientMessageId }),
+        ...(update.content === undefined ? {} : { content: update.content }),
+        ...present('_meta', update._meta),
+      }
     case 'user_message_chunk':
     case 'cursor_update':
     case 'plan':
@@ -82,8 +96,6 @@ export function toV2Update(update: SessionUpdate): acpV2.SessionUpdate {
     case 'compaction_summary_chunk':
     case 'prompt_suggestions_update':
     case 'session_rewound':
-    case 'subagent_update':
-    case 'session_message':
     case 'session_message_chunk':
       throw mappingError(`no translation for session update "${update.sessionUpdate}"`)
   }
@@ -91,44 +103,131 @@ export function toV2Update(update: SessionUpdate): acpV2.SessionUpdate {
   return unhandled
 }
 
+type V1SubagentUpdate = Extract<SessionUpdate, { sessionUpdate: 'subagent_update' }>
+
+/** A subagent patch; v1 also defines each null as a clear. Only a state the
+ * runtime reports has a translation. */
+export function toV2SubagentUpdate(update: V1SubagentUpdate): acpV2.SubagentUpdate {
+  const { capabilities, state } = update
+  return {
+    sessionId: update.sessionId,
+    ...(update.title === undefined ? {} : { title: update.title }),
+    ...(update.description === undefined ? {} : { description: update.description }),
+    ...(capabilities === undefined
+      ? {}
+      : {
+          capabilities:
+            capabilities === null
+              ? null
+              : {
+                  ...(capabilities.cancel === undefined
+                    ? {}
+                    : { cancel: capabilities.cancel === null ? null : { ...present('_meta', capabilities.cancel._meta) } }),
+                  ...present('_meta', capabilities._meta),
+                },
+        }),
+    ...(state === undefined ? {} : { state: state === null ? null : toV2State(state) }),
+    ...(update.cwd === undefined ? {} : { cwd: update.cwd }),
+    ...(update.additionalDirectories === undefined ? {} : { additionalDirectories: update.additionalDirectories }),
+    ...(update._meta === undefined ? {} : { _meta: update._meta }),
+  }
+}
+
+/** v1's state union ends in an open `string` variant, so it is narrowed by guard. */
+function toV2State(state: NonNullable<V1SubagentUpdate['state']>): acpV2.StateUpdate {
+  if (state.state === 'running') return { state: 'running' }
+  if (state.state === 'requires_action') return { state: 'requires_action' }
+  if (!isV1Idle(state)) throw mappingError(`no translation for subagent state "${state.state}"`)
+  const common = { state: 'idle' as const, ...present('usage', state.usage) }
+  const stopReason = state.stopReason
+  // A string, not a union: v1 leaves the stop reason open.
+  switch (stopReason) {
+    case null:
+    case undefined:
+      return common
+    case 'end_turn':
+      return { ...common, stopReason }
+    case 'max_tokens':
+      return { ...common, stopReason }
+    case 'max_turn_requests':
+      return { ...common, stopReason }
+    case 'refusal':
+      return { ...common, stopReason }
+    case 'cancelled':
+      return { ...common, stopReason }
+    case 'error':
+      return { ...common, stopReason, ...present('error', (state as { error?: acpV2.Error | null }).error) }
+    default:
+      throw mappingError(`no translation for subagent stop reason "${stopReason}"`)
+  }
+}
+
+function isV1Idle(state: NonNullable<V1SubagentUpdate['state']>): state is V1IdleState {
+  return state.state === 'idle'
+}
+
+type V1IdleState = Extract<NonNullable<V1SubagentUpdate['state']>, { stopReason?: unknown }> & { state: 'idle' }
+
+/** One replayed v1 update and the session it goes out on. */
+export interface V1ReplayFrame {
+  readonly sessionId: string
+  readonly update: SessionUpdate
+}
+
+export interface V2ReplayFrame {
+  readonly sessionId: string
+  readonly update: acpV2.SessionUpdate
+}
+
 /** A replay's v1 updates as v2 upserts: an upsert replaces content, so one id's
  * chunks all go into one, sent where the message starts. An id-less user message
  * gets a minted id, its chunks grouped by adjacency. Cursors are left out. */
 export function toV2Replay(updates: readonly SessionUpdate[], mintMessageId: () => string): acpV2.SessionUpdate[] {
-  const replayed: acpV2.SessionUpdate[] = []
+  return toV2ReplayFrames(updates.map((update) => ({ sessionId: '', update })), mintMessageId).map((frame) => frame.update)
+}
+
+/** `toV2Replay` over frames that may name several sessions, each with its own upserts. */
+export function toV2ReplayFrames(frames: readonly V1ReplayFrame[], mintMessageId: () => string): V2ReplayFrame[] {
+  const replayed: V2ReplayFrame[] = []
   const contentByMessage = new Map<string, acpV2.ContentBlock[]>()
-  let unstoredUserContent: acpV2.ContentBlock[] | undefined
-  const upsert = (kind: MessageKind, messageId: string): acpV2.ContentBlock[] => {
-    const key = `${kind}:${messageId}`
+  const unstoredUserContent = new Map<string, acpV2.ContentBlock[]>()
+  const upsert = (sessionId: string, kind: MessageKind, messageId: string): acpV2.ContentBlock[] => {
+    const key = JSON.stringify([sessionId, kind, messageId])
     let content = contentByMessage.get(key)
     if (content === undefined) {
       content = []
       contentByMessage.set(key, content)
-      replayed.push(messageUpsert(kind, messageId, content))
+      replayed.push({ sessionId, update: messageUpsert(kind, messageId, content) })
     }
     return content
   }
-  const translate = (update: SessionUpdate): void => {
+  const translate = (sessionId: string, update: SessionUpdate): void => {
     switch (update.sessionUpdate) {
       case 'user_message_chunk': {
         const messageId = update.messageId
         if (hasMessageId(messageId)) {
-          upsert('user_message', messageId).push(update.content)
+          upsert(sessionId, 'user_message', messageId).push(update.content)
           return
         }
-        unstoredUserContent ??= upsert('user_message', mintMessageId())
-        unstoredUserContent.push(update.content)
+        let content = unstoredUserContent.get(sessionId)
+        if (content === undefined) {
+          content = upsert(sessionId, 'user_message', mintMessageId())
+          unstoredUserContent.set(sessionId, content)
+        }
+        content.push(update.content)
         return
       }
       case 'agent_message_chunk':
-        upsert('agent_message', toV2Chunk(update).messageId).push(update.content)
+        upsert(sessionId, 'agent_message', toV2Chunk(update).messageId).push(update.content)
         return
       case 'agent_thought_chunk':
-        upsert('agent_thought', toV2Chunk(update).messageId).push(update.content)
+        upsert(sessionId, 'agent_thought', toV2Chunk(update).messageId).push(update.content)
         return
       case 'tool_call':
       case 'tool_call_update':
-        replayed.push(toV2Update(update))
+      case 'subagent_update':
+      case 'session_message':
+        replayed.push({ sessionId, update: toV2Update(update) })
         return
       case 'cursor_update':
         return
@@ -145,17 +244,15 @@ export function toV2Replay(updates: readonly SessionUpdate[], mintMessageId: () 
       case 'compaction_summary_chunk':
       case 'prompt_suggestions_update':
       case 'session_rewound':
-      case 'subagent_update':
-      case 'session_message':
       case 'session_message_chunk':
         throw mappingError(`no replay translation for session update "${update.sessionUpdate}"`)
     }
     const unhandled: never = update
     void unhandled
   }
-  for (const update of updates) {
-    if (update.sessionUpdate !== 'user_message_chunk' || hasMessageId(update.messageId)) unstoredUserContent = undefined
-    translate(update)
+  for (const { sessionId, update } of frames) {
+    if (update.sessionUpdate !== 'user_message_chunk' || hasMessageId(update.messageId)) unstoredUserContent.delete(sessionId)
+    translate(sessionId, update)
   }
   return replayed
 }

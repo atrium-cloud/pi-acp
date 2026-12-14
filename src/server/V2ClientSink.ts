@@ -19,6 +19,8 @@ export type ForegroundState =
   | (acpV2.IdleStateUpdate & { readonly state: 'idle' })
 
 interface QueuedUpdate {
+  /** Set on a subagent's frame waiting behind its main session's gate. */
+  readonly sessionId?: string
   readonly update: acpV2.SessionUpdate
   /** Set on a state update, recorded once the update is delivered. */
   readonly state?: ForegroundState['state']
@@ -60,10 +62,13 @@ interface Gate {
   readonly open: () => void
 }
 
-/** One resume's way past its session's gate. */
+/** One resume's way past its session's gate, which holds its subagents' frames too. */
 export interface ResumeGate {
-  /** Sends a replayed or current-state frame ahead of everything held. */
-  send(update: acpV2.SessionUpdate): Promise<void>
+  /** Sends a replayed or current-state frame ahead of everything held, on the
+   * session or on one of its subagents. */
+  send(update: acpV2.SessionUpdate, sessionId?: string): Promise<void>
+  /** Sends a subagent's current `subagent_update`, and its state on its own session. */
+  sendSubagent(patch: acpV2.SubagentUpdate): Promise<void>
   /** Sends the foreground state the client last received, never one still held. */
   sendStateSnapshot(): Promise<void>
   /** Ends this resume's part of the gate; idempotent. */
@@ -86,6 +91,9 @@ interface SessionChannel {
   /** From a cancel until the next run starts: a permission request Pi raises
    * before its abort lands belongs to cancelled work and is denied unsent. */
   cancelling: boolean
+  /** A subagent's main session, set at its announce. The subagent runtime owns
+   * its state, and its frames wait behind the main session's gate. */
+  parent: string | undefined
 }
 
 /** The client-bound side of one v2 connection: translates the shared layers' v1
@@ -107,6 +115,18 @@ export class V2ClientSink implements ClientSink {
     }
     // A shell progress update carries only Zed terminal `_meta`, which v2 drops.
     if (carriesNothing(translated)) return Promise.resolve()
+    // A subagent's frames on the main session are not the turn's, so no prompt hold keeps them.
+    if (acpV2.SessionUpdate.isSessionMessage(translated)) return this.send(sessionId, translated)
+    if (acpV2.SessionUpdate.isSubagentUpdate(translated)) {
+      const { sessionId: subagentId, state } = translated
+      const idle = state === null || state === undefined || !acpV2.StateUpdate.isIdle(state) ? undefined : state
+      // A failed turn can leave a permission request open at the client, as a main run's can.
+      if (idle?.stopReason === 'error') this.cancelPermissions(subagentId)
+      // Its open tool calls end ahead of its idle, as a main run's do; all enqueued at once.
+      const finished = idle === undefined ? undefined : this.finishToolCalls(subagentId, idle.stopReason === 'error' ? 'failed' : 'cancelled')
+      const sent = this.sendSubagent(sessionId, translated, (target, frame, frameState) => this.send(target, frame, frameState))
+      return Promise.all([finished, sent]).then(() => undefined)
+    }
     const channel = this.channel(sessionId)
     const track = (): void => trackToolCall(channel.openToolCalls, update)
     const hold = channel.hold
@@ -126,6 +146,8 @@ export class V2ClientSink implements ClientSink {
     const sessionId = params.sessionId
     const channel = this.channel(sessionId)
     if (channel.cancelling) throw new Error("v2 sink: the session's work was cancelled")
+    // The subagent runtime reports a subagent's `requires_action` and `running` itself.
+    const ownsState = channel.parent === undefined
     const request = toV2PermissionRequest(params)
     // Registered before any await, so a cancel that lands meanwhile reaches it.
     const permission: OpenPermission = { controller: new AbortController(), cancelledBySession: false }
@@ -137,9 +159,9 @@ export class V2ClientSink implements ClientSink {
       // A turn's requests, like its updates, wait for its user message and for
       // a resume's replay, which can begin while `requires_action` goes out.
       for (;;) {
-        await untilSendable(channel)
+        await this.untilSendable(sessionId)
         permission.controller.signal.throwIfAborted()
-        if (channel.state !== 'running') break
+        if (!ownsState || channel.state !== 'running') break
         await this.sendState(sessionId, { state: 'requires_action' })
       }
       const response = await this.client.request(acpV2.methods.client.session.requestPermission, request, {
@@ -152,7 +174,7 @@ export class V2ClientSink implements ClientSink {
       channel.permissions.delete(permission)
       // A cancelled session goes from here straight to `idle`; a denial on
       // timeout lets the turn carry on.
-      if (channel.permissions.size === 0 && channel.state === 'requires_action' && !permission.cancelledBySession) {
+      if (ownsState && channel.permissions.size === 0 && channel.state === 'requires_action' && !permission.cancelledBySession) {
         this.sendState(sessionId, { state: 'running' }).catch((error: unknown) => {
           console.error(sinkLogLine(sessionId, `failed to send state_update: ${asMessage(error)}`))
         })
@@ -257,7 +279,9 @@ export class V2ClientSink implements ClientSink {
     // A resume that outlives a `forget` sends nothing more for the session.
     const current = (): boolean => this.channels.get(sessionId) === channel
     return {
-      send: (update) => (current() ? this.deliver(sessionId, update) : Promise.resolve()),
+      send: (update, target = sessionId) => (current() ? this.deliver(target, update) : Promise.resolve()),
+      sendSubagent: (patch) =>
+        current() ? this.sendSubagent(sessionId, patch, (target, update, state) => this.deliver(target, update, state)) : Promise.resolve(),
       sendStateSnapshot: () =>
         current() ? this.deliver(sessionId, { sessionUpdate: 'state_update', ...snapshotOf(channel.state) }) : Promise.resolve(),
       open: () => {
@@ -295,11 +319,22 @@ export class V2ClientSink implements ClientSink {
     }
   }
 
-  /** Drops the session's state. Updates still queued are dropped too: the client
-   * closed the session, so nothing more is sent for it. */
+  /** `session/cancel` stops a subagent's work, or each subagent's of a main
+   * session; their permission requests go as the session's own do. An idle one
+   * has none, and no idle to come would let its next requests through. */
+  cancelSubagentPermissions(sessionId: string): void {
+    const subagents = this.channels.get(sessionId)?.parent === undefined ? this.subagentsOf(sessionId) : [sessionId]
+    for (const subagentId of subagents) {
+      if (this.channels.get(subagentId)?.state !== 'idle') this.cancelPermissions(subagentId)
+    }
+  }
+
+  /** Drops the session's state, its subagents' included. Updates still queued are
+   * dropped too: the client closed the session, so nothing more is sent for it. */
   forget(sessionId: string): void {
     const channel = this.channels.get(sessionId)
     if (channel === undefined) return
+    for (const subagentId of this.subagentsOf(sessionId)) this.channels.delete(subagentId)
     this.channels.delete(sessionId)
     const { hold, gate } = channel
     channel.hold = null
@@ -322,31 +357,109 @@ export class V2ClientSink implements ClientSink {
   private channel(sessionId: string): SessionChannel {
     let channel = this.channels.get(sessionId)
     if (channel === undefined) {
-      channel = { hold: null, gate: null, state: 'idle', openToolCalls: new Set(), permissions: new Set(), cancelling: false }
+      channel = { hold: null, gate: null, state: 'idle', openToolCalls: new Set(), permissions: new Set(), cancelling: false, parent: undefined }
       this.channels.set(sessionId, channel)
     }
     return channel
   }
 
+  private subagentsOf(sessionId: string): string[] {
+    return [...this.channels].flatMap(([subagentId, channel]) => (channel.parent === sessionId ? [subagentId] : []))
+  }
+
+  /** A subagent patch on its main session, then its state, the same snapshot, as
+   * the subagent's own `state_update`; the first patch announces the subagent. */
+  private sendSubagent(
+    mainId: string,
+    patch: acpV2.SubagentUpdate,
+    through: (sessionId: string, update: acpV2.SessionUpdate, state?: ForegroundState['state']) => Promise<void>,
+  ): Promise<void> {
+    const subagentId = patch.sessionId
+    this.channel(subagentId).parent = mainId
+    const sent = [through(mainId, { sessionUpdate: 'subagent_update', ...patch })]
+    const state = patch.state
+    if (state !== null && state !== undefined) sent.push(through(subagentId, { sessionUpdate: 'state_update', ...state }, foregroundOf(state)))
+    return Promise.all(sent).then(() => undefined)
+  }
+
+  /** Resolves once neither a prompt hold nor a resume gate holds the session. */
+  private async untilSendable(sessionId: string): Promise<void> {
+    for (;;) {
+      const waiting = this.channels.get(sessionId)?.hold?.released ?? this.gateOf(sessionId)?.opened
+      if (waiting === undefined) return
+      await waiting
+    }
+  }
+
+  /** A subagent's frames wait behind its main session's gate, so a resume's
+   * replay of it comes first and its announce never trails them. */
+  private gateOf(sessionId: string): Gate | null {
+    const channel = this.channels.get(sessionId)
+    if (channel === undefined) return null
+    return channel.gate ?? (channel.parent === undefined ? null : (this.channels.get(channel.parent)?.gate ?? null))
+  }
+
   /** The lowest send level: a resume's gate holds everything that reaches it. */
   private send(sessionId: string, update: acpV2.SessionUpdate, state?: ForegroundState['state']): Promise<void> {
-    const gate = this.channels.get(sessionId)?.gate ?? null
-    if (gate === null) return this.deliver(sessionId, update, state)
+    const gate = this.gateOf(sessionId)
+    if (gate === null) return this.deliverLive(sessionId, update, state)
     return new Promise<void>((resolve, reject) => {
-      gate.queue.push({ update, ...(state === undefined ? {} : { state }), resolve, reject })
+      gate.queue.push({ sessionId, update, ...(state === undefined ? {} : { state }), resolve, reject })
     })
   }
 
   /** One synchronous pass: the write queue keeps call order, so nothing sent
    * later overtakes the queued updates. */
   private flush(sessionId: string, queue: readonly QueuedUpdate[]): void {
-    for (const queued of queue) void this.deliver(sessionId, queued.update, queued.state).then(queued.resolve, queued.reject)
+    for (const queued of queue) {
+      void this.deliverLive(queued.sessionId ?? sessionId, queued.update, queued.state).then(queued.resolve, queued.reject)
+    }
+  }
+
+  /** A subagent's state that starts or ends its work changes its main session's
+   * background, so the main session's own state goes out again with the new list. */
+  private deliverLive(sessionId: string, update: acpV2.SessionUpdate, state?: ForegroundState['state']): Promise<void> {
+    const channel = this.channels.get(sessionId)
+    const parent = state === undefined ? undefined : channel?.parent
+    const wasWorking = channel?.state !== 'idle'
+    const sent = this.deliver(sessionId, update, state)
+    const parentState = parent === undefined ? undefined : this.channels.get(parent)?.state
+    if (parent === undefined || parentState === undefined || (state !== 'idle') === wasWorking) return sent
+    this.deliver(parent, { sessionUpdate: 'state_update', ...snapshotOf(parentState) }, parentState).catch((error: unknown) => {
+      console.error(sinkLogLine(parent, `failed to send state_update: ${asMessage(error)}`))
+    })
+    return sent
   }
 
   private deliver(sessionId: string, update: acpV2.SessionUpdate, state?: ForegroundState['state']): Promise<void> {
-    if (state !== undefined) this.channel(sessionId).state = state
-    return this.client.notify(acpV2.methods.client.session.update, { sessionId, update })
+    if (state !== undefined) {
+      const channel = this.channel(sessionId)
+      channel.state = state
+      // A cancel of a subagent's work holds its permission requests until that work has ended.
+      if (state === 'idle' && channel.parent !== undefined) channel.cancelling = false
+    }
+    return this.client.notify(acpV2.methods.client.session.update, { sessionId, update: this.withBackground(sessionId, update) })
   }
+
+  /** A session that has had subagents reports which of them work, on every state
+   * it sends, from the state each last delivered. */
+  private withBackground(sessionId: string, update: acpV2.SessionUpdate): acpV2.SessionUpdate {
+    if (!acpV2.SessionUpdate.isStateUpdate(update)) return update
+    const subagents = this.subagentsOf(sessionId)
+    if (subagents.length === 0) return update
+    const background = subagents
+      .filter((subagentId) => this.channels.get(subagentId)?.state !== 'idle')
+      .map((subagentId): acpV2.BackgroundWork => ({ type: 'subagent', sessionId: subagentId }))
+    return { ...update, background }
+  }
+}
+
+/** The runtime reports only these three states, which the mapper alone translates. */
+function foregroundOf(state: acpV2.StateUpdate): ForegroundState['state'] | undefined {
+  if (acpV2.StateUpdate.isRunning(state)) return 'running'
+  if (acpV2.StateUpdate.isRequiresAction(state)) return 'requires_action'
+  if (acpV2.StateUpdate.isIdle(state)) return 'idle'
+  return undefined
 }
 
 /** A snapshot reports a state, never a completion, so an idle one has no stop reason. */
@@ -358,15 +471,6 @@ function snapshotOf(state: ForegroundState['state']): ForegroundState {
       return { state: 'requires_action' }
     case 'idle':
       return { state: 'idle' }
-  }
-}
-
-/** Resolves once neither a prompt hold nor a resume gate holds the session. */
-async function untilSendable(channel: SessionChannel): Promise<void> {
-  for (;;) {
-    const waiting = channel.hold?.released ?? channel.gate?.opened
-    if (waiting === undefined) return
-    await waiting
   }
 }
 

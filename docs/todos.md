@@ -191,7 +191,15 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
                 - A finish taken by `wait_subagent` leaves no stored message, so a load replays no reply for it.
                 - A `start_subagent` call compacted out of the main transcript replays without its subagent.
                 - A launch env that moves Pi's agent directory leaves earlier subagent directories where they were.
-        - [ ] v2: `state_update` on each subagent, the `background` list, `replay_complete` per subagent.
+        - [x] v2: `state_update` on each subagent, the `background` list, `replay_complete` per subagent.
+            - A v2 connection always exposes subagents, and holds no prompt for them.
+            - Each subagent state is one snapshot sent as the main session's `subagent_update` and as `state_update` on the subagent's id.
+            - A main session's state lists its running subagents in `background` from its first subagent on, and is re-sent when the list changes.
+            - `session/resume` with `replayFrom` replays the session's subagents, each with its own `replay_complete`; without it, each live subagent's current state precedes the main snapshot.
+            - Accepted limits
+                - A subagent still launching has no id yet, so `background` lists it once it is announced.
+                - A resume during a subagent's run can send its current state ahead of frames still held behind the replay.
+                - A main session that closes or loses its Pi sends nothing further for its running subagents.
         - [ ] Live tier, user docs and the changelog.
     - Verified live against Pi 1.10.0 (2026-12-14), with no model call
         - A dialog an extension opens at `session_start` stays pending while the session is idle and serves other commands.

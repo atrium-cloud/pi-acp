@@ -13,8 +13,9 @@ import * as acp from '@agentclientprotocol/sdk/unstable'
 import { vi } from 'vitest'
 
 import { AGENT_NAME, ZED_TERMINAL_META_KEYS } from '../constants.js'
-import { PiAcpServer } from '../server/PiAcpServer.js'
+import { PiAcpServer, type PiAcpServerOptions } from '../server/PiAcpServer.js'
 import { PiAcpV2Agent } from '../server/PiAcpV2Agent.js'
+import type { CreatePiClient } from '../session/SessionConnection.js'
 import { sessionDirForCwd } from '../session/sessionDirectory.js'
 import { defaultFakePiSpec } from './acpTestFixture.js'
 import { type FakePiClient, type FakePiSpec, makeFakePiClient } from './fixtures/fakePiClient.js'
@@ -76,6 +77,9 @@ export interface AcpV2TestFixtureOptions {
   readonly withV1?: boolean
   /** The version the test client asks for; 2 when unset. */
   readonly protocolVersion?: number
+  /** Wraps the main fake's launcher, so a test can send other launches to fakes of its own. */
+  readonly createPiClient?: (main: CreatePiClient) => CreatePiClient
+  readonly subagents?: Pick<PiAcpServerOptions, 'subagentRuntime' | 'subagents' | 'subagentLimit'>
 }
 
 export async function createAcpV2TestFixture(
@@ -91,7 +95,8 @@ export async function createAcpV2TestFixture(
     mcpExtensionPath: MCP_EXTENSION_PATH,
     hiddenCommands: new Set(),
     logStartupTiming: false,
-    createPiClient: fake.createPiClient,
+    createPiClient: options.createPiClient?.(fake.createPiClient) ?? fake.createPiClient,
+    ...options.subagents,
   })
   const agent = new PiAcpV2Agent(server)
   const router = acpV2.agentProtocolRouter().withV2(agent.register(acpV2.agent({ name: AGENT_NAME })))

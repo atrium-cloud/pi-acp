@@ -96,7 +96,8 @@ import {
 } from '../session/sessionSetup.js'
 import { deriveTitle } from '../session/title.js'
 import { WarmSpare } from '../session/warmSpare.js'
-import { SubagentRuntime } from '../subagents/SubagentRuntime.js'
+import type { ReplayMessage, SubagentReplay } from '../session/replay.js'
+import { type SubagentAnnouncement, SubagentRuntime } from '../subagents/SubagentRuntime.js'
 import { entryIdOfCursor } from '../turn/cursors.js'
 import { addUsage } from '../turn/mappers.js'
 import { type FlattenedPrompt, flattenPromptContent } from '../turn/promptContent.js'
@@ -390,11 +391,28 @@ export class PiAcpServer {
   }
 
   async resumeSession(context: { params: ResumeSessionRequest; sink: ClientSink }): Promise<ResumeSessionResponse> {
+    const connection = await this.reopenSession(context)
+    // A session opened from disk has no live subagents; a stored one is announced when it runs again.
+    if (connection.exposesSubagents) this.subagents?.announceCurrent(connection)
+    return { configOptions: connection.configOptions }
+  }
+
+  /** The resume shared with v2, which reports the session's subagents itself. */
+  async reopenSession(context: { params: ResumeSessionRequest; sink: ClientSink }): Promise<SessionConnection> {
     const session = await this.openSession(context.params, context.sink)
     session.connection.announceCommands()
-    // A session opened from disk has no live subagents; a stored one is announced when it runs again.
-    if (session.connection.exposesSubagents) this.subagents?.announceCurrent(session.connection)
-    return { configOptions: session.connection.configOptions }
+    return session.connection
+  }
+
+  /** What a replay of the session adds for its subagents, for a client shown them. */
+  subagentReplayOf(connection: SessionConnection): ((messages: readonly ReplayMessage[]) => Promise<SubagentReplay>) | undefined {
+    const subagents = connection.exposesSubagents ? this.subagents : undefined
+    return subagents === undefined ? undefined : (messages) => subagents.replaySubagents(connection, messages)
+  }
+
+  /** The session's live subagents with their current state, for a client shown them. */
+  currentSubagents(connection: SessionConnection): SubagentAnnouncement[] {
+    return connection.exposesSubagents ? (this.subagents?.currentSubagents(connection) ?? []) : []
   }
 
   /** v2's resume of a live session: the request's MCP servers replace the
@@ -407,13 +425,12 @@ export class PiAcpServer {
 
   async loadSession(context: { params: LoadSessionRequest; sink: ClientSink }): Promise<LoadSessionResponse> {
     const connection = (await this.openSession(context.params, context.sink)).connection
-    const subagents = connection.exposesSubagents ? this.subagents : undefined
     // ACP puts the replayed history before the response, so this is awaited here
     // rather than deferred the way available_commands_update is.
-    await connection.replayHistory(subagents === undefined ? undefined : (messages) => subagents.replaySubagents(connection, messages))
+    await connection.replayHistory(this.subagentReplayOf(connection))
     connection.announceCommands()
     // What the replay announced is history; each live subagent's current state follows the response.
-    subagents?.announceCurrent(connection)
+    if (connection.exposesSubagents) this.subagents?.announceCurrent(connection)
     return { configOptions: connection.configOptions }
   }
 

@@ -28,8 +28,10 @@ import {
   toV1McpServers,
   toV2Commands,
   toV2ConfigOptions,
-  toV2Replay,
+  toV2ReplayFrames,
   toV2SessionList,
+  toV2SubagentUpdate,
+  type V2ReplayFrame,
 } from '../turn/v2Mappers.js'
 import { asMessage, toRequestError } from './errors.js'
 import type { PiAcpServer } from './PiAcpServer.js'
@@ -179,7 +181,8 @@ export class PiAcpV2Agent {
   }
 
   private initialize(): acpV2.InitializeResponse {
-    this.server.setClientProfile({ notices: true, cursors: false, chunkMessageIds: true, subagents: false })
+    // Subagents are baseline in v2, and a turn Pi starts is reported on its own, so no prompt is held for one.
+    this.server.setClientProfile({ notices: true, cursors: false, chunkMessageIds: true, subagents: true })
     return {
       protocolVersion: acpV2.PROTOCOL_VERSION,
       info: { name: AGENT_NAME, title: AGENT_TITLE, version: AGENT_VERSION },
@@ -246,7 +249,7 @@ export class PiAcpV2Agent {
       ...(additionalDirectories === undefined ? {} : { additionalDirectories }),
     }
     try {
-      await this.server.resumeSession({ params: setup, sink: this.requireSink() })
+      await this.server.reopenSession({ params: setup, sink: this.requireSink() })
     } catch (error) {
       // The core names a missing stored session in `data.uri`; v2 asks for `data.sessionId`.
       if (error instanceof acpV2.RequestError && error.code === JSONRPC_RESOURCE_NOT_FOUND) {
@@ -262,7 +265,10 @@ export class PiAcpV2Agent {
     this.server.replaceMcpServers(sessionId, setup)
     if (replay) {
       try {
-        for (const update of toV2Replay(await connection.historyUpdates(), uuidv7)) await gate.send(update)
+        const frames = toV2ReplayFrames(await connection.historyFrames(this.server.subagentReplayOf(connection)), uuidv7)
+        for (const frame of frames) await gate.send(frame.update, frame.sessionId)
+        // Each subagent the replay announced ends its own replay.
+        for (const subagentId of announcedSubagents(frames)) await gate.send({ sessionUpdate: 'replay_complete' }, subagentId)
       } catch (error) {
         throw new acpV2.RequestError(JSONRPC_INTERNAL_ERROR, `${RESUME_SESSION_METHOD}: replaying the history failed: ${asMessage(error)}`)
       }
@@ -270,6 +276,8 @@ export class PiAcpV2Agent {
     }
     const title = connection.title
     if (title !== undefined) await gate.send({ sessionUpdate: 'session_info_update', title })
+    // A replayed subagent's state is history; each live one's is current, ahead of the snapshot that lists it.
+    for (const subagent of this.server.currentSubagents(connection)) await gate.sendSubagent(toV2SubagentUpdate(subagent))
     await gate.sendStateSnapshot()
     return {
       configOptions: toV2ConfigOptions(connection.configOptions),
@@ -675,6 +683,8 @@ export class PiAcpV2Agent {
    * is cleared just ahead of the abort, so each steered prompt either lands
    * first or comes back. */
   private cancel(sessionId: string): void {
+    // A subagent's id cancels that subagent alone, through the core.
+    this.sink?.cancelSubagentPermissions(sessionId)
     const keys = this.keys.get(sessionId)
     if (keys !== undefined) keys.cancels++
     const session = this.prompts.get(sessionId)
@@ -713,6 +723,7 @@ export class PiAcpV2Agent {
     }
     const sink = this.requireSink()
     sink.cancelPermissions(sessionId)
+    sink.cancelSubagentPermissions(sessionId)
     await this.server.closeSession({ params: { sessionId } })
     await this.promptSettled(sessionId)
     sink.forget(sessionId)
@@ -725,6 +736,7 @@ export class PiAcpV2Agent {
     this.server.refuseSubagentSession(sessionId)
     const sink = this.requireSink()
     sink.cancelPermissions(sessionId)
+    sink.cancelSubagentPermissions(sessionId)
     await this.server.deleteSession({ params: { sessionId } })
     // The core delete looks its file up before it closes the session, so a
     // permission request or a prompt can have started meanwhile.
@@ -912,6 +924,11 @@ function assertSupportedSetup(
     throw invalidParams(`${method}: initial configOptions are not supported`)
   }
   acpV2.assertSupportedMcpServers(params.mcpServers, MCP_CAPABILITIES)
+}
+
+/** The subagents a replay announced, in announce order. */
+function announcedSubagents(frames: readonly V2ReplayFrame[]): Set<string> {
+  return new Set(frames.flatMap(({ update }) => (acpV2.SessionUpdate.isSubagentUpdate(update) ? [update.sessionId] : [])))
 }
 
 /** Whether a resume replays; only a replay from the start is served. */

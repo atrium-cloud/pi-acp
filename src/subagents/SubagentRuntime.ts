@@ -226,7 +226,8 @@ interface Subagent {
 
 type TurnEnding = { readonly stopReason: StopReason; readonly usage: Usage | undefined } | { readonly error: unknown }
 
-type SubagentPatch = Omit<Extract<SessionUpdate, { sessionUpdate: 'subagent_update' }>, 'sessionUpdate' | 'sessionId'>
+export type SubagentAnnouncement = Extract<SessionUpdate, { sessionUpdate: 'subagent_update' }>
+type SubagentPatch = Omit<SubagentAnnouncement, 'sessionUpdate' | 'sessionId'>
 type SubagentState = NonNullable<SubagentPatch['state']>
 
 // ── Recording sink ────────────────────────────────────────────────────────────
@@ -450,6 +451,17 @@ export class SubagentRuntime implements SubagentHost {
         if (subagent.announced) this.report(subagent, { title: subagent.shownTitle, ...currentState(subagent) })
       }
     }, 0)
+  }
+
+  /** Each live subagent the client was shown, with its title and current state. */
+  currentSubagents(connection: SessionConnection): SubagentAnnouncement[] {
+    const main = this.mains.get(connection)
+    if (main === undefined) return []
+    return [...main.subagents].flatMap((subagent): SubagentAnnouncement[] =>
+      subagent.announced && this.visible(subagent)
+        ? [{ sessionUpdate: 'subagent_update', sessionId: subagent.id, title: subagent.shownTitle, ...currentState(subagent) }]
+        : [],
+    )
   }
 
   /** `session/delete` of a main session: its subagent sessions go with it. They

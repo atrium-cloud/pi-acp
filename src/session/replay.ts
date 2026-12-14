@@ -73,11 +73,17 @@ export function replayUpdates(
 /** The plain replay of a main session, with each subagent it owns announced
  * before its start call ends, followed by that subagent's own history on its id.
  * Session references and result messages name announced subagents only. */
-export function replayFrames(messages: readonly ReplayMessage[], cwd: string, subagents: SubagentReplay, ids?: ReplayIds): ReplayFrame[] {
+export function replayFrames(
+  messages: readonly ReplayMessage[],
+  cwd: string,
+  subagents: SubagentReplay,
+  ids?: ReplayIds,
+  runningToolCallIds: ReadonlySet<string> = new Set(),
+): ReplayFrame[] {
   const mainId = subagents.sessionId
   const frames: ReplayFrame[] = []
   const announced = new Set<string>()
-  replayInto(messages, cwd, (update) => frames.push({ sessionId: mainId, update }), ids, new Set(), {
+  replayInto(messages, cwd, (update) => frames.push({ sessionId: mainId, update }), ids, runningToolCallIds, {
     toolEnded: (end) => {
       const subagentId = end.toolName === SUBAGENT_TOOL_START && !end.isError ? stringField(end.result, 'details', 'subagentId') : undefined
       const owned = subagentId === undefined || announced.has(subagentId) ? undefined : subagents.owned.get(subagentId)

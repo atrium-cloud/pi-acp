@@ -1,3 +1,7 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
 import * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -8,13 +12,19 @@ import {
   ENV_MCP_SERVERS,
   LAUNCH_ENV_METHOD,
   MCP_EXPOSURE,
+  PERMISSION_OPTION_ALLOW_ONCE,
+  PI_SESSION_DIR_ARG,
   PROMPT_KEY_COMMAND,
   PROMPT_KEY_ENTRY_TYPE,
   resolveProtocol,
+  SUBAGENT_RESULT_MESSAGE_TYPE,
+  SUBAGENT_SESSION_DIR_SEGMENTS,
+  SUBAGENT_TOOL_START,
 } from '../constants.js'
 import { encodeSentinelTitle } from '../permissions/gate.js'
-import type { RpcExtensionUIRequest } from '../pi/types.js'
+import type { RpcExtensionUIRequest, RpcExtensionUIResponse } from '../pi/types.js'
 import { V2ClientSink } from '../server/V2ClientSink.js'
+import { encodeSubagentTitle } from '../subagents/extension.js'
 import { toV2Commands, toV2ConfigOptions } from '../turn/v2Mappers.js'
 import { defaultFakePiSpec, TEST_SESSION_ID } from './acpTestFixture.js'
 import {
@@ -29,7 +39,9 @@ import {
   DEFAULT_TURN_TOKENS,
   DEFAULT_TURN_USAGE,
   type FakeCustomEntry,
+  type FakePiClient,
   type FakePiSpec,
+  makeFakePiClient,
   UNREAD_SOURCE_INFO,
 } from './fixtures/fakePiClient.js'
 
@@ -1910,6 +1922,375 @@ describe('ACP v2 agent', () => {
         { sessionUpdate: 'notice', severity: 'error', title: 'provider overloaded' },
         { sessionUpdate: 'tool_call_update', toolCallId: 'tc1', status: 'failed' },
         { sessionUpdate: 'state_update', state: 'idle', stopReason: 'error', error: { code: -32_603, message: 'provider overloaded' } },
+      ])
+    })
+  })
+
+  describe('subagents', () => {
+    const AGENT_DIR = '/pi-acp-fixture/agent'
+    const TASK = 'Find every call site of parseConfig'
+    const TITLE = 'Call sites'
+    const FINAL_TEXT = 'Found two call sites'
+    const STARTED_TEXT = `Started subagent "${TITLE}" (id sub-1). Its result arrives as a message when it finishes.`
+    const EVENTS_TITLE = encodeSubagentTitle({ operation: 'events' })
+    const RESULT_MESSAGE = { role: 'custom', customType: SUBAGENT_RESULT_MESSAGE_TYPE, content: 'Subagent "Call sites" ended with end_turn.', display: true }
+    const RUNNING = { state: 'running' }
+    const STARTED_DETAILS = { subagentId: 'sub-1', title: TITLE }
+    let subagents: FakePiClient[] = []
+    let dialogs = 0
+    const tempDirs: string[] = []
+
+    afterEach(() => {
+      for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+    })
+
+    /** A v2 fixture whose subagent launches each get a fresh fake Pi, `sub-1` first. */
+    async function startWithSubagents(spec: Partial<FakePiSpec> = {}, agentDir = AGENT_DIR): Promise<AcpV2TestFixture> {
+      subagents = []
+      const started = await createAcpV2TestFixture(spec, {
+        createPiClient: (main) => (clientOptions) => {
+          if (!(clientOptions.args ?? []).includes(PI_SESSION_DIR_ARG)) return main(clientOptions)
+          const subagent = makeFakePiClient({ ...defaultFakePiSpec(), state: { ...defaultFakePiSpec().state, sessionId: `sub-${subagents.length + 1}` } })
+          subagents.push(subagent)
+          return subagent.createPiClient(clientOptions)
+        },
+        subagents: { subagentRuntime: { extensionPath: '/tmp/pi-acp-test-subagents.mjs', agentDir } },
+      })
+      fixture = started
+      return started
+    }
+
+    function dialog(fake: FakePiClient, title: string): Promise<RpcExtensionUIResponse> {
+      dialogs += 1
+      return fake.requestUi({ type: 'extension_ui_request', id: `dialog-${dialogs}`, method: 'input', title })
+    }
+
+    /** The main session's run calls `start_subagent`, which Pi announces before its `execute` asks the adapter. */
+    async function startSubagent(main: FakePiClient, toolCallId: string, title = TITLE): Promise<FakePiClient> {
+      main.emit(toolStart(toolCallId, SUBAGENT_TOOL_START, {}))
+      const count = subagents.length
+      await dialog(main, encodeSubagentTitle({ operation: 'start', toolCallId, params: { task: TASK, title, model: undefined, thinkingLevel: undefined } }))
+      const subagent = subagents[count]
+      if (subagent === undefined) throw new Error('acp v2 test: no subagent was launched')
+      await vi.waitFor(() => expect(subagent.calls.map((call) => call['type'])).toContain('prompt'))
+      return subagent
+    }
+
+    function endStart(main: FakePiClient, toolCallId: string, subagentId: string): void {
+      const result = { content: [{ type: 'text', text: STARTED_TEXT }], details: { subagentId, title: TITLE } }
+      main.emit({ type: 'tool_execution_end', toolCallId, toolName: SUBAGENT_TOOL_START, result, isError: false } as never)
+    }
+
+    function reply(fake: FakePiClient, text: string): void {
+      fake.emit({ type: 'message_start', message: { role: 'assistant' } } as never)
+      fake.emit(textDelta(text))
+      fake.emit(assistantEnd('stop'))
+      fake.emit(settled(false))
+    }
+
+    /** Lets a finished turn's usage reads land, so its end is reported. */
+    async function finished(fake: FakePiClient): Promise<void> {
+      await vi.waitFor(() => expect(fake.calls.filter((call) => call['type'] === 'get_session_stats')).toHaveLength(2))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    }
+
+    /** Each frame from `from` on with the session it names: `[sessionId, update]`, a response's result, or `[sessionId, method]` for an agent request. */
+    function sessionTranscript(from: number): unknown {
+      return anonymizeIds(
+        fixture?.frames.slice(from).map((frame) => {
+          const params = frame['params'] as { sessionId?: unknown } | undefined
+          if (frame['method'] === METHOD.update) return [params?.sessionId, updateOf(frame)]
+          if (typeof frame['method'] === 'string') return [params?.sessionId, frame['method']]
+          return 'error' in frame ? { error: frame['error'] } : { result: frame['result'] }
+        }),
+      )
+    }
+
+    it('reports a subagent from its announce to its idle on its own id, mirrored on the main session and listed in its background', async () => {
+      const started = await startWithSubagents()
+      const sessionId = await started.newSession()
+      const main = started.fake
+      const channel = dialog(main, EVENTS_TITLE)
+      const start = started.frames.length
+
+      main.emit({ type: 'agent_start' } as never)
+      const subagent = await startSubagent(main, 'tc-1')
+      endStart(main, 'tc-1', 'sub-1')
+      reply(main, 'Delegated')
+      await started.waitForFrame(isState('idle'))
+      subagent.emit({ type: 'agent_start' } as never)
+      subagent.emit(toolStart('tc-read', 'read', { path: '/a.txt' }))
+      subagent.emit({ type: 'tool_execution_end', toolCallId: 'tc-read', toolName: 'read', result: { content: [] }, isError: false } as never)
+      reply(subagent, FINAL_TEXT)
+      await channel
+      // The extension reopens its channel, then Pi starts the result's turn.
+      void dialog(main, EVENTS_TITLE)
+      main.emit({ type: 'agent_start' } as never)
+      main.emit({ type: 'message_start', message: RESULT_MESSAGE } as never)
+      main.emit({ type: 'message_end', message: RESULT_MESSAGE } as never)
+      reply(main, 'The subagent found two call sites')
+      await vi.waitFor(() => expect(started.frames.slice(start).filter((frame) => isState('idle')(frame) && (frame['params'] as { sessionId: string }).sessionId === sessionId)).toHaveLength(3))
+
+      const background = (...ids: string[]) => ids.map((id) => ({ type: 'subagent', sessionId: id }))
+      const usage = { totalTokens: 0, inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0 }
+      const usageUpdate = { sessionUpdate: 'usage_update', used: 1234, size: 200_000, cost: { amount: 0.05, currency: 'USD' } }
+      const task = [{ type: 'text', text: TASK }]
+      expect(sessionTranscript(start)).toEqual([
+        [sessionId, { sessionUpdate: 'state_update', state: 'running' }],
+        [sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', title: SUBAGENT_TOOL_START, name: SUBAGENT_TOOL_START, kind: 'other', status: 'in_progress', rawInput: {} }],
+        [sessionId, { sessionUpdate: 'subagent_update', sessionId: 'sub-1', title: TITLE, state: RUNNING, capabilities: { cancel: {} } }],
+        ['sub-1', { sessionUpdate: 'state_update', state: 'running' }],
+        [sessionId, { sessionUpdate: 'state_update', state: 'running', background: background('sub-1') }],
+        [sessionId, { sessionUpdate: 'session_message', messageId: '<uuid-1>', senderSessionId: sessionId, recipientSessionId: 'sub-1', recipientMessageId: '<uuid-2>', content: task }],
+        ['sub-1', { sessionUpdate: 'session_message', messageId: '<uuid-2>', senderSessionId: sessionId, recipientSessionId: 'sub-1', senderMessageId: '<uuid-1>', content: task }],
+        [
+          sessionId,
+          {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc-1',
+            status: 'completed',
+            rawOutput: { content: [{ type: 'text', text: STARTED_TEXT }], details: STARTED_DETAILS },
+            content: [{ type: 'content', content: { type: 'text', text: STARTED_TEXT } }, { type: 'session', sessionId: 'sub-1' }],
+          },
+        ],
+        [sessionId, { sessionUpdate: 'agent_message_chunk', messageId: '<uuid-3>', content: { type: 'text', text: 'Delegated' } }],
+        [sessionId, usageUpdate],
+        [sessionId, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn', usage, background: background('sub-1') }],
+        ['sub-1', { sessionUpdate: 'tool_call_update', toolCallId: 'tc-read', title: 'read /a.txt', name: 'read', kind: 'read', status: 'in_progress', locations: [{ path: '/a.txt' }], rawInput: { path: '/a.txt' } }],
+        ['sub-1', { sessionUpdate: 'tool_call_update', toolCallId: 'tc-read', status: 'completed', rawOutput: { content: [] } }],
+        ['sub-1', { sessionUpdate: 'agent_message_chunk', messageId: '<uuid-4>', content: { type: 'text', text: FINAL_TEXT } }],
+        ['sub-1', usageUpdate],
+        [sessionId, { sessionUpdate: 'subagent_update', sessionId: 'sub-1', state: { state: 'idle', stopReason: 'end_turn' }, capabilities: { cancel: null } }],
+        ['sub-1', { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' }],
+        // The main session stays idle while its background empties.
+        [sessionId, { sessionUpdate: 'state_update', state: 'idle', background: [] }],
+        [sessionId, { sessionUpdate: 'session_message', messageId: '<uuid-5>', senderSessionId: 'sub-1', recipientSessionId: sessionId, content: [{ type: 'text', text: FINAL_TEXT }] }],
+        // The result's turn runs as a run Pi started.
+        [sessionId, { sessionUpdate: 'state_update', state: 'running', background: [] }],
+        [sessionId, { sessionUpdate: 'agent_message_chunk', messageId: '<uuid-6>', content: { type: 'text', text: 'The subagent found two call sites' } }],
+        [sessionId, usageUpdate],
+        [sessionId, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn', usage, background: [] }],
+      ])
+    })
+
+    it("asks permission on the subagent's id, reporting it requires_action there and on the main session", async () => {
+      const started = await startWithSubagents()
+      await started.newSession()
+      started.answerRequests(() => ({ outcome: { outcome: 'selected', optionId: PERMISSION_OPTION_ALLOW_ONCE } }))
+      started.fake.emit({ type: 'agent_start' } as never)
+      const subagent = await startSubagent(started.fake, 'tc-1')
+      subagent.emit({ type: 'agent_start' } as never)
+      subagent.emit(toolStart('tc-bash', 'bash', { command: 'ls' }))
+      await started.waitForFrame((frame) => updateKind(frame) === 'tool_call_update' && (frame['params'] as { sessionId: string }).sessionId === 'sub-1')
+      const start = started.frames.length
+
+      const answer = await subagent.requestUi({ ...sentinelSelect('tc-bash', 'bash'), id: 'gate-1' })
+
+      expect(answer).toEqual({ type: 'extension_ui_response', id: 'gate-1', value: PERMISSION_OPTION_ALLOW_ONCE })
+      await vi.waitFor(() => expect(started.frames.length - start).toBe(5))
+      const frames = sessionTranscript(start) as unknown[]
+      expect(frames.slice(0, 2)).toEqual([
+        [TEST_SESSION_ID, { sessionUpdate: 'subagent_update', sessionId: 'sub-1', state: { state: 'requires_action' } }],
+        ['sub-1', { sessionUpdate: 'state_update', state: 'requires_action' }],
+      ])
+      expect(started.frames[start + 2]).toMatchObject({
+        method: METHOD.requestPermission,
+        params: { sessionId: 'sub-1', subject: { type: 'tool_call', toolCall: { toolCallId: 'tc-bash' } } },
+      })
+      expect(frames.slice(3)).toEqual([
+        [TEST_SESSION_ID, { sessionUpdate: 'subagent_update', sessionId: 'sub-1', state: RUNNING }],
+        ['sub-1', { sessionUpdate: 'state_update', state: 'running' }],
+      ])
+
+      // A request still open when the subagent's Pi exits is cancelled ahead of its idle.
+      started.answerRequests(() => undefined)
+      subagent.emit(toolStart('tc-bash-2', 'bash', { command: 'rm -rf build' }))
+      void subagent.requestUi({ ...sentinelSelect('tc-bash-2', 'bash'), id: 'gate-2' })
+      await started.waitForFrame((frame) => frame['method'] === METHOD.requestPermission && frame['id'] !== started.frames[start + 2]?.['id'])
+      const beforeExit = started.frames.length
+      subagent.exit(new Error('Pi exited with code 1'))
+      await started.waitForFrame((frame) => isState('idle')(frame) && (frame['params'] as { sessionId: string }).sessionId === 'sub-1')
+      // Both bash calls are still open, and each ends failed.
+      expect(started.kinds(beforeExit).slice(0, 5)).toEqual([
+        `notify:${acpV2.methods.protocol.cancelRequest}`,
+        'update:tool_call_update',
+        'update:tool_call_update',
+        'update:subagent_update',
+        'update:state_update:idle',
+      ])
+    })
+
+    it('stops one running subagent on session/cancel naming it, and every one on session/cancel of the main session', async () => {
+      const started = await startWithSubagents()
+      const sessionId = await started.newSession()
+      const main = started.fake
+      main.emit({ type: 'agent_start' } as never)
+      const first = await startSubagent(main, 'tc-1')
+      const second = await startSubagent(main, 'tc-2', 'Tests')
+      reply(main, 'Delegated')
+      await started.waitForFrame(isState('idle'))
+      second.emit({ type: 'agent_start' } as never)
+      first.emit({ type: 'agent_start' } as never)
+      first.emit(toolStart('tc-bash', 'bash', { command: 'sleep 30' }))
+      await started.waitForFrame((frame) => updateKind(frame) === 'tool_call_update' && (frame['params'] as { sessionId: string }).sessionId === 'sub-1')
+      const callTypes = (fake: FakePiClient): unknown[] => fake.calls.map((call) => call['type'])
+      const start = started.frames.length
+
+      await started.notify(METHOD.cancel, { sessionId: 'sub-1' })
+      await vi.waitFor(() => expect(callTypes(first)).toContain('abort'))
+      first.emit(settled(true))
+      await finished(first)
+      expect(callTypes(second)).not.toContain('abort')
+      await started.notify(METHOD.cancel, { sessionId })
+      await vi.waitFor(() => expect(callTypes(second)).toContain('abort'))
+      second.emit(settled(true))
+      await finished(second)
+
+      const cancelled = { state: 'idle', stopReason: 'cancelled' }
+      expect((sessionTranscript(start) as [string, Record<string, unknown>][]).filter(([, update]) => update['sessionUpdate'] !== 'usage_update')).toEqual([
+        // Its open tool call ends ahead of its idle.
+        ['sub-1', { sessionUpdate: 'tool_call_update', toolCallId: 'tc-bash', status: 'cancelled' }],
+        [sessionId, { sessionUpdate: 'subagent_update', sessionId: 'sub-1', state: cancelled, capabilities: { cancel: null } }],
+        ['sub-1', { sessionUpdate: 'state_update', ...cancelled }],
+        [sessionId, { sessionUpdate: 'state_update', state: 'idle', background: [{ type: 'subagent', sessionId: 'sub-2' }] }],
+        [sessionId, { sessionUpdate: 'subagent_update', sessionId: 'sub-2', state: cancelled, capabilities: { cancel: null } }],
+        ['sub-2', { sessionUpdate: 'state_update', ...cancelled }],
+        [sessionId, { sessionUpdate: 'state_update', state: 'idle', background: [] }],
+      ])
+      expect(callTypes(main)).not.toContain('abort')
+    })
+
+    it('replays a subagent on its own id with its own replay_complete on session/resume with replayFrom', async () => {
+      const agentDir = mkdtempSync(join(tmpdir(), 'pi-acp-v2-subagents-'))
+      tempDirs.push(agentDir)
+      const subagentDir = join(agentDir, ...SUBAGENT_SESSION_DIR_SEGMENTS, TEST_SESSION_ID)
+      mkdirSync(subagentDir, { recursive: true })
+      const time = '2026-12-01T00:00:00.000Z'
+      const subagentFile = [
+        { type: 'session', version: 3, id: 'sub-stored', timestamp: time, cwd: '/' },
+        { type: 'message', id: 'e1', parentId: null, timestamp: time, message: { role: 'user', content: TASK, timestamp: 1 } },
+        { type: 'message', id: 'e2', parentId: 'e1', timestamp: time, message: { role: 'assistant', content: [{ type: 'text', text: FINAL_TEXT }], stopReason: 'stop', timestamp: 2 } },
+        { type: 'session_info', id: 'e3', parentId: 'e2', timestamp: time, name: TITLE },
+      ]
+      writeFileSync(join(subagentDir, `2026-12-01T00-00-00-000Z_sub-stored.jsonl`), subagentFile.map((entry) => JSON.stringify(entry)).join('\n') + '\n')
+      const details = { subagentId: 'sub-stored', title: TITLE }
+      const messages = [
+        { role: 'user', content: 'Delegate the search' },
+        { role: 'assistant', content: [{ type: 'toolCall', id: 'tc-1', name: SUBAGENT_TOOL_START, arguments: { task: TASK, title: TITLE } }] },
+        { role: 'toolResult', toolCallId: 'tc-1', toolName: SUBAGENT_TOOL_START, content: [{ type: 'text', text: 'Started' }], details, isError: false },
+        { role: 'custom', customType: SUBAGENT_RESULT_MESSAGE_TYPE, content: 'ended', display: true, details: { ...details, outcome: 'end_turn', text: FINAL_TEXT } },
+      ]
+      const started = await startWithSubagents({ messages }, agentDir)
+      started.storeSession(TEST_SESSION_ID)
+      const start = started.frames.length
+
+      await started.request(METHOD.resume, { sessionId: TEST_SESSION_ID, cwd: started.cwd, replayFrom: { type: 'start' } })
+
+      const frames = (sessionTranscript(start) as unknown[]).filter((frame) => !JSON.stringify(frame).includes('available_commands_update'))
+      const task = [{ type: 'text', text: TASK }]
+      expect(frames.slice(0, -1)).toEqual([
+        [TEST_SESSION_ID, { sessionUpdate: 'user_message', messageId: '<uuid-1>', content: [{ type: 'text', text: 'Delegate the search' }] }],
+        [TEST_SESSION_ID, { sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', title: SUBAGENT_TOOL_START, name: SUBAGENT_TOOL_START, kind: 'other', status: 'in_progress', rawInput: { task: TASK, title: TITLE } }],
+        [TEST_SESSION_ID, { sessionUpdate: 'subagent_update', sessionId: 'sub-stored', title: TITLE }],
+        [TEST_SESSION_ID, { sessionUpdate: 'session_message', messageId: '<uuid-2>', senderSessionId: TEST_SESSION_ID, recipientSessionId: 'sub-stored', recipientMessageId: '<uuid-3>', content: task }],
+        ['sub-stored', { sessionUpdate: 'session_message', messageId: '<uuid-3>', senderSessionId: TEST_SESSION_ID, recipientSessionId: 'sub-stored', senderMessageId: '<uuid-2>', content: task }],
+        ['sub-stored', { sessionUpdate: 'agent_message', messageId: '<uuid-4>', content: [{ type: 'text', text: FINAL_TEXT }] }],
+        [
+          TEST_SESSION_ID,
+          {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc-1',
+            status: 'completed',
+            rawOutput: { content: [{ type: 'text', text: 'Started' }], details },
+            content: [{ type: 'content', content: { type: 'text', text: 'Started' } }, { type: 'session', sessionId: 'sub-stored' }],
+          },
+        ],
+        [TEST_SESSION_ID, { sessionUpdate: 'session_message', messageId: '<uuid-5>', senderSessionId: 'sub-stored', recipientSessionId: TEST_SESSION_ID, content: [{ type: 'text', text: FINAL_TEXT }] }],
+        ['sub-stored', { sessionUpdate: 'replay_complete' }],
+        [TEST_SESSION_ID, { sessionUpdate: 'replay_complete' }],
+        [TEST_SESSION_ID, { sessionUpdate: 'state_update', state: 'idle' }],
+      ])
+      expect(frames.at(-1)).toMatchObject({ result: { configOptions: expect.any(Array) } })
+    })
+
+    it("holds a live subagent's frames during a replay until after its replay_complete and current state", async () => {
+      let holdEntries = false
+      let entriesRead = false
+      let releaseEntries = (): void => undefined
+      const entriesHeld = new Promise<void>((resolve) => {
+        releaseEntries = resolve
+      })
+      const messages = [
+        { role: 'assistant', content: [{ type: 'toolCall', id: 'tc-1', name: SUBAGENT_TOOL_START, arguments: { task: TASK, title: TITLE } }] },
+        { role: 'toolResult', toolCallId: 'tc-1', toolName: SUBAGENT_TOOL_START, content: [{ type: 'text', text: STARTED_TEXT }], details: STARTED_DETAILS, isError: false },
+      ]
+      const started = await startWithSubagents({
+        messages,
+        onEntries: () => {
+          if (!holdEntries) return Promise.resolve()
+          entriesRead = true
+          return entriesHeld
+        },
+      })
+      const sessionId = await started.newSession()
+      const main = started.fake
+      main.emit({ type: 'agent_start' } as never)
+      const subagent = await startSubagent(main, 'tc-1')
+      endStart(main, 'tc-1', 'sub-1')
+      reply(main, 'Delegated')
+      await started.waitForFrame(isState('idle'))
+      holdEntries = true
+      const start = started.frames.length
+
+      const id = started.send(METHOD.resume, { sessionId, cwd: started.cwd, replayFrom: { type: 'start' } })
+      await vi.waitFor(() => expect(entriesRead).toBe(true))
+      subagent.emit({ type: 'agent_start' } as never)
+      reply(subagent, FINAL_TEXT)
+      await finished(subagent)
+      expect(started.frames.length).toBe(start)
+      releaseEntries()
+      await started.waitForFrame(isResponseTo(id))
+      await vi.waitFor(() => expect(started.frames.slice(start).filter(isState('idle')).length).toBeGreaterThanOrEqual(3))
+
+      const frames = sessionTranscript(start) as unknown[]
+      const subagentFrames = frames.flatMap((frame) => (Array.isArray(frame) && frame[0] === 'sub-1' ? [frame[1] as Record<string, unknown>] : []))
+      // The runtime's current state, read after the replay, goes ahead of the live frames that waited.
+      expect(subagentFrames.map((update) => [update['sessionUpdate'], update['state'] ?? null])).toEqual([
+        ['replay_complete', null],
+        ['state_update', 'idle'],
+        ['agent_message_chunk', null],
+        ['usage_update', null],
+        ['state_update', 'idle'],
+      ])
+      const replayComplete = frames.findIndex((frame) => JSON.stringify(frame) === JSON.stringify([sessionId, { sessionUpdate: 'replay_complete' }]))
+      const liveChunk = frames.findIndex((frame) => JSON.stringify(frame).includes('agent_message_chunk'))
+      expect(replayComplete).toBeGreaterThan(-1)
+      expect(liveChunk).toBeGreaterThan(replayComplete)
+    })
+
+    it('sends each live subagent with its current state ahead of the snapshot on session/resume without replay', async () => {
+      const started = await startWithSubagents()
+      const sessionId = await started.newSession()
+      const main = started.fake
+      main.emit({ type: 'agent_start' } as never)
+      await startSubagent(main, 'tc-1')
+      const second = await startSubagent(main, 'tc-2', 'Tests')
+      reply(main, 'Delegated')
+      await started.waitForFrame(isState('idle'))
+      second.emit({ type: 'agent_start' } as never)
+      reply(second, 'No tests call it')
+      await finished(second)
+      const start = started.frames.length
+
+      await started.request(METHOD.resume, { sessionId, cwd: started.cwd, replayFrom: null })
+
+      expect((sessionTranscript(start) as unknown[]).filter((frame) => !JSON.stringify(frame).includes('available_commands_update'))).toEqual([
+        [sessionId, { sessionUpdate: 'subagent_update', sessionId: 'sub-1', title: TITLE, state: RUNNING, capabilities: { cancel: {} } }],
+        ['sub-1', { sessionUpdate: 'state_update', state: 'running' }],
+        [sessionId, { sessionUpdate: 'subagent_update', sessionId: 'sub-2', title: 'Tests', state: { state: 'idle', stopReason: 'end_turn' }, capabilities: { cancel: null } }],
+        ['sub-2', { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' }],
+        [sessionId, { sessionUpdate: 'state_update', state: 'idle', background: [{ type: 'subagent', sessionId: 'sub-1' }] }],
+        { result: expect.objectContaining({ configOptions: expect.any(Array) }) },
       ])
     })
   })
