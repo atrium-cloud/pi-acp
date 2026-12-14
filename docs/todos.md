@@ -165,6 +165,8 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
             - Accepted limits
                 - A `session/prompt` that reaches an idle session in the moment after a result was handed to Pi races that result's turn.
                 - A `message_subagent` sent while a subagent's finished turn is still being metered is queued for that subagent's next run.
+                - A message steered into a subagent that is waking for a prompt the user then cancels lands in that subagent's next run.
+                - Another extension in the same Pi can take the event channel in the moment between an answer and the extension's reopen.
             - Until the ACP surface lands, a subagent's output stays inside the adapter and its permission requests reach the client on the main session.
         - [x] ACP surface for a client that advertises `subagents`, and the tool-call form for one that does not (v1).
             - The four tools stay visible on the main session; each completed call names the announced subagents it operated on with `session` content.
@@ -198,6 +200,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
                 - A finish taken by `wait_subagent` leaves no stored message, so a load replays no reply for it.
                 - A `start_subagent` call compacted out of the main transcript replays without its subagent.
                 - A launch env that moves Pi's agent directory leaves earlier subagent directories where they were.
+                - A request naming a subagent of a main session that is not open is answered as one naming an unknown session.
         - [x] v2: `state_update` on each subagent, the `background` list, `replay_complete` per subagent.
             - A v2 connection always exposes subagents, and holds no prompt for them.
             - Each subagent state is one snapshot sent as the main session's `subagent_update` and as `state_update` on the subagent's id.
@@ -270,9 +273,9 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - [ ] The extension: the `bash` replacement, the four companion tools, logs with their caps, the exit entry and message, the embedded bundle.
         - [ ] Log-backed foreground terminals: the tailer, the delta mapper, replay from the log, log directory removal on delete.
         - [ ] Background terminals: deltas outside a turn, `terminal_exit` from the exit entry, the idle teardown hold, exit replay.
-        - [ ] Turns Pi starts on its own, the phase the Subagents entry lists first.
-            - [ ] Session layer: a turn with no `session/prompt` pending streams to the client, counts as busy, and reports a failure as a `notice`; a v1 prompt sent during it waits for its end.
-            - [ ] v2: `running` and `idle` around the turn; a prompt sent during it is held until it ends.
+        - [x] Turns Pi starts on its own, the phase the Subagents entry lists first.
+            - [x] Session layer: a turn with no `session/prompt` pending streams to the client, counts as busy, and reports a failure as a `notice`; a v1 prompt sent during it waits for its end.
+            - [x] v2: `running` and `idle` around the turn; a prompt sent during it is held until it ends.
         - [ ] v2 terminal mapping, which completes the `terminal_update` / `terminal_output_chunk` item under ACP v2.
         - [ ] Live tier, user docs and the changelog.
     - Accepted limits

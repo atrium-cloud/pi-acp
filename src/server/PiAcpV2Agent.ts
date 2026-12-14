@@ -462,9 +462,10 @@ export class PiAcpV2Agent {
   }
 
   /** Never rejects. Lifts an earlier cancel only once the run before is over,
-   * since a failed run cancels the session's permission requests at its end. */
+   * since a failed run cancels the session's permission requests at its end;
+   * with none before, at once, ahead of any permission request this run raises. */
   private async reportRunning(sessionId: string, run: Run, hold: InsertionHold, previous: Run | undefined): Promise<void> {
-    await previous?.settled
+    if (previous !== undefined) await previous.settled
     if (!run.cancelled) this.requireSink().liftCancel(sessionId)
     run.inserted = true
     try {
@@ -722,6 +723,9 @@ export class PiAcpV2Agent {
       return {}
     }
     const sink = this.requireSink()
+    // So a run Pi started never lifts the cancel once the run before it settles.
+    const run = this.prompts.get(sessionId)?.run
+    if (run !== undefined) run.cancelled = true
     sink.cancelPermissions(sessionId)
     sink.cancelSubagentPermissions(sessionId)
     await this.server.closeSession({ params: { sessionId } })
@@ -741,6 +745,7 @@ export class PiAcpV2Agent {
     // The core delete looks its file up before it closes the session, so a
     // permission request or a prompt can have started meanwhile.
     sink.cancelPermissions(sessionId)
+    sink.cancelSubagentPermissions(sessionId)
     await this.promptSettled(sessionId)
     sink.forget(sessionId)
     this.keys.delete(sessionId)

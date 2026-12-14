@@ -449,40 +449,46 @@ describeE2E('pi live turns over ACP v2', () => {
       agent = await spawnRawV2Agent()
       const live = agent
       const sessionId = await openPinnedV2Session(live)
-      const start = live.frames.length
-
-      await live.request(acpV2.methods.agent.session.prompt, { sessionId, prompt: [{ type: 'text', text: SUBAGENT_PROMPT }] }, E2E_TURN_TIMEOUT_MS)
-      const announce = await live.waitForFrame(
-        (frame) => live.updates(sessionId, live.frames.indexOf(frame), live.frames.indexOf(frame) + 1)[0]?.['sessionUpdate'] === 'subagent_update',
-        E2E_TURN_TIMEOUT_MS,
-      )
-      const subagentId = (announce['params'] as { update: { sessionId: string } }).update.sessionId
-      const subagentIdle = await live.waitForFrame(isIdleOf(subagentId), E2E_TURN_TIMEOUT_MS)
-      // The main session's own idle follows the subagent's: it waited on the result.
-      const mainIdle = await live.waitForFrame(
-        (frame) => isIdleOf(sessionId)(frame) && live.frames.indexOf(frame) > live.frames.indexOf(subagentIdle),
-        E2E_TURN_TIMEOUT_MS,
-      )
-
-      const main = live.updates(sessionId, start)
-      const own = live.updates(subagentId, start)
-      // The announce precedes every frame on the subagent's id.
-      const firstOwn = live.frames.findIndex((frame) => (frame['params'] as { sessionId?: unknown } | undefined)?.sessionId === subagentId)
-      expect(firstOwn).toBeGreaterThan(live.frames.indexOf(announce))
-      expect(own.map((update) => update['sessionUpdate'])).toEqual(expect.arrayContaining(['state_update', 'session_message', 'agent_message_chunk']))
-      expect((subagentIdle['params'] as { update: unknown }).update).toMatchObject({ state: 'idle', stopReason: 'end_turn' })
-      const listed = { type: 'subagent', sessionId: subagentId }
-      expect(main.some((update) => update['sessionUpdate'] === 'state_update' && JSON.stringify(update['background'] ?? []).includes(JSON.stringify(listed)))).toBe(true)
-      expect((mainIdle['params'] as { update: unknown }).update).toMatchObject({ state: 'idle', stopReason: 'end_turn', background: [] })
-      const text = main
-        .filter((update) => update['sessionUpdate'] === 'agent_message_chunk')
-        .map((update) => (update['content'] as { text?: string }).text ?? '')
-        .join('')
-      expect(text).toContain(SUBAGENT_MARKER)
-
-      // A subagent's files live in Pi's agent dir, outside the scratch store.
-      await live.request(acpV2.methods.agent.session.delete, { sessionId }, E2E_SETUP_TIMEOUT_MS)
+      try {
+        await expectSubagentRun(live, sessionId)
+      } finally {
+        // A subagent's files live in Pi's agent dir, outside the scratch store.
+        await live.request(acpV2.methods.agent.session.delete, { sessionId }, E2E_SETUP_TIMEOUT_MS)
+      }
     },
     E2E_BOOT_AND_TURN_TIMEOUT_MS + E2E_TURN_TIMEOUT_MS,
   )
+
+  async function expectSubagentRun(live: RawV2Agent, sessionId: string): Promise<void> {
+    const start = live.frames.length
+
+    await live.request(acpV2.methods.agent.session.prompt, { sessionId, prompt: [{ type: 'text', text: SUBAGENT_PROMPT }] }, E2E_TURN_TIMEOUT_MS)
+    const announce = await live.waitForFrame(
+      (frame) => live.updates(sessionId, live.frames.indexOf(frame), live.frames.indexOf(frame) + 1)[0]?.['sessionUpdate'] === 'subagent_update',
+      E2E_TURN_TIMEOUT_MS,
+    )
+    const subagentId = (announce['params'] as { update: { sessionId: string } }).update.sessionId
+    const subagentIdle = await live.waitForFrame(isIdleOf(subagentId), E2E_TURN_TIMEOUT_MS)
+    // The main session's own idle follows the subagent's: it waited on the result.
+    const mainIdle = await live.waitForFrame(
+      (frame) => isIdleOf(sessionId)(frame) && live.frames.indexOf(frame) > live.frames.indexOf(subagentIdle),
+      E2E_TURN_TIMEOUT_MS,
+    )
+
+    const main = live.updates(sessionId, start)
+    const own = live.updates(subagentId, start)
+    // The announce precedes every frame on the subagent's id.
+    const firstOwn = live.frames.findIndex((frame) => (frame['params'] as { sessionId?: unknown } | undefined)?.sessionId === subagentId)
+    expect(firstOwn).toBeGreaterThan(live.frames.indexOf(announce))
+    expect(own.map((update) => update['sessionUpdate'])).toEqual(expect.arrayContaining(['state_update', 'session_message', 'agent_message_chunk']))
+    expect((subagentIdle['params'] as { update: unknown }).update).toMatchObject({ state: 'idle', stopReason: 'end_turn' })
+    const listed = { type: 'subagent', sessionId: subagentId }
+    expect(main.some((update) => update['sessionUpdate'] === 'state_update' && JSON.stringify(update['background'] ?? []).includes(JSON.stringify(listed)))).toBe(true)
+    expect((mainIdle['params'] as { update: unknown }).update).toMatchObject({ state: 'idle', stopReason: 'end_turn', background: [] })
+    const text = main
+      .filter((update) => update['sessionUpdate'] === 'agent_message_chunk')
+      .map((update) => (update['content'] as { text?: string }).text ?? '')
+      .join('')
+    expect(text).toContain(SUBAGENT_MARKER)
+  }
 })

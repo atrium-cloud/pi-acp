@@ -32,6 +32,7 @@ const READ_PATH = '/workspace/project/readme.md'
 const READ_ARGS = { path: READ_PATH }
 const READ_RESULT = { content: [{ type: 'text', text: '# Readme' }] }
 const PROVIDER_ERROR = 'provider overloaded'
+const PI_EXIT_ERROR = 'Pi exited with code 1'
 
 const USAGE_UPDATE = { sessionUpdate: 'usage_update', used: 1234, size: 200_000, cost: { amount: 0.05, currency: USAGE_COST_CURRENCY } }
 
@@ -173,6 +174,16 @@ describe('a turn Pi starts with no prompt', () => {
     await vi.waitFor(() => expect(updates(scenario)).toHaveLength(1))
     expect(updates(scenario)).toEqual([{ sessionUpdate: 'notice', severity: SELF_STARTED_TURN_NOTICE_SEVERITY, title: PROVIDER_ERROR }])
     expect(errorLog).toHaveBeenCalledWith(selfStartedTurnFailedLogLine(TEST_SESSION_ID, PROVIDER_ERROR))
+  })
+
+  it('sends the notice of one that fails because Pi exited', async () => {
+    const scenario = await startSession({}, NOTICES_CAPABILITIES)
+    scenario.clearTranscript()
+    emitSelfStart(scenario.fake.emit)
+    scenario.fake.exit(new Error(PI_EXIT_ERROR))
+
+    await vi.waitFor(() => expect(updates(scenario)).toHaveLength(1))
+    expect(updates(scenario)).toEqual([{ sessionUpdate: 'notice', severity: SELF_STARTED_TURN_NOTICE_SEVERITY, title: PI_EXIT_ERROR }])
   })
 
   it('holds a v1 prompt until it ends, then runs the prompt', async () => {

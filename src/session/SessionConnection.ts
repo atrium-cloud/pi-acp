@@ -490,11 +490,16 @@ export class SessionConnection {
     const client = await this.awakeClient()
     const history = await client.request({ type: 'get_messages' })
     // Taken as the history lands: Pi answers after the events that wrote it.
-    const running = withRunningToolCalls && this.activeTurn instanceof TurnHandler ? this.activeTurn.runningToolCallIds() : undefined
+    const running = withRunningToolCalls ? this.runningToolCallIds() : undefined
     const ids = this.chunkMessageIds ? await this.replayIds(client) : undefined
     const messages = history.data.messages
     if (subagents === undefined) return replayUpdates(messages, this.cwd, ids, running).map((update) => ({ sessionId: this.sessionId, update }))
     return replayFrames(messages, this.cwd, await subagents(messages), ids, running)
+  }
+
+  /** The tool calls of the live turn that have not ended. */
+  runningToolCallIds(): ReadonlySet<string> {
+    return this.activeTurn instanceof TurnHandler ? this.activeTurn.runningToolCallIds() : new Set()
   }
 
   private async replayIds(client: PiClientLike): Promise<ReplayIds> {
@@ -667,6 +672,10 @@ export class SessionConnection {
 
   private emit(update: SessionUpdate): void {
     if (this.exitError || this.closing) return
+    this.send(update)
+  }
+
+  private send(update: SessionUpdate): void {
     this.track(update)
     void this.sink
       .update(this.sessionId, update)
@@ -865,9 +874,11 @@ export class SessionConnection {
     const message = asMessage(error)
     console.error(selfStartedTurnFailedLogLine(this.sessionId, message))
     // A stop means the client connection is gone.
-    if (this.clientSupportsNotices && !this.stopped) {
-      this.sendNotice({ sessionUpdate: 'notice', severity: SELF_STARTED_TURN_NOTICE_SEVERITY, title: message })
-    }
+    if (!this.clientSupportsNotices || this.stopped) return
+    const notice: SessionUpdate = { sessionUpdate: 'notice', severity: SELF_STARTED_TURN_NOTICE_SEVERITY, title: message }
+    // `emit` goes quiet once Pi exits, the failure the client most needs to hear of.
+    if (this.exitError !== null && this.announced && !this.closing) this.send(notice)
+    else this.sendNotice(notice)
   }
 
   private async executeBuiltinCommand(
@@ -1171,7 +1182,9 @@ export class SessionConnection {
    * user message at a later turn boundary, handing `owner` to that report's hook.
    * Rejects with a `PiRpcError` when Pi refuses it, as it does an extension command. */
   async steer(prompt: FlattenedPrompt, owner: SteerOwner): Promise<SteerDisposition> {
-    const client = this.liveClient()
+    // A subagent's prompt can still be waking the session; Pi queues a steer that
+    // reaches it idle and lands it in the run the prompt starts.
+    const client = await this.awakeClient()
     this.steerLedger.send(owner, prompt.message)
     try {
       const response = await client.request({ type: 'steer', message: prompt.message, images: prompt.images })
@@ -1186,6 +1199,8 @@ export class SessionConnection {
   /** Empties Pi's steering and follow-up queues; resolves with the steers it
    * removed. The command is written before this returns. */
   async clearQueue(): Promise<SteerOwner[]> {
+    // Pi's queues went with the stopped subprocess.
+    if (this.dormant) return []
     const response = await this.liveClient().request({ type: 'clear_queue' })
     return this.steerLedger.cleared(response.data.steering, response.data.followUp)
   }

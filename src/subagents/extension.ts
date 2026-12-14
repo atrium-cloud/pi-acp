@@ -147,7 +147,7 @@ export function decodeSubagentTitle(title: string): SubagentSentinel | null {
 
 // Announced arguments are what the model sent, ahead of Pi's validation: a null
 // optional counts as unset, as Pi's own argument coercion reads it, and an extra
-// field is ignored. Each returns null for arguments Pi would not have run.
+// field is ignored. Each returns null for arguments it cannot read.
 
 export function decodeStartArgs(args: unknown): StartParams | null {
   if (!isRecord(args)) return null
@@ -166,9 +166,11 @@ export function decodeMessageArgs(args: unknown): MessageParams | null {
 
 export function decodeWaitArgs(args: unknown): WaitParams | null {
   if (!isRecord(args)) return null
-  const interval = args['interval']
-  if (interval !== undefined && interval !== null && !(typeof interval === 'number' && Number.isFinite(interval))) return null
-  return { interval: interval ?? undefined }
+  const raw = args['interval']
+  if (raw === undefined || raw === null) return { interval: undefined }
+  // Pi coerces a numeric string to the number it runs the call with.
+  const interval = typeof raw === 'number' || typeof raw === 'string' ? Number(raw) : Number.NaN
+  return Number.isFinite(interval) ? { interval } : null
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

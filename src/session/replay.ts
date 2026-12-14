@@ -32,6 +32,8 @@ export interface OwnedSubagent {
   readonly title: string | undefined
   /** Its stored history, oldest first; empty when none could be read. */
   readonly messages: readonly ReplayMessage[]
+  /** The tool calls its live turn runs, whose ends it still reports. */
+  readonly runningToolCallIds: ReadonlySet<string>
 }
 
 /** What a main session's replay adds for a client that takes subagent sessions. */
@@ -72,24 +74,26 @@ export function replayUpdates(
 
 /** The plain replay of a main session, with each subagent it owns announced
  * before its start call ends, followed by that subagent's own history on its id.
- * Session references and result messages name announced subagents only. */
+ * Session references and result messages name announced subagents only. Running
+ * tool calls, the main session's and each subagent's, replay only when given. */
 export function replayFrames(
   messages: readonly ReplayMessage[],
   cwd: string,
   subagents: SubagentReplay,
   ids?: ReplayIds,
-  runningToolCallIds: ReadonlySet<string> = new Set(),
+  runningToolCallIds?: ReadonlySet<string>,
 ): ReplayFrame[] {
   const mainId = subagents.sessionId
   const frames: ReplayFrame[] = []
   const announced = new Set<string>()
-  replayInto(messages, cwd, (update) => frames.push({ sessionId: mainId, update }), ids, runningToolCallIds, {
+  replayInto(messages, cwd, (update) => frames.push({ sessionId: mainId, update }), ids, runningToolCallIds ?? new Set(), {
     toolEnded: (end) => {
       const subagentId = end.toolName === SUBAGENT_TOOL_START && !end.isError ? stringField(end.result, 'details', 'subagentId') : undefined
       const owned = subagentId === undefined || announced.has(subagentId) ? undefined : subagents.owned.get(subagentId)
       if (subagentId !== undefined && owned !== undefined) {
         announced.add(subagentId)
-        frames.push(...subagentFrames(subagentId, owned, end, cwd, subagents))
+        const running = runningToolCallIds === undefined ? new Set<string>() : owned.runningToolCallIds
+        frames.push(...subagentFrames(subagentId, owned, end, cwd, subagents, running))
       }
       frames.push({ sessionId: mainId, update: toolCallEnded({ ...end, sessionReferences: (sessionId) => announced.has(sessionId) }) })
     },
@@ -106,10 +110,15 @@ export function replayFrames(
   return frames
 }
 
-/** The subagent ids the `start_subagent` results in `messages` name, unverified. */
+/** The subagent ids the `start_subagent` results in `messages` name, unverified;
+ * as in the replay, a result whose call fell before the compaction cut names none. */
 export function startedSubagentIds(messages: readonly ReplayMessage[]): string[] {
+  const calls = new Set<string>()
   return messages.flatMap((message) => {
-    if (message.role !== 'toolResult' || message.toolName !== SUBAGENT_TOOL_START || message.isError) return []
+    if (message.role === 'assistant') {
+      for (const block of message.content) if (block.type === 'toolCall') calls.add(block.id)
+    }
+    if (message.role !== 'toolResult' || message.toolName !== SUBAGENT_TOOL_START || message.isError || !calls.has(message.toolCallId)) return []
     const subagentId = stringField(message.details, 'subagentId')
     return subagentId === undefined ? [] : [subagentId]
   })
@@ -213,7 +222,14 @@ function replayInto(
 /** A subagent's announce, its start task as the main session sent it, and its
  * stored history on its own id. Each user message there is a task the main session
  * gave it; only the first one's outgoing view is stored, in the start call's input. */
-function subagentFrames(subagentId: string, owned: OwnedSubagent, start: ToolEnd, cwd: string, context: SubagentReplay): ReplayFrame[] {
+function subagentFrames(
+  subagentId: string,
+  owned: OwnedSubagent,
+  start: ToolEnd,
+  cwd: string,
+  context: SubagentReplay,
+  runningToolCallIds: ReadonlySet<string>,
+): ReplayFrame[] {
   const mainId = context.sessionId
   const title = owned.title ?? stringField(start.result, 'details', 'title')
   const frames: ReplayFrame[] = [{ sessionId: mainId, update: { sessionUpdate: 'subagent_update', sessionId: subagentId, ...(title === undefined ? {} : { title }) } }]
@@ -229,7 +245,7 @@ function subagentFrames(subagentId: string, owned: OwnedSubagent, start: ToolEnd
     frames.push({ sessionId: mainId, update: { sessionUpdate: 'session_message', messageId: outgoing, ...participants, ...(link === undefined ? {} : { recipientMessageId: link.incoming }), content } })
   }
   const chunkIds: ReplayIds | undefined = context.chunkMessageIds ? { userEntryId: () => undefined, mintMessageId: context.mintMessageId } : undefined
-  replayInto(owned.messages, cwd, (update) => frames.push({ sessionId: subagentId, update }), chunkIds, new Set(), {
+  replayInto(owned.messages, cwd, (update) => frames.push({ sessionId: subagentId, update }), chunkIds, runningToolCallIds, {
     userMessage: (blocks) => {
       if (blocks.length === 0) return
       const linked = link

@@ -10,6 +10,7 @@ import {
   ENV_PI_AGENT_DIR,
   ENV_SUBAGENT_LIMIT,
   JSONRPC_INTERNAL_ERROR,
+  MAX_TIMER_MS,
   META_KEY_ACP_STACK_NAMESPACE,
   META_KEY_TURN_COST,
   MS_PER_SECOND,
@@ -241,6 +242,8 @@ interface Subagent {
   running: boolean
   /** A `session/cancel` of its main session stopped its current turn. */
   stoppedByCancel: boolean
+  /** Its current turn was asked to stop, so it goes from here to `idle`. */
+  stopping: boolean
   /** How its last turn ended; undefined until one has. */
   lastOutcome: SubagentFinish['outcome'] | undefined
   /** The idle state its last turn ended in, as the client was told. */
@@ -325,6 +328,8 @@ export class SubagentRuntime implements SubagentHost {
   private readonly live = new Set<Subagent>()
   /** Subagent closes in flight; each never rejects. */
   private readonly closing = new Set<Promise<void>>()
+  /** Starts and relaunches in flight, each settled; one that lands too late closes its own Pi. */
+  private readonly launches = new Set<Promise<void>>()
   private stopped = false
 
   constructor(options: SubagentRuntimeOptions) {
@@ -342,27 +347,29 @@ export class SubagentRuntime implements SubagentHost {
       case SUBAGENT_OPERATION_EVENTS:
         return this.openChannel(main, request.id)
       case SUBAGENT_OPERATION_START: {
-        const params = this.accepted(main, sentinel.toolCallId, SUBAGENT_TOOL_START, decodeStartArgs)
-        if (params === undefined) return cancelled(request.id)
+        const accepted = this.accepted(main, request.id, sentinel.toolCallId, SUBAGENT_TOOL_START, decodeStartArgs)
+        if ('response' in accepted) return accepted.response
         try {
-          return await this.start(main, request.id, sentinel.toolCallId, params)
+          return await this.start(main, request.id, sentinel.toolCallId, accepted.params)
         } catch (error) {
           console.error(subagentLogLine(connection.id, `starting a subagent failed: ${asMessage(error)}`))
           return answered(request.id, refusal(SUBAGENT_TOOL_START, `starting the subagent failed: ${asMessage(error)}`))
         }
       }
       case SUBAGENT_OPERATION_MESSAGE: {
-        const params = this.accepted(main, sentinel.toolCallId, SUBAGENT_TOOL_MESSAGE, decodeMessageArgs)
-        if (params === undefined) return cancelled(request.id)
-        return answered(request.id, await this.message(main, sentinel.toolCallId, params))
+        const accepted = this.accepted(main, request.id, sentinel.toolCallId, SUBAGENT_TOOL_MESSAGE, decodeMessageArgs)
+        if ('response' in accepted) return accepted.response
+        return answered(request.id, await this.message(main, sentinel.toolCallId, accepted.params))
       }
-      case SUBAGENT_OPERATION_LIST:
-        if (this.accepted(main, sentinel.toolCallId, SUBAGENT_TOOL_LIST, takesAnyArgs) === undefined) return cancelled(request.id)
+      case SUBAGENT_OPERATION_LIST: {
+        const accepted = this.accepted(main, request.id, sentinel.toolCallId, SUBAGENT_TOOL_LIST, takesAnyArgs)
+        if ('response' in accepted) return accepted.response
         return answered(request.id, list(main, await this.storedSubagents(main)))
+      }
       case SUBAGENT_OPERATION_WAIT: {
-        const params = this.accepted(main, sentinel.toolCallId, SUBAGENT_TOOL_WAIT, decodeWaitArgs)
-        if (params === undefined) return cancelled(request.id)
-        return await this.wait(main, request.id, sentinel.toolCallId, params)
+        const accepted = this.accepted(main, request.id, sentinel.toolCallId, SUBAGENT_TOOL_WAIT, decodeWaitArgs)
+        if ('response' in accepted) return accepted.response
+        return await this.wait(main, request.id, sentinel.toolCallId, accepted.params)
       }
     }
   }
@@ -465,12 +472,28 @@ export class SubagentRuntime implements SubagentHost {
     for (const subagent of this.live) subagent.connection.relaunchIfStale()
   }
 
-  /** The client connection closed: stops every subagent. A launch still in flight
-   * stops its own subagent when it lands. */
+  /** The client connection closed: stops every subagent, a launch still in flight
+   * included, which stops its own once it lands. */
   async stopAll(): Promise<void> {
     this.stopped = true
     for (const subagent of [...this.live]) this.close(subagent)
+    await this.untilQuiet()
+  }
+
+  /** Resolves once no launch is in flight and every Pi closed so far has exited. */
+  private async untilQuiet(): Promise<void> {
+    await Promise.all([...this.launches])
     await Promise.all([...this.closing])
+  }
+
+  private tracked<T>(launch: Promise<T>): Promise<T> {
+    const settled = launch.then(
+      () => undefined,
+      () => undefined,
+    )
+    this.launches.add(settled)
+    void settled.then(() => this.launches.delete(settled))
+    return launch
   }
 
   // ── Persistence ─────────────────────────────────────────────────────────────
@@ -486,7 +509,10 @@ export class SubagentRuntime implements SubagentHost {
       if (owned.has(subagentId)) continue
       const live = [...main.subagents].find((subagent) => subagent.id === subagentId)
       const source = live === undefined ? stored.get(subagentId) : { name: live.shownTitle, path: live.connection.sessionFilePath }
-      if (source !== undefined) owned.set(subagentId, { title: source.name, messages: await storedHistory(subagentId, source.path) })
+      if (source === undefined) continue
+      const messages = await storedHistory(subagentId, source.path)
+      // Taken once the file is read: Pi writes a call's message before it runs the call.
+      owned.set(subagentId, { title: source.name, messages, runningToolCallIds: live?.connection.runningToolCallIds() ?? new Set() })
     }
     // The replay announces each one it owns.
     for (const subagentId of owned.keys()) main.announced.add(subagentId)
@@ -519,7 +545,7 @@ export class SubagentRuntime implements SubagentHost {
   /** `session/delete` of a main session: its subagent sessions go with it. They
    * stopped with it, and their Pis are let exit first so none writes afterwards. */
   async deleteStored(sessionId: string): Promise<void> {
-    await Promise.all([...this.closing])
+    await this.untilQuiet()
     await rm(this.subagentDir(sessionId, this.options.launchEnvironment()), { recursive: true, force: true })
   }
 
@@ -592,20 +618,27 @@ export class SubagentRuntime implements SubagentHost {
 
   /** The gate's check, and the call's parameters: Pi announces every call of a
    * message before any `execute`, and the announced name and arguments are Pi's,
-   * never the sentinel's claim. */
-  private accepted<Params>(main: MainSession, toolCallId: string, toolName: string, decode: (args: unknown) => Params | null): Params | undefined {
+   * never the sentinel's claim. A sentinel no live call stands behind is cancelled;
+   * a live call whose arguments do not decode is refused, so the model can retry. */
+  private accepted<Params>(
+    main: MainSession,
+    requestId: string,
+    toolCallId: string,
+    toolName: string,
+    decode: (args: unknown) => Params | null,
+  ): { readonly params: Params } | { readonly response: RpcExtensionUIResponse } {
     const announced = main.connection.announcedToolCall(toolCallId)
     if (announced?.toolName !== toolName || main.toolCalls.has(toolCallId)) {
       console.error(subagentLogLine(main.connection.id, `cancelling a sentinel for tool call ${toolCallId}, which is no live ${toolName} call`))
-      return undefined
-    }
-    const params = decode(announced.args)
-    if (params === null) {
-      console.error(subagentLogLine(main.connection.id, `cancelling a sentinel for tool call ${toolCallId}, whose announced arguments ${toolName} does not take`))
-      return undefined
+      return { response: cancelled(requestId) }
     }
     main.toolCalls.add(toolCallId)
-    return params
+    const params = decode(announced.args)
+    if (params === null) {
+      console.error(subagentLogLine(main.connection.id, `refusing tool call ${toolCallId}, whose announced arguments ${toolName} does not take`))
+      return { response: answered(requestId, refusal(toolName, 'the arguments of this call do not match its parameters; call it again with them')) }
+    }
+    return { params }
   }
 
   // ── Delivery ────────────────────────────────────────────────────────────────
@@ -724,7 +757,7 @@ export class SubagentRuntime implements SubagentHost {
     this.updateHold(main)
     try {
       const inherited = { model: currentValue(configOptions, CONFIG_ID_MODEL), level: currentValue(configOptions, CONFIG_ID_THOUGHT_LEVEL) }
-      return answered(requestId, await this.launch({ main, start, toolCallId, params, setup, environment, inherited }))
+      return answered(requestId, await this.tracked(this.launch({ main, start, toolCallId, params, setup, environment, inherited })))
     } finally {
       main.starts.delete(start)
       this.updateHold(main)
@@ -809,6 +842,7 @@ export class SubagentRuntime implements SubagentHost {
       pendingPermissions: 0,
       running: false,
       stoppedByCancel: false,
+      stopping: false,
       lastOutcome: undefined,
       lastIdleState: undefined,
       lastSteer: Promise.resolve(),
@@ -826,6 +860,10 @@ export class SubagentRuntime implements SubagentHost {
    * start; a running one gets it steered into its turn. */
   private async message(main: MainSession, toolCallId: string, params: MessageParams): Promise<MessageAnswer> {
     const stored = await this.storedSubagents(main)
+    // Each await here can outlast the call: Pi gives its dialog up on an abort without a word.
+    if (main.ended || this.stopped || main.connection.announcedToolCall(toolCallId) === undefined) {
+      return refusal(SUBAGENT_TOOL_MESSAGE, 'the message was cancelled')
+    }
     const relaunching = main.relaunching.get(params.subagentId)
     if (relaunching !== undefined) {
       await relaunching
@@ -845,7 +883,7 @@ export class SubagentRuntime implements SubagentHost {
       }
       const working = limitReached(main, this.options.launchEnvironment())
       if (working !== undefined) return refusal(SUBAGENT_TOOL_MESSAGE, limitReason(working, 'message this one'))
-      const relaunch = this.relaunch(main, stored, { ...storedSubagent, path }, toolCallId, params.message)
+      const relaunch = this.tracked(this.relaunch(main, stored, { ...storedSubagent, path }, toolCallId, params.message))
       main.relaunching.set(params.subagentId, relaunch)
       try {
         return await relaunch
@@ -948,7 +986,7 @@ export class SubagentRuntime implements SubagentHost {
       }
       if (this.endWaitIfNothingRuns(main) || params.interval === undefined) return
       const seconds = Math.max(params.interval, SUBAGENT_WAIT_INTERVAL_FLOOR_SECONDS)
-      wait.timer = setTimeout(() => this.reportProgress(main, seconds), seconds * MS_PER_SECOND)
+      wait.timer = setTimeout(() => this.reportProgress(main, seconds), Math.min(seconds * MS_PER_SECOND, MAX_TIMER_MS))
     })
   }
 
@@ -973,6 +1011,7 @@ export class SubagentRuntime implements SubagentHost {
     const lines = subagents.map(
       (progress) => `- "${progress.title}" (id ${progress.subagentId}), ${progress.secondsRunning}s: ${progress.activity === '' ? NO_ACTIVITY_TEXT : progress.activity}`,
     )
+    if (main.starts.size > 0) lines.push(`- ${main.starts.size} starting`)
     const text = [
       `No subagent finished within ${seconds} seconds. Still running:`,
       ...lines,
@@ -990,6 +1029,7 @@ export class SubagentRuntime implements SubagentHost {
     const main = subagent.main
     subagent.running = true
     subagent.stoppedByCancel = false
+    subagent.stopping = false
     subagent.recorder.reset()
     this.updateHold(main)
     // The first report announces the subagent; it precedes every frame bearing its id.
@@ -1060,7 +1100,7 @@ export class SubagentRuntime implements SubagentHost {
           return await sink.requestPermission(params, cancellationSignal)
         } finally {
           subagent.pendingPermissions--
-          if (subagent.pendingPermissions === 0 && subagent.running) this.report(subagent, { state: { state: 'running' } })
+          if (subagent.pendingPermissions === 0 && subagent.running && !subagent.stopping) this.report(subagent, { state: { state: 'running' } })
         }
       },
     }
@@ -1196,6 +1236,7 @@ function takeWait(main: MainSession): Wait | undefined {
 
 /** A steered message still in Pi's queue would outlive a plain abort. */
 function stopTurn(subagent: Subagent): void {
+  subagent.stopping = true
   subagent.connection.cancelClearingQueue().catch((error: unknown) => {
     console.error(subagentLogLine(subagent.id, `failed to clear the subagent's queue on cancel: ${asMessage(error)}`))
   })

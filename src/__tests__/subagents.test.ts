@@ -362,7 +362,7 @@ describe('start_subagent', () => {
     expect(unlimitedAnswers.map(valueOf).every((answer) => 'subagentId' in (answer as object))).toBe(true)
   })
 
-  it('cancels a forged, unannounced or repeated start sentinel, and one whose announced arguments Pi would not run', async () => {
+  it('cancels a forged, unannounced or repeated start sentinel, and refuses a call whose announced arguments do not decode', async () => {
     const { main, subagents } = await startScenario()
     announceStarts(main, ['tc-1'])
     announce(main, 'tc-bash', 'bash')
@@ -370,7 +370,9 @@ describe('start_subagent', () => {
 
     await expect(start(main, 'tc-unknown')).resolves.toMatchObject({ cancelled: true })
     await expect(start(main, 'tc-bash')).resolves.toMatchObject({ cancelled: true })
-    await expect(start(main, 'tc-bad')).resolves.toMatchObject({ cancelled: true })
+    expect(valueOf(await start(main, 'tc-bad'))).toEqual({
+      error: `${SUBAGENT_TOOL_START}: the arguments of this call do not match its parameters; call it again with them`,
+    })
     await expect(dialog(main, 'pi-acp-subagent:{"operation":"start"}')).resolves.toMatchObject({ cancelled: true })
     expect(valueOf(await start(main, 'tc-1'))).toMatchObject({ subagentId: 'sub-1' })
     await expect(start(main, 'tc-1')).resolves.toMatchObject({ cancelled: true })
@@ -654,6 +656,24 @@ describe('message_subagent', () => {
       [PI_SESSION_DIR_ARG, SUBAGENT_DIR, PI_SESSION_ID_ARG, 'sub-1'],
     ])
     expect(subagents).toHaveLength(1)
+  })
+
+  it('steers a second message into a subagent still waking for the first', async () => {
+    const { main, subagents } = await startScenario({ idleTimeoutMs: IDLE_TEARDOWN_MS })
+    announceStarts(main, ['tc-1'])
+    await start(main, 'tc-1')
+    const subagent = await promptSent(subagents[0])
+    runTurn(subagent, FINAL_TEXT)
+    await finished(subagent)
+    await vi.waitFor(() => expect(subagent.wasStopped()).toBe(true))
+    announceMessage(main, 'tc-m', 'sub-1')
+    announceMessage(main, 'tc-m2', 'sub-1', ACTIVITY)
+
+    const [first, second] = await Promise.all([message(main, 'tc-m'), message(main, 'tc-m2')])
+
+    expect(valueOf(first)).toMatchObject({ details: { delivery: 'prompted' } })
+    expect(valueOf(second)).toMatchObject({ details: { delivery: 'steered' } })
+    expect(subagent.steering).toEqual([ACTIVITY])
   })
 })
 
@@ -958,6 +978,18 @@ describe('a client that advertises subagents', () => {
     }
     expect(prompts(subagents[0] as FakePiClient)).toEqual([TASK])
   })
+
+  it('refuses a request naming a subagent whose Pi exited with -32602 too', async () => {
+    const { fixture, main, subagents } = await startScenario({ exposed: true })
+    announceStarts(main, ['tc-1'])
+    await start(main, 'tc-1')
+    ;(await promptSent(subagents[0])).exit(new Error('Pi exited with code 1'))
+    await vi.waitFor(() => expect(stateUpdates(fixture)).toHaveLength(2))
+
+    await expect(fixture.client.request(acp.methods.agent.session.prompt, { sessionId: 'sub-1', prompt: [{ type: 'text', text: FOLLOW_UP }] })).rejects.toMatchObject({
+      code: JSONRPC_INVALID_PARAMS,
+    })
+  })
 })
 
 describe('a client that does not advertise subagents', () => {
@@ -1105,6 +1137,36 @@ describe('a client that does not advertise subagents', () => {
     appendResult(main)
     void dialog(main, EVENTS_TITLE)
     await expect(response).resolves.toMatchObject({ stopReason: 'cancelled' })
+  })
+
+  it("leaves out of a prompt's answer a turn Pi ran while the prompt waited to be sent", async () => {
+    let releaseUsageRead = (): void => {}
+    const usageRead = new Promise<void>((resolve) => {
+      releaseUsageRead = resolve
+    })
+    const promptedTurn: FakePiSpec['onPrompt'] = (emit) => {
+      emit({ type: 'agent_start' } as never)
+      emit({ type: 'message_end', message: { role: 'user', content: DELEGATE } } as never)
+      emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop' } } as never)
+      emit({ type: 'agent_settled', aborted: false } as never)
+    }
+    // Read 1 ends the first turn Pi starts.
+    const { fixture, main } = await startScenario({ mainSpec: { onPrompt: promptedTurn, onSessionStats: (read) => (read === 1 ? usageRead : Promise.resolve()) } })
+    main.emit({ type: 'agent_start' } as never)
+    const response = fixture.client.request(acp.methods.agent.session.prompt, { sessionId: TEST_SESSION_ID, prompt: [{ type: 'text', text: DELEGATE }] })
+    await fixture.flushAnnouncements()
+    main.emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop' } } as never)
+    main.emit({ type: 'agent_settled', aborted: false } as never)
+    await vi.waitFor(() => expect(commandCount(main, 'get_session_stats')).toBe(2))
+
+    // A second turn starts in the first one's usage read, and fails.
+    main.emit({ type: 'agent_start' } as never)
+    main.emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: 'provider overloaded' } } as never)
+    main.emit({ type: 'agent_settled', aborted: false } as never)
+    releaseUsageRead()
+
+    await expect(response).resolves.toMatchObject({ stopReason: 'end_turn' })
+    expect(prompts(main)).toEqual([DELEGATE])
   })
 
   it('answers a prompt cancelled through its own abort at once, leaving the subagent running', async () => {

@@ -64,12 +64,15 @@ describeE2E('pi live subagents', () => {
   let openedSessionId: string | null = null
 
   afterEach(async () => {
-    if (fixture !== null && openedSessionId !== null) {
-      await fixture.agent.request(acp.methods.agent.session.delete, { sessionId: openedSessionId })
+    try {
+      if (fixture !== null && openedSessionId !== null) {
+        await fixture.agent.request(acp.methods.agent.session.delete, { sessionId: openedSessionId })
+      }
+    } finally {
+      await fixture?.stop()
+      fixture = null
+      openedSessionId = null
     }
-    await fixture?.stop()
-    fixture = null
-    openedSessionId = null
   })
 
   async function open(clientCapabilities: acp.ClientCapabilities): Promise<{ agent: SpawnedAgent; sessionId: string }> {

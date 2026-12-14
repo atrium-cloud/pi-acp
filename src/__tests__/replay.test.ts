@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 
-import { CURSOR_ID_PREFIX, PI_REDACTED_THINKING_PLACEHOLDER } from '../constants.js'
-import type { ReplayMessage } from '../session/replay.js'
-import { replayUpdates as replayUpdatesIn } from '../session/replay.js'
+import { CURSOR_ID_PREFIX, PI_REDACTED_THINKING_PLACEHOLDER, SUBAGENT_TOOL_START } from '../constants.js'
+import type { ReplayMessage, SubagentReplay } from '../session/replay.js'
+import { replayFrames, replayUpdates as replayUpdatesIn, startedSubagentIds } from '../session/replay.js'
 import { toolCallEnded } from '../turn/mappers.js'
 
 const CWD = '/repo'
@@ -318,5 +318,34 @@ describe('replayUpdates for a client that handles cursors', () => {
       { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'kept' }, messageId: 'u2' },
       cursorBefore('u2'),
     ])
+  })
+})
+
+describe('subagent replay', () => {
+  const startCall = (id: string) => assistant([{ type: 'toolCall', id, name: SUBAGENT_TOOL_START, arguments: { task: 'Find the call sites', title: 'Call sites' } }])
+  const startResult = (toolCallId: string, subagentId: string) =>
+    toolResult({ toolCallId, toolName: SUBAGENT_TOOL_START, content: [], details: { subagentId, title: 'Call sites' } })
+
+  it('takes no subagent from a start result whose call fell before the compaction cut', () => {
+    expect(startedSubagentIds([startResult('tc-old', 'sub-0'), startCall('tc-s'), startResult('tc-s', 'sub-1')])).toEqual(['sub-1'])
+  })
+
+  it("replays a live subagent's running tool call only for a caller that asks for running calls", () => {
+    let minted = 0
+    const subagents: SubagentReplay = {
+      sessionId: 'main',
+      owned: new Map([
+        ['sub-1', { title: 'Call sites', messages: [user('Find the call sites'), assistant([{ type: 'toolCall', id: 'tc-bash', name: 'bash', arguments: { command: 'ls' } }])], runningToolCallIds: new Set(['tc-bash']) }],
+      ]),
+      mintMessageId: () => `m${++minted}`,
+      chunkMessageIds: false,
+    }
+    const subagentToolCalls = (running?: ReadonlySet<string>) =>
+      replayFrames([startCall('tc-s'), startResult('tc-s', 'sub-1')], CWD, subagents, undefined, running).flatMap(({ sessionId, update }) =>
+        sessionId === 'sub-1' && update.sessionUpdate === 'tool_call' ? [update.toolCallId] : [],
+      )
+
+    expect(subagentToolCalls(new Set())).toEqual(['tc-bash'])
+    expect(subagentToolCalls()).toEqual([])
   })
 })

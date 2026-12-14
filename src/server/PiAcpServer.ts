@@ -550,7 +550,11 @@ export class PiAcpServer {
     })
     this.holds.add(hold)
     try {
-      const prompted = await this.promptSession({ sessionId, prompt, signal: context.signal, sink: context.sink })
+      // A turn that ran while this prompt waited to be sent is an earlier one's.
+      const onUserMessage = (): void => {
+        hold.turns.length = 0
+      }
+      const prompted = await this.promptSession({ sessionId, prompt, signal: context.signal, sink: context.sink, onUserMessage })
       return toPromptResponse(await this.holdWhileSubagentsWork(hold, connection, prompted, context.signal))
     } finally {
       unwatch()
@@ -590,7 +594,10 @@ export class PiAcpServer {
 
   /** Every session method but `session/cancel` refuses a subagent's id: its parent runs it. */
   refuseSubagentSession(sessionId: string): void {
-    if (this.subagents?.isSubagent(sessionId) === true) {
+    const subagents = this.subagents
+    if (subagents === undefined) return
+    // Live, or announced by a session still open: stored, replayed or exited.
+    if (subagents.isSubagent(sessionId) || [...this.sessions.values()].some((session) => subagents.isAnnounced(session.connection, sessionId))) {
       throw invalidParams(`session "${sessionId}" is a subagent session run by its parent session; a client may only cancel it`)
     }
   }

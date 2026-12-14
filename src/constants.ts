@@ -485,7 +485,7 @@ export const JSONRPC_RESOURCE_NOT_FOUND = -32_002
 
 // Above this, Node's setTimeout overflows its 32-bit delay and fires after ~1ms,
 // turning a "very patient" timeout into "instant".
-const MAX_TIMER_MS = 2_147_483_647
+export const MAX_TIMER_MS = 2_147_483_647
 const WHOLE_NUMBER_PATTERN = /^\d+$/
 /** Separates the names in a hide list (`PI_ACP_HIDE_COMMANDS`, `PI_ACP_HIDE_PROVIDERS`). */
 export const HIDE_LIST_SEPARATOR = ','

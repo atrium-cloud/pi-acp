@@ -138,15 +138,16 @@ describe('subagent sentinel', () => {
 })
 
 describe('announced subagent tool arguments', () => {
-  it('read a null optional as unset and ignore an extra field, as Pi runs them', () => {
+  it('read a null optional as unset, a numeric string as its number, and ignore an extra field, as Pi runs them', () => {
     expect(decodeStartArgs({ ...PARAMS, model: 'openai/gpt-6', thinking_level: 'high' })).toEqual({ ...PARAMS, model: 'openai/gpt-6', thinkingLevel: 'high' })
     expect(decodeStartArgs({ ...PARAMS, model: null, interval: null })).toEqual({ ...PARAMS, model: undefined, thinkingLevel: undefined })
     expect(decodeMessageArgs({ subagent_id: 'sub-1', message: 'Also check the tests' })).toEqual({ subagentId: 'sub-1', message: 'Also check the tests' })
     expect(decodeWaitArgs({ interval: 45 })).toEqual({ interval: 45 })
+    expect(decodeWaitArgs({ interval: '45' })).toEqual({ interval: 45 })
     expect(decodeWaitArgs({ interval: null })).toEqual({ interval: undefined })
   })
 
-  it('refuse arguments Pi would not have run', () => {
+  it('return null for arguments they cannot read', () => {
     expect(decodeStartArgs({ task: 1, title: 't' })).toBeNull()
     expect(decodeStartArgs({ ...PARAMS, model: 7 })).toBeNull()
     expect(decodeMessageArgs({ subagent_id: 'sub-1' })).toBeNull()
