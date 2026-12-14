@@ -49,7 +49,7 @@
     - Appends do not interleave mid-record; the file stays well-formed.
     - Each process keeps its own in-memory leaf, so the second writer's entries become a sibling branch off the entry that was last when it opened.
     - The pi-acp side never sees the other branch; a fresh open follows the last-written leaf and `session/load` replays only that branch.
-    - Pi 1.8.0 still appends without a lock (`SessionManager._persist`).
+    - Pi 1.10.0 still appends without a lock (`SessionManager._persist`).
     - Reuse of a live id inside one adapter prevents the adapter from doing this to itself, and a wake waits for the idle stop before relaunching; Pi's own tools on the same file are on their own.
 
 ## Exit criteria
@@ -99,7 +99,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - 60 days after that release, the removal of v1 code begins.
         - [ ] Record the v2 stable release date and the resulting removal start date here.
         - [ ] Announce the removal start date in the changelog of the first release after v2 turns stable.
-    - Verified live against Pi 1.8.0 (2026-12-03)
+    - Verified live against Pi 1.10.0 (2026-12-14)
         - A steered message acks `queued` and lands as its own user message at a turn boundary, in the order sent.
         - `abort` alone still inserts a queued steer; `clear_queue` before `abort` drops it.
         - RPC mode reports a user message through `message_end`, with no entry id; `get_entries` supplies it.
@@ -211,7 +211,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - Extension source is embedded in the bundle (never naming the dev-only Pi package) and materialized to a temp file at startup so the single-file release bundle works.
         - The subprocess is spawned without `--no-extensions` so the user's own extensions keep loading alongside the gate.
     - The sentinel prefix is a trust boundary, not a security boundary: any extension in the same Pi process can emit one, but the worst case is a spurious prompt for an already-announced id.
-    - Verified live against Pi 1.8.0 (2026-12-03) by the e2e tier: allow once, allow always and reject for a built-in tool, allow once for an MCP tool.
+    - Verified live against Pi 1.10.0 (2026-12-14) by the e2e tier: allow once, allow always and reject for a built-in tool, allow once for an MCP tool.
 - [x] No session modes
     - Pi has no native permission policy to map onto.
     - `modes` is omitted from `session/new`; `session/set_mode` is not handled.
@@ -331,13 +331,14 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - The cursor before the session's first prompt forks to a session with no conversation.
         - A `cursorId` that names no user entry on the parent's current branch (the one ending at the file's last entry) is `invalid_params`, never a whole-session fork.
         - The fork announces its own cursors; the parent's ids happen to name the same copied entries.
-        - Verified live against Pi 1.8.0.
+        - Verified live against Pi 1.10.0.
 - [x] MCP through Pi's built-in support (Pi 0.99.0; the adapter's own bundled MCP client, shipped 2026-08-29, was dropped on 2026-09-30)
     - A pi-acp-owned Pi extension of a few lines, built from a source string like the gate and loaded with a second `-e` by a session whose request carries servers, calls `pi.registerMcpServer(name, config)` for each server; Pi's built-in `builtin:mcp` extension connects them on `session_start` and registers their tools as `mcp__<server>__<tool>`, every call running through Pi's tool pipeline.
     - The translated server list is handed over in `PI_ACP_MCP_SERVERS`, which the extension parses and deletes as its first action: Pi spawns every stdio server with the whole `process.env`, so an undeleted payload would hand each server every other server's headers and env.
     - Translation to Pi's `McpServerConfig` (`src/mcp/servers.ts`)
         - stdio: `command`, `args`, `env`; http: `url`, `headers`. The session cwd is the server cwd, as Pi resolves a missing `cwd`.
         - `exposure: "direct"` on every server, so the tools are declared to the model like built-ins. Pi's default, `codemode`, would hide them behind a JS-sandbox tool the model scripts against, which no ACP client renders.
+            - Pi 1.9.0 keeps a `direct` tool with a parameter name providers reject (`$vectorSearch`) out of the declarations and activates `codemode` for it (docs/caveats.md, Nested tool calls).
         - Pi interpolates `env` and `headers` values (`${NAME}`, `$NAME`, a leading `!cmd`), and ACP values are literals, so each `$` becomes `$$` and a value starting with `!` gets a `$` in front; verified live to come out verbatim.
         - Rejected with `invalid_params`: a name outside Pi's `^[A-Za-z0-9_-]+$`, a duplicate name, `sse` (Pi dropped the legacy transport; the message points at streamable HTTP), the experimental `acp` transport, an unknown transport, an unparseable or non-http(s) url.
     - `mcpCapabilities { http: true, sse: false }` is advertised at `initialize`.
@@ -377,7 +378,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
 - [x] E2E harness (`src/__tests__/e2e/`): the built `dist/index.js` driven as a real ACP client against a real Pi.
     - Uses the host's own Pi credentials; only the session store is redirected to scratch (`PI_CODING_AGENT_SESSION_DIR`).
     - `RUN_PI_E2E=true` (`pnpm run test:e2e`); model `openrouter/deepseek/deepseek-v4.1-flash` (moved from `deepseek-v4-flash-0731` on 2026-09-30, at a third of the output price).
-    - 31 cases across turns, config, lifecycle, fork, permissions, prompt content, MCP stdio, extension commands, prompt template hints, built-in commands, notices, warm spare, idle teardown, catalog refresh. 31/31 live against Pi 1.8.0 and ACP SDK 2.12.1 (2026-12-04).
+    - 37 cases across turns, config, lifecycle, fork, permissions, prompt content, MCP stdio, extension commands, prompt template hints, built-in commands, notices, warm spare, idle teardown, catalog refresh, ACP v2 turns and steering. 37/37 live against Pi 1.10.0 and ACP SDK 2.15.0 (2026-12-14).
     - The catalog refresh cases are hermetic: the adapter inherits no host environment beyond `PATH` and `TMPDIR`, gets a scratch agent dir as its home, a fake key, and a local forward proxy that terminates TLS for the hosts they use under a certificate only the child trusts and refuses any other, so they spend no tokens and reach no vendor host.
     - The three cancel cases hold the turn open with a `sleep 30` bash call and cancel on the `tool_call` update: a long streamed reply can arrive from the provider as one burst with the settle right behind it, which is how they failed on 2026-09-21.
 - [x] Distribution: one `pi-acp.zip` (the `pi-acp` executable, a hashbang bundle, plus LICENSE and NOTICE) on GitHub Releases, no npm. Needs Node 22.19+ on PATH and `PI_ACP_PI_BIN`.
@@ -438,6 +439,14 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - Two prompts reaching an idle session in one tick queue the second by its `streamingBehavior`; the adapter sends one at a time.
         - Install telemetry and `PI_TELEMETRY` are removed (1.7.0).
         - `ws` moved to 8.23.1 in the lockfile for GHSA-37g9-w4hg-h9qr; `pnpm audit` is clean.
+    - 1.8.0 → 1.10.0 on 2026-12-14, all three green on a clean checkout (typecheck, 645 unit, 37/37 live on Node 26.15.0) with no adapter change.
+        - `rpc-types.d.ts` and the RPC docs are unchanged.
+        - The extension API gains `pi.registerPendingNamespace()` and `pi.getPendingNamespaces()`; `pi.getAllTools()` adds `outputSchema`.
+        - A `direct` MCP tool with a parameter name providers reject is reached from `codemode` instead (1.9.0); verified live through the adapter (docs/caveats.md).
+        - Models can carry a `label` and a `rank` (1.9.0); the model option passes on `name` in the order `get_available_models` returns.
+        - The system prompt names the model in a `model` section that follows model switches (1.9.1), stored as a `system` message, which replay skips.
+        - Thinking levels still come from `get_available_thinking_levels`: GPT-6.3 Astra offers no `off`, and a llama.cpp model offers the levels its chat template reports (1.10.0).
+        - Pi pins `minimatch` 11.0.9 (GHSA-3924-r96c-gp9w, low, patched in 11.0.10); an override in `pnpm-workspace.yaml` moves it to 11.0.13, and `pnpm audit` is clean.
     - docs/refs.md carries the range.
 - [x] ACP SDK 1.5.1 → 2.6.0 on 2026-11-15 (typecheck, 524 unit, 31/31 live against Pi 1.5.0), still ACP protocol version 1.
     - Every import moved to `@agentclientprotocol/sdk/unstable`: fork, turn usage and `configOptions` on session responses are in the unstable v1 profile.
@@ -449,4 +458,10 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
     - The connection reads one incoming message per event-loop task, so the snapshot fixture's announcement flush waits a second timer turn.
 - [x] ACP SDK 2.12.0 → 2.12.1 on 2026-12-04 (schema v1.35.0, unchanged; typecheck, 639 unit, 37/37 live against Pi 1.8.0), still ACP protocol version 1.
     - Only the SDK's HTTP stream transport changed, which the adapter does not use.
+- [x] ACP SDK 2.12.1 → 2.15.0 on 2026-12-14 (schema v1.38.0, v2 draft 2.0.0-beta.7; typecheck, 645 unit, 37/37 live against Pi 1.10.0), still ACP protocol version 1.
+    - Unstable v1 and v2 gain `session/rewind` with the `session_rewound` update, and `quota/status` with `quota/status_update`; the adapter advertises neither.
+    - The update switches name `session_rewound`, which the adapter never sends.
+    - A v2 `usage_update` patches: an omitted `used`, `size` or `cost` keeps the last value. The adapter sends `used` and `size` every time.
+        - `_meta` patches by top-level key too, so a v2 client that stores it keeps the last `acpStack.turnCost` through an update that carries none.
+    - Alongside: `@modelcontextprotocol/server` 2.4.0 → 2.5.0, `@types/node` 26.6.12, pnpm 12.29.0.
 - [x] docs/caveats.md holds the gaps that stay open by design (MCP startup status, Pi's own `mcp.json` servers, MCP OAuth, the MCP server environment, unforwarded extension notifications, advertised built-in commands, project trust, session-replacing commands, nested tool calls, warm spare sessions starting early, idle sessions stopping their subprocess), each with the reason.

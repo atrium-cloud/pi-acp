@@ -81,6 +81,7 @@ export function toV2Update(update: SessionUpdate): acpV2.SessionUpdate {
     case 'compaction_update':
     case 'compaction_summary_chunk':
     case 'prompt_suggestions_update':
+    case 'session_rewound':
     case 'subagent_update':
     case 'session_message':
     case 'session_message_chunk':
@@ -143,6 +144,7 @@ export function toV2Replay(updates: readonly SessionUpdate[], mintMessageId: () 
       case 'compaction_update':
       case 'compaction_summary_chunk':
       case 'prompt_suggestions_update':
+      case 'session_rewound':
       case 'subagent_update':
       case 'session_message':
       case 'session_message_chunk':

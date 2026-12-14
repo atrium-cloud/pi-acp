@@ -1,6 +1,6 @@
 # Caveats
 
-Known gaps that are not on the roadmap, each with the reason it stays open. Verified against Pi 1.8.0 and ACP SDK 2.12.1 on 2026-12-04.
+Known gaps that are not on the roadmap, each with the reason it stays open. Verified against Pi 1.10.0 and ACP SDK 2.15.0 on 2026-12-14.
 
 ## MCP startup status
 
@@ -36,7 +36,9 @@ An extension command whose handler calls `ctx.newSession`, `switchSession` or `f
 
 ## Nested tool calls
 
-A tool that calls other tools through Pi's `ctx.executeTool` (the `codemode` tool, when a Pi setting or a user's `mcp.json` activates it) emits nested `tool_execution_*` events with ids of the form `<parent>/<n>` and a `parentToolCallId`. ACP v1 has no parent field, so a client sees them as flat sibling tool calls, and since Pi keeps nested calls only as a bounded `nestedCalls` record on the parent's result, with no entries or results of their own, `session/load` replays the parent call only. The permission gate prompts for a nested mutating or MCP call as for a top-level one, never for the orchestrating tool itself.
+A tool that calls other tools through Pi's `ctx.executeTool` (the `codemode` tool, when a Pi setting, a user's `mcp.json`, or a client-supplied MCP tool with a parameter name providers reject activates it) emits nested `tool_execution_*` events with ids of the form `<parent>/<n>` and a `parentToolCallId`. ACP v1 has no parent field, so a client sees them as flat sibling tool calls, and since Pi keeps nested calls only as a bounded `nestedCalls` record on the parent's result, with no entries or results of their own, `session/load` replays the parent call only. The permission gate prompts for a nested mutating or MCP call as for a top-level one, never for the orchestrating tool itself.
+
+Since Pi 1.9.0 a client-supplied server can bring this on. A tool with a parameter name outside letters, digits, `_`, `.` and `-` (such as `$vectorSearch`) is kept out of the model's tool declarations, since declaring it would fail every request. Pi activates `codemode` for the session, the model calls the tool from a script, and Pi reports the tool once at startup through `ctx.ui.notify`. The server's other tools stay declared directly.
 
 ## Steered prompts are matched to Pi's messages by queue position
 
@@ -46,7 +48,7 @@ One window stays open. An entry that joins the queue while an ACP steer is unack
 
 ## Warm spare sessions start early
 
-With `PI_ACP_WARM_SPARE_MAX_AGE_MS` set, a `session/new` that matches the spare's cwd and MCP servers gets a Pi subprocess started up to that long before. Until it is taken or reaches that age, the spare is one more Pi subprocess (about 130 MB resident) with its MCP servers connected. Its session header timestamp is the spare's start, and Pi's settings, `AGENTS.md`, skills and prompt templates are as Pi read them then; only the models and thinking levels are re-read at the take. There is one spare, refilled after a prompt with that session's cwd and MCP servers, so a host that alternates between cwds mostly misses it. A spare that is never taken leaves no session file, since Pi writes the file on the first prompt.
+With `PI_ACP_WARM_SPARE_MAX_AGE_MS` set, a `session/new` that matches the spare's cwd and MCP servers gets a Pi subprocess started up to that long before. Until it is taken or reaches that age, the spare is one more Pi subprocess (about 135 MB resident) with its MCP servers connected. Its session header timestamp is the spare's start, and Pi's settings, `AGENTS.md`, skills and prompt templates are as Pi read them then; only the models and thinking levels are re-read at the take. There is one spare, refilled after a prompt with that session's cwd and MCP servers, so a host that alternates between cwds mostly misses it. A spare that is never taken leaves no session file, since Pi writes the file on the first prompt.
 
 
 ## Idle sessions stop their Pi subprocess

@@ -59,6 +59,7 @@ export function cursorEntityOf(update: SessionUpdate): CursorEntity | undefined 
     case 'compaction_summary_chunk':
     case 'prompt_suggestions_update':
     case 'cursor_update':
+    case 'session_rewound':
     case 'subagent_update':
     case 'session_message':
     case 'session_message_chunk':

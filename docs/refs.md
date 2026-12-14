@@ -5,7 +5,7 @@
 - Repo: https://github.com/agentclientprotocol/agent-client-protocol
 - Schema (latest release): https://github.com/agentclientprotocol/agent-client-protocol/releases/latest/download/schema.json
 - Protocol docs: https://agentclientprotocol.com/protocol
-- TypeScript SDK: `@agentclientprotocol/sdk` 2.12.1 (schema v1.35.0), imported from `@agentclientprotocol/sdk/unstable` everywhere
+- TypeScript SDK: `@agentclientprotocol/sdk` 2.15.0 (schema v1.38.0, v2 draft 2.0.0-beta.7), imported from `@agentclientprotocol/sdk/unstable` everywhere
     - The default entrypoint carries stable v1 only (since 2.0.0); `/unstable` is the full v1 surface and still speaks protocol version 1
     - Unstable v1 surface the adapter uses: `session/fork`, `cursor_update`, `PromptResponse.usage`, `configOptions` on the `session/new`, `session/load` and `session/resume` responses
     - The SDK refuses every request that precedes a successful `initialize` with `invalid_request`, `_acpStack/launch_env` included (`dist/v1/bindings.js` `agentInitializationGate`)
@@ -41,8 +41,8 @@ Shell tools (`bash`, `powershell`) render as terminal entries via the Zed `_meta
 
 - Repo: https://github.com/earendil-works/pi
 - Package: `@earendil-works/pi-coding-agent` (bin `pi`, Node >= 22.19.0)
-- Dependency: `>=1.8.0`, a floor at the last verified version; `pnpm-lock.yaml` carries the exact one.
-    - Moved from `>=1.6.1` on 2026-12-03 (no adapter change), from `>=1.5.0` on 2026-11-27 (no adapter change), from `>=1.3.0` on 2026-11-06 (no adapter change), from `>=1.2.0` on 2026-10-19 (no adapter change), from `>=1.1.0` on 2026-10-14 (no adapter change), from `>=1.0.1` on 2026-10-08 (1.1.0 adds `agent_settled.aborted`, which the turn settlement now reads), from `>=0.99.1` on 2026-10-03, from `>=0.87.1` on 2026-09-30 (0.99.0 is the first release with built-in MCP and the `prompt` disposition, both of which the adapter relies on), and from `^0.84.4` on 2026-09-24.
+- Dependency: `>=1.10.0`, a floor at the last verified version; `pnpm-lock.yaml` carries the exact one.
+    - Moved from `>=1.8.0` on 2026-12-14 (no adapter change), from `>=1.6.1` on 2026-12-03 (no adapter change), from `>=1.5.0` on 2026-11-27 (no adapter change), from `>=1.3.0` on 2026-11-06 (no adapter change), from `>=1.2.0` on 2026-10-19 (no adapter change), from `>=1.1.0` on 2026-10-14 (no adapter change), from `>=1.0.1` on 2026-10-08 (1.1.0 adds `agent_settled.aborted`, which the turn settlement now reads), from `>=0.99.1` on 2026-10-03, from `>=0.87.1` on 2026-09-30 (0.99.0 is the first release with built-in MCP and the `prompt` disposition, both of which the adapter relies on), and from `^0.84.4` on 2026-09-24.
     - A caret on a 0.x version caps at its minor: the lockfile sat on 0.84.x while Pi shipped 0.85.0 through 0.87.1.
     - The adapter launches the installed package's `./rpc-entry` export by default (`src/pi/launch.ts`).
     - The drift check is the Upstream drift entry in docs/todos.md: typecheck, unit tests, and the live tier.
@@ -85,7 +85,7 @@ Shell tools (`bash`, `powershell`) render as terminal entries via the Zed `_meta
 
 - The adapter speaks no MCP itself since Pi 0.99.0: it hands the ACP `mcpServers` to Pi's built-in support through `pi.registerMcpServer` (docs/todos.md, the MCP entry under Delivered; the upstream files are listed under Pi Agent above).
 - Specification: https://modelcontextprotocol.io/specification
-- `@modelcontextprotocol/server` 2.4.0, a dev dependency for the stdio probe server the e2e tier spawns (`src/__tests__/fixtures/mcp-probe-server.mjs`)
+- `@modelcontextprotocol/server` 2.5.0, a dev dependency for the stdio probe server the e2e tier spawns (`src/__tests__/fixtures/mcp-probe-server.mjs`)
 
 ## Reference adapters
 
