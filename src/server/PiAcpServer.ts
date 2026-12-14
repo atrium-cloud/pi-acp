@@ -41,7 +41,10 @@ import {
   ENV_PROVIDER_MODELS,
   ENV_SUBAGENT_LIMIT,
   ENV_SUBAGENTS,
+  FORK_INSTRUCTIONS_ENTRY_TYPE,
   FORK_INSTRUCTIONS_MAX_BYTES,
+  FORK_TRIM_NOTICE_ENTRY_TYPE,
+  forkTrimNotice,
   JSONRPC_INTERNAL_ERROR,
   JSONRPC_INVALID_PARAMS,
   LAUNCH_ENV_METHOD,
@@ -49,6 +52,7 @@ import {
   LAUNCH_ENV_VALUE_PATTERN,
   META_KEY_ACP_STACK_NAMESPACE,
   META_KEY_FORK_INSTRUCTIONS,
+  META_KEY_FORK_TRIM,
   META_KEY_LAUNCH_ENV,
   META_KEY_PROMPT_CURSOR_ID,
   parseManualSessionTitles,
@@ -68,7 +72,9 @@ import { startupTimingLogLine } from '../pi/startupTimings.js'
 import {
   branchEntriesBefore,
   branchUserEntryIds,
+  type AppendedEntry,
   findSessionFile,
+  hiddenMessage,
   listSessions as listStoredSessions,
   readSessionEntries,
   readSessionInfo,
@@ -79,6 +85,7 @@ import {
   writeForkFile,
 } from '../session/sessionDirectory.js'
 import { CatalogRefresher } from '../session/catalogRefresh.js'
+import { trimForkEntries } from '../session/forkTrim.js'
 import type {
   CreatePiClient,
   LaunchEnvironment,
@@ -338,7 +345,9 @@ export class PiAcpServer {
           close: {},
           delete: {},
         },
-        _meta: { [META_KEY_ACP_STACK_NAMESPACE]: { [META_KEY_LAUNCH_ENV]: {}, [META_KEY_FORK_INSTRUCTIONS]: {} } },
+        _meta: {
+          [META_KEY_ACP_STACK_NAMESPACE]: { [META_KEY_LAUNCH_ENV]: {}, [META_KEY_FORK_INSTRUCTIONS]: {}, [META_KEY_FORK_TRIM]: {} },
+        },
       },
     }
   }
@@ -451,6 +460,7 @@ export class PiAcpServer {
     this.refuseSubagentSession(request.sessionId)
     validateSessionRequest(request)
     const instructions = forkInstructions(request._meta)
+    const trim = forkTrim(request._meta)
 
     // Same lookup as an open; no header-cwd equality, since forking a session
     // into another project directory is the point of the method.
@@ -467,11 +477,17 @@ export class PiAcpServer {
     // a prompt Pi has just appended, unanswered.
     const parentUnsettledTurn = this.sessions.get(request.sessionId)?.connection.unsettledTurnInStore
     const parentEntries = await readSessionEntries(parentPath)
-    const entries =
+    const kept =
       cursorId === undefined
         ? settledEntries(parentEntries, parentUnsettledTurn)
         : cursorCut(parentEntries, cursorId, request.sessionId)
-    const fork = writeForkFile({ dirs: this.options.sessionDirs, parentPath, entries, cwd: request.cwd, instructions })
+    const trimmed = trim ? trimForkEntries(kept) : { entries: kept, appended: [], removed: false }
+    const appended: AppendedEntry[] = [
+      ...trimmed.appended,
+      ...(trimmed.removed ? [hiddenMessage(FORK_TRIM_NOTICE_ENTRY_TYPE, forkTrimNotice(resolve(parentPath)))] : []),
+      ...(instructions === undefined ? [] : [hiddenMessage(FORK_INSTRUCTIONS_ENTRY_TYPE, instructions)]),
+    ]
+    const fork = writeForkFile({ dirs: this.options.sessionDirs, parentPath, entries: trimmed.entries, cwd: request.cwd, appended })
 
     let established: EstablishedSession
     try {
@@ -891,6 +907,15 @@ function forkInstructions(meta: unknown): string | undefined {
     )
   }
   return value === '' ? undefined : value
+}
+
+/** `_meta.acpStack.forkTrim`, absent being false. */
+function forkTrim(meta: unknown): boolean {
+  const namespace = isRecord(meta) ? meta[META_KEY_ACP_STACK_NAMESPACE] : undefined
+  const value = isRecord(namespace) ? namespace[META_KEY_FORK_TRIM] : undefined
+  if (value === undefined) return false
+  if (typeof value !== 'boolean') throw invalidParams(`_meta.${META_KEY_ACP_STACK_NAMESPACE}.${META_KEY_FORK_TRIM} must be a boolean`)
+  return value
 }
 
 function toSessionInfo(info: SessionFileInfo, manualSessionTitles: boolean): SessionInfo {

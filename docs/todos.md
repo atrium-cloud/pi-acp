@@ -479,6 +479,30 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - The text ends the fork's file as one Pi `custom_message` entry (`customType` `pi-acp-fork-instructions`, `display: false`), parented on the fork's leaf, so the model reads it before the fork's first prompt.
         - A replay leaves it out: Pi returns it as a `custom` message, which has no ACP update, and it carries no cursor.
         - `null` or an empty string adds no entry; a non-string or one over 8 KiB of UTF-8 is `invalid_params`, refused before any file is written.
+    - Fork trim: `_meta.acpStack.forkTrim: true` on `session/fork`, advertised as `agentCapabilities._meta.acpStack.forkTrim` on v1 (`src/session/forkTrim.ts`).
+        - The kept entries are written as the history Pi sends after a model switch (pi-ai `transformMessages`), with tool output stubbed on top; the fork runs the parent's model, so the removal is made in the file rather than left to the converters.
+        - User prompts and assistant reply text are kept word for word.
+        - A tool result's content becomes one stub text block and its `details` go; `toolCallId`, `toolName` and `isError` stay, since a provider refuses a call without its result.
+        - Thinking blocks go in every form (plain, signed, redacted, encrypted), with every reference to them: `textSignature` on text, `thoughtSignature` on tool calls, and the OpenAI Responses item id after `|` in a tool call id, cut from the call and its result alike.
+        - A `!` shell run (`bashExecution`) keeps its command and exit status; its output becomes the stub, unless it is empty or the run is excluded from context.
+        - Images go from user messages and from `custom_message` entries; a content array left empty holds one text stub.
+        - Each string inside a tool call's arguments past 2 KiB of UTF-8 is cut on a character boundary and marked, so the arguments stay a JSON object.
+        - The four subagent tools' calls and results are kept whole but for the call id: their arguments carry the tasks and messages the main agent wrote and their results the subagents' replies, as a subagent result message does, which is kept too.
+            - The subagents themselves stay the parent's: a fork's subagent directory is its own session id's, so `message_subagent` and `wait_subagent` in the fork answer that it has no such subagent.
+        - Background bash: `bash` and its companion tools' results are stubbed like any tool's, and so is the content of a process's exit message (`custom_message` `pi-acp.bash-exit`), which carries its last lines; the exit's custom entry is kept.
+            - A backgrounded call already holds its result, so a fork of a parent whose process still runs copies no call without one.
+            - The processes stay the parent's: a fork's Pi keeps its own process table and its logs beside its own file, so `bash_output`, `bash_wait` and `bash_kill` in the fork reach only the fork's own processes, whose ids count from `sh-1` again.
+        - A `context_edit` entry's replacement content stands in for its target's in Pi's model context, so it is trimmed by the target's rules; a `null` replacement is kept.
+        - Every other entry, and every id and parent id, is copied as it is, so the tree, its leaf, the prompt keys and the cursors are unchanged.
+        - It runs after the cut, so it composes with `cursorId` and with instructions.
+        - Pi sizes a context from the last assistant `usage` (`compaction.ts` `estimateContextTokens`), which counts the parent's untrimmed context and would compact the fork before its first reply.
+            - Each kept assistant message's `usage` is zeroed, which Pi reads as no usage, so it estimates the fork's context from its content until the fork's first reply reports real usage.
+            - The amounts move to Pi `usage` entries (`kind` `pi-acp-fork-trim`), one per provider and answering model (`responseModel`, else `model`, as Pi's cost breakdown keys them) with any usage, so the session's token and cost totals, and the turn cost reported as their rise, read as for an untrimmed fork.
+        - Appended after the kept entries, each parented on the one before: the usage entries, then, when anything was removed, a hidden `custom_message` (`customType` `pi-acp-fork-trim-notice`) naming what was removed and the parent's absolute session file path, then the instructions entry, if any.
+        - A trim that removes nothing writes what an untrimmed fork writes.
+        - A replay of the fork shows the stub as each tool call's output.
+        - A non-boolean is `invalid_params`; `false` or absent writes the same bytes as an untrimmed fork.
+        - The entries themselves are rewritten, rather than followed by Pi's `context_edit` entries: an edit replaces content only, so it leaves a tool result's `toolCallId` as it was, and `get_messages` answers the edited message, which then matches no stored user entry and costs that prompt its cursor in a replay.
 - [x] MCP through Pi's built-in support (Pi 0.99.0; the adapter's own bundled MCP client, shipped 2026-08-29, was dropped on 2026-09-30)
     - A pi-acp-owned Pi extension of a few lines, built from a source string like the gate and loaded with a second `-e` by a session whose request carries servers, calls `pi.registerMcpServer(name, config)` for each server; Pi's built-in `builtin:mcp` extension connects them on `session_start` and registers their tools as `mcp__<server>__<tool>`, every call running through Pi's tool pipeline.
     - The translated server list is handed over in `PI_ACP_MCP_SERVERS`, which the extension parses and deletes as its first action: Pi spawns every stdio server with the whole `process.env`, so an undeleted payload would hand each server every other server's headers and env.

@@ -112,8 +112,9 @@ export interface FakePiSpec {
    * totals; a function is called with the 0-based index among the reads the fake
    * answers, so a test can script the totals before and after a turn. */
   stats?: Partial<FakeStats> | ((read: number) => Partial<FakeStats>)
-  /** The `get_messages` history a `session/load` replays. */
-  messages?: readonly unknown[]
+  /** The `get_messages` history a `session/load` replays; a function is called
+   * per request, so a test can answer from a file written after setup. */
+  messages?: readonly unknown[] | (() => readonly unknown[])
   /** The `get_entries` session tree; a function is called per request, so a test
    * can grow the tree between turns. */
   entries?: readonly unknown[] | (() => readonly unknown[])
@@ -269,7 +270,7 @@ export function makeFakePiClient(spec: FakePiSpec): FakePiClient {
         return { type: 'response', command: 'get_commands', success: true, data: { commands } }
       }
       case 'get_messages':
-        return { type: 'response', command: 'get_messages', success: true, data: { messages: spec.messages ?? [] } }
+        return { type: 'response', command: 'get_messages', success: true, data: { messages: typeof spec.messages === 'function' ? spec.messages() : (spec.messages ?? []) } }
       case 'get_entries': {
         await spec.onEntries?.()
         return { type: 'response', command: 'get_entries', success: true, data: readTree() }

@@ -512,6 +512,8 @@ export const SESSION_ENTRY_TYPE_HEADER = 'session'
 export const SESSION_ENTRY_TYPE_INFO = 'session_info'
 export const SESSION_ENTRY_TYPE_MESSAGE = 'message'
 export const SESSION_ENTRY_TYPE_CUSTOM_MESSAGE = 'custom_message'
+export const SESSION_ENTRY_TYPE_USAGE = 'usage'
+export const SESSION_ENTRY_TYPE_CONTEXT_EDIT = 'context_edit'
 /** Pi's current session file version, written into a fork's header. */
 export const SESSION_FILE_VERSION = 3
 /** Reopens a stored session; the value is always an absolute `.jsonl` path,
@@ -560,6 +562,27 @@ export const META_KEY_FORK_INSTRUCTIONS = 'forkInstructions'
 export const FORK_INSTRUCTIONS_ENTRY_TYPE = 'pi-acp-fork-instructions'
 /** UTF-8 bytes. */
 export const FORK_INSTRUCTIONS_MAX_BYTES = 8_192
+
+// ── Fork trim (`session/fork` extension field) ────────────────────────────────
+//
+// `_meta.acpStack.forkTrim: true` writes the fork's copied entries with tool and
+// shell output, reasoning and images removed and long tool call arguments cut,
+// prompts and replies kept word for word. Advertised as `agentCapabilities._meta.acpStack.forkTrim`.
+
+export const META_KEY_FORK_TRIM = 'forkTrim'
+/** A hidden `custom_message` ahead of the instructions, saying what was removed and where the full transcript is. */
+export const FORK_TRIM_NOTICE_ENTRY_TYPE = 'pi-acp-fork-trim-notice'
+export const forkTrimNotice = (parentPath: string): string =>
+  `Tool output, reasoning and images from before this point were removed, and long tool call arguments shortened, to save context. The full transcript is in the file at ${parentPath}.`
+/** Stands in for a tool result's content and a shell run's output. */
+export const FORK_TRIM_TOOL_RESULT_STUB = '[Tool output removed to save context.]'
+export const FORK_TRIM_IMAGE_STUB = '[Image removed to save context.]'
+/** UTF-8 bytes per string inside a tool call's arguments. Bash commands and file
+ * paths stay whole; the file bodies of `write` and `edit` calls are what it cuts. */
+export const FORK_TRIM_ARGUMENT_MAX_BYTES = 2_048
+export const FORK_TRIM_ARGUMENT_MARKER = '\n[Cut to save context.]'
+/** The `kind` of the Pi `usage` entries that carry the kept assistant messages' usage. */
+export const FORK_TRIM_USAGE_KIND = 'pi-acp-fork-trim'
 
 // ── ACP / JSON-RPC ────────────────────────────────────────────────────────────
 //

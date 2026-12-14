@@ -4,22 +4,43 @@ import { basename, join } from 'node:path'
 
 import * as acp from '@agentclientprotocol/sdk/unstable'
 import type { AgentContext } from '@agentclientprotocol/sdk/unstable'
+import {
+  calculateContextTokens,
+  DEFAULT_COMPACTION_SETTINGS,
+  estimateTokens,
+  getLastAssistantUsage,
+  SessionManager,
+  shouldCompact,
+} from '@earendil-works/pi-coding-agent'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
   AGENT_NAME,
   BASH_EXIT_CUSTOM_TYPE,
+  BASH_TOOL,
+  BASH_TOOL_OUTPUT,
   bashLogDir,
   BUILTIN_COMMANDS,
   CURSOR_ID_PREFIX,
   FORK_INSTRUCTIONS_ENTRY_TYPE,
   FORK_INSTRUCTIONS_MAX_BYTES,
+  FORK_TRIM_ARGUMENT_MARKER,
+  FORK_TRIM_ARGUMENT_MAX_BYTES,
+  FORK_TRIM_NOTICE_ENTRY_TYPE,
+  FORK_TRIM_TOOL_RESULT_STUB,
+  FORK_TRIM_USAGE_KIND,
+  forkTrimNotice,
   JSONRPC_INTERNAL_ERROR,
   JSONRPC_INVALID_PARAMS,
   PI_SESSION_ARG,
+  PROMPT_KEY_ENTRY_TYPE,
   PROTOCOL_VERSION,
   SESSION_LIST_PAGE_SIZE,
   SESSION_TITLE_MAX_CHARS,
+  SUBAGENT_RESULT_MESSAGE_TYPE,
+  SUBAGENT_TOOL_START,
+  SUBAGENT_TOOL_WAIT,
+  SUBAGENT_USAGE_KIND,
   TERMINAL_LOG_POLL_MS,
   TERMINAL_REPLAY_BYTES_DEFAULT,
 } from '../constants.js'
@@ -1004,6 +1025,405 @@ describe('session/fork', () => {
     await expect(forkWithInstructions(server, sink, forkInstructions)).rejects.toMatchObject({
       code: JSONRPC_INVALID_PARAMS,
       message: expect.stringContaining('forkInstructions'),
+    })
+    expect(readdirSync(sessionDirForCwd(root, CWD))).toEqual([basename(parentPath)])
+    expect(fake.spawns).toEqual([])
+  })
+
+  // ── Fork trim ───────────────────────────────────────────────────────────────
+
+  const CONTEXT_WINDOW = 200_000
+  const NO_USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }
+  /** A response's usage; `context` is the prompt size the provider counted. */
+  function usage(context: number, cost: number): Record<string, unknown> {
+    return { input: context - 500, output: 500, cacheRead: 0, cacheWrite: 0, totalTokens: context, cost: { input: cost / 2, output: cost / 2, cacheRead: 0, cacheWrite: 0, total: cost } }
+  }
+  const OPENAI_USAGE = usage(20_000, 0.25)
+  const GOOGLE_USAGE = usage(90_000, 0.5)
+  // Past Pi's compaction threshold for the window: 200K less its 16K reserve.
+  const ANTHROPIC_USAGE = usage(190_000, 1)
+  const PROMPT_TEXT = { type: 'text', text: 'Why does this screen render blank?' }
+  const REPLY_TEXT = 'Reading the screen component.'
+  const FINAL_TEXT = 'Screen now renders its children.'
+  // One byte ahead of two-byte characters, so the cap falls inside one.
+  const LONG_FILE = `a${'é'.repeat(FORK_TRIM_ARGUMENT_MAX_BYTES)}`
+
+  function piMessage(id: string, parentId: string, message: Record<string, unknown>): Record<string, unknown> {
+    return { type: 'message', id, parentId, timestamp: HEADER_TIME, message }
+  }
+
+  function assistant(
+    provider: string,
+    api: string,
+    model: string,
+    content: unknown[],
+    usage: Record<string, unknown>,
+    stopReason = 'toolUse',
+  ): Record<string, unknown> {
+    return { role: 'assistant', content, api, provider, model, usage, stopReason, timestamp: 2_000 }
+  }
+
+  function toolResult(toolCallId: string, toolName: string, content: unknown[], timestamp: number): Record<string, unknown> {
+    return { role: 'toolResult', toolCallId, toolName, content, isError: false, timestamp }
+  }
+
+  const STUB = [{ type: 'text', text: FORK_TRIM_TOOL_RESULT_STUB }]
+  const TRIM_INFO = { type: 'session_info', id: 'n1', parentId: null, timestamp: HEADER_TIME, name: 'Blank screen' }
+  const TRIM_PROMPT_KEY = {
+    type: 'custom',
+    id: 'k1',
+    parentId: 'u1',
+    timestamp: HEADER_TIME,
+    customType: PROMPT_KEY_ENTRY_TYPE,
+    data: { key: 'key-1', messageId: 'u1', sessionId: SESSION_ID },
+  }
+  // A parent run on three providers, each storing reasoning its own way.
+  const TRIM_TREE = [
+    TRIM_INFO,
+    piMessage('u1', 'n1', { role: 'user', content: [PROMPT_TEXT, { type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' }], timestamp: 1_000 }),
+    TRIM_PROMPT_KEY,
+    // OpenAI Responses: an encrypted reasoning item, a message signed with its item id, a call tied to the reasoning.
+    piMessage('a1', 'k1', assistant('openai', 'openai-responses', 'gpt-6', [
+      { type: 'thinking', thinking: 'Check the render path.', thinkingSignature: JSON.stringify({ type: 'reasoning', id: 'rs_1', encrypted_content: 'gAAAAB', summary: [] }) },
+      { type: 'text', text: REPLY_TEXT, textSignature: JSON.stringify({ v: 1, id: 'msg_1' }) },
+      { type: 'toolCall', id: 'call_1|fc_1', name: 'read', arguments: { path: 'src/Screen.tsx' } },
+    ], OPENAI_USAGE)),
+    piMessage('t1', 'a1', { ...toolResult('call_1|fc_1', 'read', [{ type: 'text', text: 'export function Screen() { return null }' }], 3_000), details: { lines: 1 } }),
+    // Gemini: a thought signature on a call that writes a long file.
+    piMessage('a2', 't1', assistant('google', 'google-generative-ai', 'gemini-4', [
+      { type: 'toolCall', id: 'call_2', name: 'write', arguments: { path: 'src/Screen.tsx', content: LONG_FILE }, thoughtSignature: 'CsYBAY89a1' },
+    ], GOOGLE_USAGE)),
+    piMessage('t2', 'a2', toolResult('call_2', 'write', [{ type: 'text', text: 'Wrote src/Screen.tsx' }], 4_000)),
+    // Anthropic: signed and redacted thinking ahead of the reply.
+    piMessage('a3', 't2', assistant('anthropic', 'anthropic-messages', 'claude-sonnet-5', [
+      { type: 'thinking', thinking: 'The fix is in place.', thinkingSignature: 'EqQBCkYIBxgC' },
+      { type: 'thinking', thinking: '', thinkingSignature: 'EmwKAhgBEgy', redacted: true },
+      { type: 'text', text: FINAL_TEXT },
+    ], ANTHROPIC_USAGE, 'stop')),
+    // A `!` shell run in Pi, then a message an extension injected with a screenshot.
+    piMessage('b1', 'a3', { role: 'bashExecution', command: 'npm test', output: 'PASS src/Screen.test.tsx', exitCode: 0, cancelled: false, truncated: false, timestamp: 5_000 }),
+    {
+      type: 'custom_message',
+      id: 'c1',
+      parentId: 'b1',
+      timestamp: HEADER_TIME,
+      customType: 'preview',
+      content: [{ type: 'text', text: 'The preview after the fix.' }, { type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' }],
+      display: true,
+    },
+  ]
+  const TRIMMED_TREE = [
+    TRIM_INFO,
+    piMessage('u1', 'n1', { role: 'user', content: [PROMPT_TEXT], timestamp: 1_000 }),
+    TRIM_PROMPT_KEY,
+    piMessage('a1', 'k1', assistant('openai', 'openai-responses', 'gpt-6', [
+      { type: 'text', text: REPLY_TEXT },
+      { type: 'toolCall', id: 'call_1', name: 'read', arguments: { path: 'src/Screen.tsx' } },
+    ], NO_USAGE)),
+    piMessage('t1', 'a1', toolResult('call_1', 'read', STUB, 3_000)),
+    piMessage('a2', 't1', assistant('google', 'google-generative-ai', 'gemini-4', [
+      {
+        type: 'toolCall',
+        id: 'call_2',
+        name: 'write',
+        arguments: { path: 'src/Screen.tsx', content: `a${'é'.repeat(FORK_TRIM_ARGUMENT_MAX_BYTES / 2 - 1)}${FORK_TRIM_ARGUMENT_MARKER}` },
+      },
+    ], NO_USAGE)),
+    piMessage('t2', 'a2', toolResult('call_2', 'write', STUB, 4_000)),
+    piMessage('a3', 't2', assistant('anthropic', 'anthropic-messages', 'claude-sonnet-5', [{ type: 'text', text: FINAL_TEXT }], NO_USAGE, 'stop')),
+    piMessage('b1', 'a3', { role: 'bashExecution', command: 'npm test', output: FORK_TRIM_TOOL_RESULT_STUB, exitCode: 0, cancelled: false, truncated: false, timestamp: 5_000 }),
+    {
+      type: 'custom_message',
+      id: 'c1',
+      parentId: 'b1',
+      timestamp: HEADER_TIME,
+      customType: 'preview',
+      content: [{ type: 'text', text: 'The preview after the fix.' }],
+      display: true,
+    },
+  ]
+
+  /** Appended after the copied entries; the chain of parent ids is checked on its own. */
+  function appendedEntry(fields: Record<string, unknown>): Record<string, unknown> {
+    return { ...fields, id: expect.any(String), parentId: expect.any(String), timestamp: expect.any(String) }
+  }
+
+  function movedUsage(provider: string, model: string, amounts: Record<string, unknown>): Record<string, unknown> {
+    return appendedEntry({ type: 'usage', kind: FORK_TRIM_USAGE_KIND, provider, model, usage: amounts })
+  }
+
+  /** Pi's compaction check before a response, from the context estimate `compaction.js`
+   * makes: the last assistant usage when one reports any, else estimates of the
+   * whole context. What follows that usage is too small here to matter. */
+  function compactsBeforeFirstReply(path: string): boolean {
+    const manager = SessionManager.open(path, sessionDirForCwd(root, CWD))
+    const lastUsage = getLastAssistantUsage(manager.getBranch())
+    const tokens =
+      lastUsage === undefined
+        ? manager.buildSessionContext().messages.reduce((sum, message) => sum + estimateTokens(message), 0)
+        : calculateContextTokens(lastUsage)
+    return shouldCompact(tokens, CONTEXT_WINDOW, DEFAULT_COMPACTION_SETTINGS)
+  }
+
+  /** Pi's session token and cost totals as `getSessionStats` sums them: assistant
+   * messages and `usage` entries anywhere in the file. */
+  function sessionTotals(path: string): { input: number; output: number; cost: number } {
+    const totals = { input: 0, output: 0, cost: 0 }
+    for (const entry of SessionManager.open(path, sessionDirForCwd(root, CWD)).getEntries()) {
+      const counted = entry.type === 'usage' ? entry.usage : entry.type === 'message' && entry.message.role === 'assistant' ? entry.message.usage : undefined
+      if (counted === undefined) continue
+      totals.input += counted.input
+      totals.output += counted.output
+      totals.cost += counted.cost.total
+    }
+    return totals
+  }
+
+  function forkWithMeta(server: PiAcpServer, sink: ClientSink, acpStack: Record<string, unknown> | undefined) {
+    return server.forkSession({ params: { sessionId: SESSION_ID, cwd: CWD, ...(acpStack === undefined ? {} : { _meta: { acpStack } }) }, sink })
+  }
+
+  it('writes the kept entries trimmed, then the moved usage, the trim notice and the instructions, which Pi reads as the fork context', async () => {
+    const parentPath = writeSession(CWD, SESSION_ID, TRIM_TREE)
+    // Pi answers `get_messages` from the same projection, so the replay below is what Pi would send.
+    const forkContext = () => SessionManager.open(forkSpawn(fake, 0).path, sessionDirForCwd(root, CWD)).buildSessionContext().messages
+    const spec = makeSpec({
+      sessionIdFromSessionFile: true,
+      messages: forkContext,
+      entries: () => readEntries(forkSpawn(fake, 0).path).slice(1),
+    })
+    const { fake, server, sink, notify } = makeServer(spec)
+    server.initialize(CURSORS_INIT_REQUEST)
+
+    const fork = await forkWithMeta(server, sink, { forkTrim: true, forkInstructions: INSTRUCTIONS })
+
+    const entries = readEntries(forkSpawn(fake, 0).path).slice(1)
+    const hidden = (customType: string, content: string) => appendedEntry({ type: 'custom_message', customType, content, display: false })
+    expect(entries).toEqual([
+      ...TRIMMED_TREE,
+      movedUsage('openai', 'gpt-6', OPENAI_USAGE),
+      movedUsage('google', 'gemini-4', GOOGLE_USAGE),
+      movedUsage('anthropic', 'claude-sonnet-5', ANTHROPIC_USAGE),
+      hidden(FORK_TRIM_NOTICE_ENTRY_TYPE, forkTrimNotice(parentPath)),
+      hidden(FORK_INSTRUCTIONS_ENTRY_TYPE, INSTRUCTIONS),
+    ])
+    const appended = entries.slice(TRIMMED_TREE.length)
+    expect(appended.map((entry) => entry['parentId'])).toEqual(['c1', ...appended.slice(0, -1).map((entry) => entry['id'])])
+
+    const context = forkContext()
+    expect(context.map((message) => message.role)).toEqual([
+      'user',
+      'assistant',
+      'toolResult',
+      'assistant',
+      'toolResult',
+      'assistant',
+      'bashExecution',
+      'custom',
+      'custom',
+      'custom',
+    ])
+    expect(JSON.stringify(context)).not.toMatch(/"thinking"|Signature|\|fc_|"image"|PASS/)
+
+    await flushAnnouncements()
+    notify.mockClear()
+    await server.loadSession({ params: { sessionId: fork.sessionId, cwd: CWD, mcpServers: [] }, sink })
+    const updates = notify.mock.calls.map((call) => (call[1] as acp.SessionNotification).update)
+    expect(updates.map((update) => update.sessionUpdate)).toEqual([
+      'user_message_chunk',
+      'cursor_update',
+      'agent_message_chunk',
+      'tool_call',
+      'tool_call_update',
+      'tool_call',
+      'tool_call_update',
+      'agent_message_chunk',
+    ])
+    expect(updates).toContainEqual(expect.objectContaining({ sessionUpdate: 'cursor_update', cursorId: `${CURSOR_ID_PREFIX}u1` }))
+    expect(updates.flatMap((update) => (update.sessionUpdate === 'tool_call_update' ? [[update.toolCallId, update.status]] : []))).toEqual([
+      ['call_1', 'completed'],
+      ['call_2', 'completed'],
+    ])
+  })
+
+  it('leaves Pi no parent usage to size the fork by, so it does not compact before its first reply, with the session totals kept', async () => {
+    const parentPath = writeSession(CWD, SESSION_ID, TRIM_TREE)
+    const { fake, server, sink } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
+
+    await forkWithMeta(server, sink, { forkTrim: true })
+
+    const forkPath = forkSpawn(fake, 0).path
+    expect(compactsBeforeFirstReply(parentPath)).toBe(true)
+    expect(getLastAssistantUsage(SessionManager.open(forkPath, sessionDirForCwd(root, CWD)).getBranch())).toBeUndefined()
+    expect(compactsBeforeFirstReply(forkPath)).toBe(false)
+    // The turn cost the adapter reports is the rise in these totals, so a fork's first
+    // turn costs that turn alone whatever they start from.
+    expect(sessionTotals(forkPath)).toEqual(sessionTotals(parentPath))
+  })
+
+  it.each([
+    ['false', { forkTrim: false }],
+    ['absent', undefined],
+  ])('copies the parent entries byte for byte when trim is %s', async (_case, acpStack) => {
+    const parentPath = writeSession(CWD, SESSION_ID, TRIM_TREE)
+    const { fake, server, sink } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
+
+    await forkWithMeta(server, sink, acpStack)
+
+    const body = (path: string) => readFileSync(path, 'utf8').split('\n').slice(1)
+    expect(body(forkSpawn(fake, 0).path)).toEqual(body(parentPath))
+  })
+
+  it('adds no notice when trimming removed nothing', async () => {
+    writeSession(CWD, SESSION_ID, PARENT_TREE)
+    const { fake, server, sink } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
+
+    await forkWithMeta(server, sink, { forkTrim: true })
+
+    expect(readEntries(forkSpawn(fake, 0).path).slice(1)).toEqual(PARENT_TREE)
+  })
+
+  it('stubs background bash output in results and the exit message, keeping its exit entry and every call paired', async () => {
+    const started = { processId: 'sh-1', logPath: '/sessions/parent.bash/sh-1.log', background: true }
+    const exit = { processId: 'sh-1', toolCallId: 'toolu_1', exitCode: 0, killed: false, durationMs: 5_000, logLines: 2, logCapped: false }
+    const sonnet = (content: unknown[], stopReason = 'toolUse') => assistant('anthropic', 'anthropic-messages', 'claude-sonnet-5', content, NO_USAGE, stopReason)
+    const prompt = { ...piMessage('u1', 'n1', { role: 'user', content: 'Start the dev server and tell me when it is ready.', timestamp: 1_000 }), parentId: null }
+    const parent = [
+      prompt,
+      piMessage('a1', 'u1', sonnet([{ type: 'toolCall', id: 'toolu_1', name: BASH_TOOL, arguments: { command: 'npm run dev', background: true } }])),
+      piMessage('t1', 'a1', { ...toolResult('toolu_1', BASH_TOOL, [{ type: 'text', text: 'Running in the background as sh-1 (started in the background). Output so far, last 1 lines:\nvite starting' }], 2_000), details: started }),
+      piMessage('a2', 't1', sonnet([{ type: 'toolCall', id: 'toolu_2', name: BASH_TOOL_OUTPUT, arguments: { id: 'sh-1' } }])),
+      piMessage('t2', 'a2', toolResult('toolu_2', BASH_TOOL_OUTPUT, [{ type: 'text', text: 'Lines 1-2 of 2 for sh-1, background\nvite starting\nready on :5173' }], 3_000)),
+      piMessage('a3', 't2', sonnet([{ type: 'text', text: 'It is starting.' }], 'stop')),
+      // What the extension writes when the process ends: the exit entry, then the message it steers in.
+      { type: 'custom', id: 'x1', parentId: 'a3', timestamp: HEADER_TIME, customType: BASH_EXIT_CUSTOM_TYPE, data: exit },
+      {
+        type: 'custom_message',
+        id: 'm1',
+        parentId: 'x1',
+        timestamp: HEADER_TIME,
+        customType: BASH_EXIT_CUSTOM_TYPE,
+        content: 'Background command sh-1 (npm run dev) exited with code 0 after 5s. Last lines:\nready on :5173\nFull output: bash_output id=sh-1.',
+        display: true,
+        details: exit,
+      },
+      piMessage('a4', 'm1', sonnet([{ type: 'text', text: 'The server exited.' }], 'stop')),
+    ]
+    writeSession(CWD, SESSION_ID, parent)
+    const { fake, server, sink } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
+
+    await forkWithMeta(server, sink, { forkTrim: true })
+
+    const forkPath = forkSpawn(fake, 0).path
+    expect(readEntries(forkPath).slice(1, 1 + parent.length)).toEqual([
+      ...parent.slice(0, 2),
+      piMessage('t1', 'a1', toolResult('toolu_1', BASH_TOOL, STUB, 2_000)),
+      parent[3],
+      piMessage('t2', 'a2', toolResult('toolu_2', BASH_TOOL_OUTPUT, STUB, 3_000)),
+      ...parent.slice(5, 7),
+      { ...parent[7], content: FORK_TRIM_TOOL_RESULT_STUB },
+      parent[8],
+    ])
+    const context = SessionManager.open(forkPath, sessionDirForCwd(root, CWD)).buildSessionContext().messages
+    expect(JSON.stringify(context)).not.toMatch(/vite starting|ready on/)
+    const calls = context.flatMap((message) => (message.role === 'assistant' ? message.content.flatMap((block) => (block.type === 'toolCall' ? [block.id] : [])) : []))
+    expect(context.flatMap((message) => (message.role === 'toolResult' ? [message.toolCallId] : []))).toEqual(calls)
+  })
+
+  it('trims a context edit replacement as its target, so the edited context keeps no output, reasoning or image and stays paired', async () => {
+    const gpt = (content: unknown[]) => assistant('openai', 'openai-responses', 'gpt-6', content, NO_USAGE)
+    const call = { type: 'toolCall', id: 'call_1|fc_1', name: 'read', arguments: { path: 'src/Screen.tsx' } }
+    const image = { type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' }
+    const prompt = { ...piMessage('u1', 'n1', { role: 'user', content: [PROMPT_TEXT], timestamp: 1_000 }), parentId: null }
+    const edit = (id: string, parentId: string, targetId: string, replacement: unknown) => ({ type: 'context_edit', id, parentId, timestamp: HEADER_TIME, targetId, replacement })
+    const parent = [
+      prompt,
+      piMessage('a1', 'u1', gpt([call])),
+      piMessage('t1', 'a1', toolResult('call_1|fc_1', 'read', [{ type: 'text', text: 'export function Screen() { return null }' }], 3_000)),
+      piMessage('a2', 't1', gpt([{ type: 'text', text: FINAL_TEXT }])),
+      // An extension's edits: the reply re-signed with reasoning, the result swapped for a screenshot, the prompt hidden.
+      edit('e1', 'a2', 'a1', { content: [{ type: 'thinking', thinking: 'Read it.', thinkingSignature: '{"type":"reasoning","id":"rs_1"}' }, call] }),
+      edit('e2', 'e1', 't1', { content: [{ type: 'text', text: 'export function Screen() { return <main /> }' }, image] }),
+      edit('e3', 'e2', 'u1', null),
+    ]
+    writeSession(CWD, SESSION_ID, parent)
+    const { fake, server, sink } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
+
+    await forkWithMeta(server, sink, { forkTrim: true })
+
+    const forkPath = forkSpawn(fake, 0).path
+    expect(readEntries(forkPath).slice(5, 8)).toEqual([
+      edit('e1', 'a2', 'a1', { content: [{ ...call, id: 'call_1' }] }),
+      edit('e2', 'e1', 't1', { content: STUB }),
+      parent[6],
+    ])
+    const context = SessionManager.open(forkPath, sessionDirForCwd(root, CWD)).buildSessionContext().messages
+    expect(JSON.stringify(context)).not.toMatch(/"thinking"|Signature|\|fc_|"image"|export function/)
+    expect(context.flatMap((message) => (message.role === 'toolResult' ? [message.toolCallId] : []))).toEqual(['call_1'])
+  })
+
+  it('moves usage to the model that answered, skips usage that is all zero, and leaves a shell run with nothing to remove', async () => {
+    const answered = { ...assistant('openai', 'openai-responses', 'gpt-6', [{ type: 'thinking', thinking: 'Plan.' }, { type: 'text', text: FINAL_TEXT }], OPENAI_USAGE, 'stop'), responseModel: 'gpt-6-2026-11-01' }
+    const aborted = assistant('google', 'google-generative-ai', 'gemini-4', [], NO_USAGE, 'aborted')
+    const shell = (id: string, parentId: string, fields: Record<string, unknown>) =>
+      piMessage(id, parentId, { role: 'bashExecution', command: 'ls', output: '', exitCode: 0, cancelled: false, truncated: false, timestamp: 5_000, ...fields })
+    const parent = [
+      { ...piMessage('u1', 'n1', { role: 'user', content: 'List the files.', timestamp: 1_000 }), parentId: null },
+      piMessage('a1', 'u1', aborted),
+      piMessage('a2', 'a1', answered),
+      shell('b1', 'a2', {}),
+      shell('b2', 'b1', { output: 'secret.env', excludeFromContext: true }),
+    ]
+    writeSession(CWD, SESSION_ID, parent)
+    const { fake, server, sink } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
+
+    await forkWithMeta(server, sink, { forkTrim: true })
+
+    const entries = readEntries(forkSpawn(fake, 0).path).slice(1)
+    expect(entries.slice(3, 5)).toEqual(parent.slice(3))
+    expect(entries.filter((entry) => entry['type'] === 'usage')).toEqual([
+      movedUsage('openai', 'gpt-6-2026-11-01', OPENAI_USAGE),
+    ])
+  })
+
+  it('keeps a subagent round trip whole: the task, the replies, the result message and its usage record', async () => {
+    const task = `Audit every endpoint for auth checks. ${'List each route and its middleware. '.repeat(80)}`
+    const started = { subagentId: 'sub-1', title: 'Auth audit' }
+    const finish = { ...started, outcome: 'end_turn', text: 'Three endpoints lack auth.', provider: 'anthropic', model: 'claude-sonnet-5' }
+    const delegation = [
+      piMessage('a1', 'u1', assistant('anthropic', 'anthropic-messages', 'claude-sonnet-5', [{ type: 'toolCall', id: 'toolu_1', name: SUBAGENT_TOOL_START, arguments: { task, title: started.title } }], OPENAI_USAGE)),
+      piMessage('t1', 'a1', { ...toolResult('toolu_1', SUBAGENT_TOOL_START, [{ type: 'text', text: 'Started subagent "Auth audit" (id sub-1). Its result arrives as a message when it finishes.' }], 3_000), details: started }),
+      piMessage('a2', 't1', assistant('anthropic', 'anthropic-messages', 'claude-sonnet-5', [{ type: 'toolCall', id: 'toolu_2', name: SUBAGENT_TOOL_WAIT, arguments: {} }], GOOGLE_USAGE)),
+      // What the extension writes when a `wait_subagent` takes the finish: the usage record, then the reply.
+      { type: 'usage', id: 's1', parentId: 'a2', timestamp: HEADER_TIME, kind: SUBAGENT_USAGE_KIND, provider: 'anthropic', model: 'claude-sonnet-5', usage: usage(30_000, 0.5), note: 'sub-1' },
+      piMessage('t2', 's1', { ...toolResult('toolu_2', SUBAGENT_TOOL_WAIT, [{ type: 'text', text: `Subagent "Auth audit" (id sub-1) ended with end_turn.\n\n${finish.text}` }], 4_000), details: finish }),
+      // A second subagent's finish delivered on the event channel, which starts a turn of its own.
+      { type: 'custom_message', id: 'r1', parentId: 't2', timestamp: HEADER_TIME, customType: SUBAGENT_RESULT_MESSAGE_TYPE, content: 'Subagent "Docs" (id sub-2) ended with end_turn.\n\nThe docs match.', display: true, details: { subagentId: 'sub-2', text: 'The docs match.' } },
+      piMessage('a3', 'r1', assistant('anthropic', 'anthropic-messages', 'claude-sonnet-5', [{ type: 'thinking', thinking: 'Both are back.', thinkingSignature: 'EqQBCkYIBxgC' }, { type: 'text', text: FINAL_TEXT }], ANTHROPIC_USAGE, 'stop')),
+    ]
+    const parentPath = writeSession(CWD, SESSION_ID, [{ ...piMessage('u1', 'n1', { role: 'user', content: 'Audit the API and the docs in parallel.', timestamp: 1_000 }), parentId: null }, ...delegation])
+    const { fake, server, sink } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
+
+    await forkWithMeta(server, sink, { forkTrim: true })
+
+    const forkPath = forkSpawn(fake, 0).path
+    const kept = readEntries(forkPath).slice(2, 2 + delegation.length)
+    const withoutUsage = (entry: Record<string, unknown>) => {
+      const message = entry['message'] as Record<string, unknown> | undefined
+      return message?.['role'] === 'assistant' ? { ...entry, message: { ...message, usage: NO_USAGE } } : entry
+    }
+    expect(kept.slice(0, -1)).toEqual(delegation.slice(0, -1).map(withoutUsage))
+    expect(kept.at(-1)).toEqual(piMessage('a3', 'r1', assistant('anthropic', 'anthropic-messages', 'claude-sonnet-5', [{ type: 'text', text: FINAL_TEXT }], NO_USAGE, 'stop')))
+    expect(sessionTotals(forkPath)).toEqual(sessionTotals(parentPath))
+  })
+
+  it('rejects a trim flag that is not a boolean, writing no fork file and spawning nothing', async () => {
+    const parentPath = writeSession(CWD, SESSION_ID, TRIM_TREE)
+    const { fake, server, sink } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
+
+    await expect(forkWithMeta(server, sink, { forkTrim: 'true' })).rejects.toMatchObject({
+      code: JSONRPC_INVALID_PARAMS,
+      message: expect.stringContaining('forkTrim'),
     })
     expect(readdirSync(sessionDirForCwd(root, CWD))).toEqual([basename(parentPath)])
     expect(fake.spawns).toEqual([])

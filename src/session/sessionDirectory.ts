@@ -8,7 +8,6 @@ import {
   DEFAULT_PI_AGENT_DIR_SEGMENTS,
   ENV_PI_AGENT_DIR,
   ENV_PI_SESSION_DIR,
-  FORK_INSTRUCTIONS_ENTRY_TYPE,
   PI_SESSIONS_DIR_NAME,
   PI_SETTINGS_FILE_NAME,
   PROMPT_KEY_ENTRY_TYPE,
@@ -97,6 +96,9 @@ export interface SessionFileEntry {
   readonly message?: unknown
   readonly customType?: unknown
   readonly data?: unknown
+  readonly content?: unknown
+  readonly targetId?: unknown
+  readonly replacement?: unknown
 }
 
 export interface WriteForkFileOptions {
@@ -107,9 +109,12 @@ export interface WriteForkFileOptions {
   readonly entries: readonly SessionFileEntry[]
   /** The fork's own cwd, which decides where the file lands. */
   readonly cwd: string
-  /** Model context for the fork, stored as a hidden entry after the copied ones. */
-  readonly instructions?: string | undefined
+  /** Written in order after the copied entries. */
+  readonly appended?: readonly AppendedEntry[]
 }
+
+/** A session entry without its id, parent id and timestamp, which the fork write gives it. */
+export type AppendedEntry = { readonly type: string } & Readonly<Record<string, unknown>>
 
 export interface ForkFile {
   readonly path: string
@@ -416,27 +421,23 @@ export function writeForkFile(options: WriteForkFileOptions): ForkFile {
     parentSession: resolve(options.parentPath),
   }
 
-  const nodes = options.entries.filter((entry) => entry.type !== SESSION_ENTRY_TYPE_HEADER)
-  const instructions = options.instructions === undefined ? [] : [instructionsEntry(options.instructions, nodes.at(-1), timestamp)]
+  const nodes: SessionFileEntry[] = options.entries.filter((entry) => entry.type !== SESSION_ENTRY_TYPE_HEADER)
+  // Each under the entry before it, so each extends the branch whose end Pi adopts as the leaf.
+  for (const entry of options.appended ?? []) {
+    const parent = nodes.at(-1)
+    nodes.push({ ...entry, id: uuidv7(), parentId: typeof parent?.id === 'string' ? parent.id : null, timestamp })
+  }
   // One write: a per-entry append would hold the event loop, and with it every
   // other session's RPC traffic, for the length of a long parent.
-  const body = [...nodes, ...instructions].map((entry) => serializeEntry(entry)).join('')
+  const body = nodes.map((entry) => serializeEntry(entry)).join('')
   writeFileSync(path, serializeEntry(header) + body, { encoding: FILE_ENCODING, flag: FORK_FILE_WRITE_FLAG })
   return { path, id }
 }
 
-/** Shaped as Pi's own `appendCustomMessageEntry` writes it, under the leaf Pi
- * adopts on open, so it ends the active branch. */
-function instructionsEntry(content: string, leaf: SessionFileEntry | undefined, timestamp: string): unknown {
-  return {
-    type: SESSION_ENTRY_TYPE_CUSTOM_MESSAGE,
-    customType: FORK_INSTRUCTIONS_ENTRY_TYPE,
-    content,
-    display: false,
-    id: uuidv7(),
-    parentId: typeof leaf?.id === 'string' ? leaf.id : null,
-    timestamp,
-  }
+/** A Pi `custom_message` the model reads and no client sees, shaped as Pi's own
+ * `appendCustomMessageEntry` writes it. */
+export function hiddenMessage(customType: string, content: string): AppendedEntry {
+  return { type: SESSION_ENTRY_TYPE_CUSTOM_MESSAGE, customType, content, display: false }
 }
 
 /** The parent's entries up to its last settled turn. Pi appends a turn's user

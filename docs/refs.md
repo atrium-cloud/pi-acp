@@ -16,6 +16,7 @@
     - The connection reads one incoming message per event-loop task, so a message takes effect before the next is dispatched (`dist/core/jsonrpc.js` `nextTask`)
     - `session/fork` (unstable): the whole session by default, or cut at a `cursorId` from a `cursor_update` (unstable, `clientCapabilities.session.cursors`) or from the `_meta.acpStack.promptCursorId` extension field of a `session/prompt` response (docs/todos.md, the Fork entry under Delivered)
         - `_meta.acpStack.forkInstructions` on the request, advertised as `agentCapabilities._meta.acpStack.forkInstructions`, is stored as a hidden Pi `custom_message` entry ending the fork (same entry)
+        - `_meta.acpStack.forkTrim` on the request, advertised as `agentCapabilities._meta.acpStack.forkTrim`, writes the fork with tool output, reasoning and images removed (same entry)
     - `_acpStack/launch_env`: an extension request, registered with the SDK's custom-method `onRequest` and advertised as `agentCapabilities._meta.acpStack.launchEnv` (docs/todos.md, the Launch env entry under Delivered)
     - `usage_update`: the cost spent since the previous update rides the `_meta.acpStack.turnCost` extension field as an amount and currency (docs/todos.md, the Usage entry under Delivered)
     - `SessionConfigOptionCategory` includes `thought_level` (docs/todos.md, the Config options entry under Delivered)
@@ -94,6 +95,15 @@ Shell tools (`bash`, `powershell`) render as terminal entries via the Zed `_meta
     - Sessions
         - `src/core/session-manager.ts`: `SessionHeader` (`id`, `cwd`, `parentSession`), the `<sessions-dir>/<encoded-cwd>/<timestamp>_<id>.jsonl` layout, `SessionManager.list` / `listAll`; `_hasConversation` is the rule that creates the file at the first user message (since 0.99.0)
         - `src/core/session-manager.ts` `CustomMessageEntry` and `sessionEntryToContextMessages`, with `src/core/messages.ts` `convertToLlm`: a `custom_message` entry on the branch reaches the model as a user message whatever its `display`, which the fork instructions rely on
+        - `src/core/session-manager.ts` `ContextEditEntry` and `projectContextEntry`: an edit replaces a message's content only; `src/core/agent-session.ts` `messages`, which `get_messages` answers, is that projection
+        - `src/core/compaction/compaction.ts` `estimateContextTokens`: the last assistant usage with a nonzero count sizes the context, else estimates of every message; `shouldCompact` compares it with the window less `reserveTokens`, which the fork trim's zeroed usage relies on
+        - `src/core/agent-session.ts` `getSessionStats`: token and cost totals sum assistant message usage and `usage` entries (`UsageEntry`, `docs/session-format.md`), where the fork trim moves the usage it zeroes
+        - `src/core/messages.ts` `BashExecutionMessage` and `bashExecutionToText`: a `!` shell run reaches the model as user text with its output
+    - Model messages (`packages/ai`, the `@earendil-works/pi-ai` dependency of the coding agent), which the fork trim mirrors
+        - `src/types.ts`: `TextContent.textSignature`, `ThinkingContent` (`thinkingSignature`, `redacted`), `ToolCall.thoughtSignature`, `ToolResultMessage`
+        - `src/api/transform-messages.ts` `transformMessages`: on a model switch drops thinking, a text block's signature and a tool call's `thoughtSignature`, and answers an orphaned call with a synthetic error result
+        - `src/api/openai-responses-shared.ts`: a tool call id is `<call id>|<item id>`; a replayed call keeps the item id only for the same model, since OpenAI pairs it with the reasoning item before it
+        - `src/api/google-shared.ts`: `textSignature` and `thoughtSignature` are replayed as Gemini thought signatures for the same model only
     - Extensions
         - `src/core/extensions/types.ts`, `docs/extensions.md` (Tool Events): `tool_call` handler contract (`{ block, reason, terminate }`), `ctx.ui.select/confirm/input/editor`
         - `examples/extensions/permission-gate.ts`: permission prompt from a `tool_call` handler
