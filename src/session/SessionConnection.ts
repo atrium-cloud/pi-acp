@@ -6,6 +6,8 @@ import type { AvailableCommand, SessionConfigOption, SessionUpdate, StopReason, 
 
 import {
   AGENT_NAME,
+  AGENT_START_GRACE_MS,
+  BASH_EXIT_CUSTOM_TYPE,
   BUILTIN_COMMAND_COMPACT,
   BUILTIN_COMMAND_NAME,
   BUILTIN_COMMAND_SESSION,
@@ -38,7 +40,9 @@ import {
   selfStartedTurnFailedLogLine,
   SUBAGENT_RESULT_MESSAGE_TYPE,
   SUBAGENT_SENTINEL_PREFIX,
+  SESSION_ENTRY_TYPE_CUSTOM,
   subagentLogLine,
+  terminalLogLine,
   type TerminalReplay,
 } from '../constants.js'
 import type { McpServerSpec } from '../mcp/servers.js'
@@ -57,13 +61,33 @@ import type {
 import type { ClientSink } from '../server/clientSink.js'
 import { asMessage } from '../server/errors.js'
 import { buildConfigOptions, type ModelChoice, resolveModelSelection, toModelChoices } from '../turn/configOptions.js'
-import { configOptionUpdate, sessionInfoUpdate, terminalChunk, toolKind, toolTitle, turnUsage, usageUpdate } from '../turn/mappers.js'
+import {
+  type BashExit,
+  configOptionUpdate,
+  readBashExit,
+  sessionInfoUpdate,
+  terminalChunk,
+  terminalExited,
+  toolKind,
+  toolTitle,
+  turnUsage,
+  usageUpdate,
+} from '../turn/mappers.js'
 import type { FlattenedPrompt } from '../turn/promptContent.js'
 import { type CursorEntity, cursorEntityOf, cursorIdForEntry, forkCursorUpdate } from '../turn/cursors.js'
-import { type AnnouncedToolCall, type TurnEventSink, TurnHandler, type TurnTerminals } from '../turn/TurnHandler.js'
+import { type AnnouncedToolCall, type TerminalFinish, type TurnEventSink, TurnHandler, type TurnTerminals } from '../turn/TurnHandler.js'
 import { type BuiltinCommand, BuiltinCommandRun, formatSessionInfo, parseBuiltinCommand } from './builtinCommands.js'
-import { type ReplayFrame, type ReplayIds, type ReplayMessage, replayFrames, replayUpdates, type SubagentReplay } from './replay.js'
-import { branchPromptKeys, branchUserEntryIds, branchUserEntryMatcher, type UnsettledTurn } from './sessionDirectory.js'
+import {
+  holdsBackgroundedShellResult,
+  type ReplayFrame,
+  type ReplayIds,
+  type ReplayMessage,
+  type ReplayShell,
+  replayFrames,
+  replayUpdates,
+  type SubagentReplay,
+} from './replay.js'
+import { branchPromptKeys, branchUserEntryIds, branchUserEntryMatcher, type SessionFileEntry, type UnsettledTurn } from './sessionDirectory.js'
 import { SteerLedger } from './steerLedger.js'
 import { readLogForReplay, TerminalLogs } from './terminalLogs.js'
 import { deriveTitle } from './title.js'
@@ -306,6 +330,14 @@ export class SessionConnection {
     attach: (toolCallId, logPath) => this.terminalLogs.attach(toolCallId, logPath),
     finish: (toolCallId, backgrounded) => this.finishTerminal(toolCallId, backgrounded),
   }
+  /** Tool calls whose process moved to the background and has not exited, each
+   * with its `holdBusy` release; each keeps its tailer, if its log could be opened. */
+  private readonly backgroundTerminals = new Map<string, () => void>()
+  /** Exit codes of processes that ended before their call's end reached the turn
+   * (Pi can still be finalizing the call); the end then closes the terminal at once. */
+  private readonly earlyExits = new Map<string, number | null>()
+  /** Exits that arrived while a replay was read or sent; they follow its frames. */
+  private heldExits: BashExit[] = []
 
   constructor(init: {
     sink: ClientSink
@@ -480,49 +512,96 @@ export class SessionConnection {
    * before the response, so unlike `emit` these are awaited in order rather than
    * fired and forgotten, and a failure fails the load. */
   async replayHistory(subagents?: (messages: readonly ReplayMessage[]) => Promise<SubagentReplay>): Promise<void> {
-    await this.whileBusy(async () => {
-      const frames = await this.readHistory(false, subagents)
-      // The replay rebuilds what the client holds, so its anchors start over.
-      this.lastEntity = undefined
-      for (const { sessionId, update } of frames) {
-        if (sessionId === this.sessionId) this.track(update)
-        await this.sink.update(sessionId, update)
-      }
-    })
+    await this.whileBusy(() =>
+      this.holdingTerminals(async (hold) => {
+        const frames = await this.readHistory(false, subagents, hold)
+        // The replay rebuilds what the client holds, so its anchors start over.
+        this.lastEntity = undefined
+        for (const { sessionId, update } of frames) {
+          if (sessionId === this.sessionId) this.track(update)
+          await this.sink.update(sessionId, update)
+        }
+      }),
+    )
   }
 
   /** The stored transcript as the frames a replay of it sends, for a caller
    * that sends them itself, with the tool calls still running, whose ends the
-   * live turn reports. Wakes a dormant session. */
+   * live turn reports. Wakes a dormant session. The caller holds live frames
+   * until it has sent these, so terminals are held only while they are read. */
   async historyFrames(subagents?: (messages: readonly ReplayMessage[]) => Promise<SubagentReplay>): Promise<ReplayFrame[]> {
-    return await this.whileBusy(() => this.readHistory(true, subagents))
+    return await this.whileBusy(() => this.holdingTerminals((hold) => this.readHistory(true, subagents, hold)))
+  }
+
+  /** Holds this session's terminals, and those `work` hands to `hold`, until it ends. */
+  private async holdingTerminals<T>(work: (hold: (release: () => void) => void) => Promise<T>): Promise<T> {
+    const releases = [this.holdTerminals()]
+    try {
+      return await work((release) => releases.push(release))
+    } finally {
+      for (const release of releases) release()
+    }
+  }
+
+  /** Pauses live terminal output and exits until the returned release: a replay
+   * reads each running terminal's log only up to what its tailer sent, so the
+   * rest must follow the replay out. */
+  holdTerminals(): () => void {
+    this.terminalLogs.pause()
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this.terminalLogs.resume()
+      if (this.terminalLogs.paused) return
+      const held = this.heldExits
+      this.heldExits = []
+      for (const exit of held) this.applyExit(exit)
+    }
+  }
+
+  /** How a replay reads this session's logs and ends its backgrounded calls,
+   * taken under `holdTerminals`. Exit entries on any branch count; a terminal
+   * still tracked has its exit held, which ends it after the replay. */
+  replayShell(entries: readonly SessionFileEntry[]): ReplayShell {
+    const exits = new Map<string, number | null>()
+    for (const entry of entries) {
+      const exit = this.readBashExitEntry(entry)
+      if (exit !== undefined && !this.backgroundTerminals.has(exit.toolCallId)) exits.set(exit.toolCallId, exit.exitCode)
+    }
+    return {
+      readLog: (path) => readLogForReplay(path, this.terminalReplay, this.sessionId, this.terminalLogs.sentBytes(path)),
+      exits,
+      running: new Set(this.backgroundTerminals.keys()),
+    }
   }
 
   private async readHistory(
     withRunningToolCalls: boolean,
     subagents: ((messages: readonly ReplayMessage[]) => Promise<SubagentReplay>) | undefined,
+    hold: (release: () => void) => void,
   ): Promise<ReplayFrame[]> {
     const client = await this.awakeClient()
     const history = await client.request({ type: 'get_messages' })
     // Taken as the history lands: Pi answers after the events that wrote it.
     const running = withRunningToolCalls ? this.runningToolCallIds() : undefined
-    const ids = this.chunkMessageIds ? await this.replayIds(client) : undefined
     const messages = history.data.messages
-    const shell = { readLog: (path: string): string[] | undefined => readLogForReplay(path, this.terminalReplay, this.sessionId) }
+    const backgrounded = holdsBackgroundedShellResult(messages)
+    const tree = this.chunkMessageIds || backgrounded ? (await client.request({ type: 'get_entries' })).data : undefined
+    const ids: ReplayIds | undefined =
+      this.chunkMessageIds && tree !== undefined ? { userEntryId: branchUserEntryMatcher(tree.entries, tree.leafId), mintMessageId: uuidv7 } : undefined
+    const shell = this.replayShell(backgrounded ? (tree?.entries ?? []) : [])
     if (subagents === undefined) {
       return replayUpdates(messages, this.cwd, ids, running, shell).map((update) => ({ sessionId: this.sessionId, update }))
     }
-    return replayFrames(messages, this.cwd, await subagents(messages), ids, running, shell)
+    const replay = await subagents(messages)
+    hold(replay.release)
+    return replayFrames(messages, this.cwd, replay, ids, running, shell)
   }
 
   /** The tool calls of the live turn that have not ended. */
   runningToolCallIds(): ReadonlySet<string> {
     return this.activeTurn instanceof TurnHandler ? this.activeTurn.runningToolCallIds() : new Set()
-  }
-
-  private async replayIds(client: PiClientLike): Promise<ReplayIds> {
-    const tree = (await client.request({ type: 'get_entries' })).data
-    return { userEntryId: branchUserEntryMatcher(tree.entries, tree.leafId), mintMessageId: uuidv7 }
   }
 
   private track(update: SessionUpdate): void {
@@ -617,6 +696,7 @@ export class SessionConnection {
         return
       case 'entry_appended':
         if (this.keyRecords.size > 0) this.noteAppendedEntry(event.entry)
+        this.endBackgroundTerminal(event.entry)
         return
       case 'message_start':
         // Pi takes a queued message off its queue just before this frame.
@@ -702,17 +782,60 @@ export class SessionConnection {
       })
   }
 
-  /** A foreground call's log is complete on disk by its end, so the drain sends all of it. */
-  private finishTerminal(toolCallId: string, backgrounded: boolean): boolean {
-    const streamed = this.terminalLogs.drain(toolCallId)
-    if (!backgrounded) {
-      this.terminalLogs.detach(toolCallId)
-      return streamed
+  /** A foreground call's log is complete on disk by its end. A backgrounded one
+   * keeps being written, so its tailer runs on until the exit entry. */
+  private finishTerminal(toolCallId: string, backgrounded: boolean): TerminalFinish {
+    const earlyExit = this.earlyExits.get(toolCallId)
+    this.earlyExits.delete(toolCallId)
+    if (!backgrounded) return { streamed: this.terminalLogs.end(toolCallId) }
+    if (earlyExit !== undefined) return { streamed: this.terminalLogs.end(toolCallId), exit: terminalExited(toolCallId, earlyExit) }
+    this.backgroundTerminals.set(toolCallId, this.holdBusy())
+    return { streamed: this.terminalLogs.drain(toolCallId) }
+  }
+
+  private endBackgroundTerminal(entry: SessionFileEntry): void {
+    const exit = this.readBashExitEntry(entry)
+    if (exit === undefined) return
+    if (this.terminalLogs.paused) this.heldExits.push(exit)
+    else this.applyExit(exit)
+  }
+
+  /** The extension writes the exit entry once the log is finished, so the end sends all of it. */
+  private applyExit(exit: BashExit): void {
+    const release = this.backgroundTerminals.get(exit.toolCallId)
+    if (release === undefined) {
+      if (this.activeTurn?.announcedToolCall(exit.toolCallId) !== undefined) this.earlyExits.set(exit.toolCallId, exit.exitCode)
+      return
     }
-    // A backgrounded process keeps writing, but its exit has no route to the
-    // terminal yet, so its tailer stops with the call as well.
-    this.terminalLogs.detach(toolCallId)
-    return streamed
+    this.backgroundTerminals.delete(exit.toolCallId)
+    this.terminalLogs.end(exit.toolCallId)
+    this.emit(terminalExited(exit.toolCallId, exit.exitCode))
+    // On an idle Pi the exit message starts a run right after its entry; the hold
+    // outlasts the exit by the agent-start grace, so that run takes it over first.
+    setTimeout(release, AGENT_START_GRACE_MS).unref()
+  }
+
+  /** An early exit is kept only while its call can still end in the turn. */
+  private endTurn(): void {
+    this.activeTurn = null
+    this.earlyExits.clear()
+  }
+
+  /** Forgets the background terminals and their holds once the session is ending. */
+  private dropBackgroundTerminals(): void {
+    const releases = [...this.backgroundTerminals.values()]
+    this.backgroundTerminals.clear()
+    this.earlyExits.clear()
+    this.heldExits = []
+    for (const release of releases) release()
+  }
+
+  /** The exit a background bash exit entry records; any other entry, or a malformed one (logged), has none. */
+  private readBashExitEntry(entry: SessionFileEntry): BashExit | undefined {
+    if (entry.type !== SESSION_ENTRY_TYPE_CUSTOM || entry.customType !== BASH_EXIT_CUSTOM_TYPE) return undefined
+    const exit = readBashExit(entry.data)
+    if (exit === undefined) console.error(terminalLogLine(this.sessionId, `ignoring a malformed exit entry: ${JSON.stringify(entry.data)}`))
+    return exit
   }
 
   /** Wakes a dormant session first. A cancel, the prompt's abort signal or a
@@ -821,7 +944,7 @@ export class SessionConnection {
     } finally {
       signal.removeEventListener('abort', onAbort)
       // A self-started turn can have taken over once this one settled.
-      if (this.activeTurn === turn) this.activeTurn = null
+      if (this.activeTurn === turn) this.endTurn()
       // A prompt Pi stored whose turn showed the client nothing now lies after
       // that entity, unseen, so the entity no longer marks where the next begins.
       if (turn.reportedUserMessage && this.lastEntity === entityBeforePrompt) this.lastEntity = undefined
@@ -888,7 +1011,7 @@ export class SessionConnection {
         if (this.closing) return { stopReason, usage: undefined }
         return { stopReason, usage: await this.reportEndOfTurnUsage(client, await before) }
       } finally {
-        if (this.activeTurn === turn) this.activeTurn = null
+        if (this.activeTurn === turn) this.endTurn()
         if (this.selfStartedTurn?.turn === turn) this.selfStartedTurn = null
         this.subagentHost?.turnEnded(this)
       }
@@ -1249,7 +1372,13 @@ export class SessionConnection {
       this.relaunchExit = error
       return
     }
+    // Before the exit is recorded, which silences `emit`: Pi took its processes with it.
+    for (const toolCallId of this.backgroundTerminals.keys()) {
+      this.terminalLogs.end(toolCallId)
+      this.emit(terminalExited(toolCallId, null))
+    }
     if (this.exitError === null) this.exitError = error
+    this.dropBackgroundTerminals()
     this.steerLedger.reset()
     this.terminalLogs.detachAll()
     this.activeTurn?.fail(error)
@@ -1268,6 +1397,7 @@ export class SessionConnection {
     this.activeTurn?.abandon()
     this.steerLedger.reset()
     this.terminalLogs.detachAll()
+    this.dropBackgroundTerminals()
     await this.settleIdleWork()
     await this.piClient?.stop()
   }
@@ -1283,6 +1413,7 @@ export class SessionConnection {
     const error = new Error('the session was closed while a turn was in progress')
     for (const waiter of [...this.promptWaiters]) waiter.fail(error)
     this.terminalLogs.detachAll()
+    this.dropBackgroundTerminals()
     this.activeTurn?.fail(error)
     await this.settleIdleWork()
     await this.piClient?.stop()

@@ -5,13 +5,20 @@ import { LINE_FEED, TERMINAL_CHUNK_MAX_BYTES, TERMINAL_LOG_POLL_MS, type Termina
 import { asMessage } from '../server/errors.js'
 
 const LINE_FEED_BYTE = LINE_FEED.charCodeAt(0)
+// UTF-8: a continuation byte is 10xxxxxx; a lead byte's high bits give its sequence length.
+const UTF8_CONTINUATION_MASK = 0xc0
+const UTF8_CONTINUATION_BITS = 0x80
+const UTF8_LEAD_TWO = 0xc0
+const UTF8_LEAD_THREE = 0xe0
+const UTF8_LEAD_FOUR = 0xf0
+const UTF8_MAX_SEQUENCE_BYTES = 4
 
 interface Tail {
   readonly logPath: string
   readonly fd: number
+  /** Always on a character boundary: the bytes of a split character are read again
+   * with the rest of it, so this is exactly where the text sent so far ends. */
   offset: number
-  /** Holds back a character split across two reads, so every chunk decodes on its own. */
-  readonly decoder: StringDecoder
 }
 
 export interface TerminalLogsOptions {
@@ -31,6 +38,7 @@ export class TerminalLogs {
   private readonly pollMs: number
   private readonly chunkMaxBytes: number
   private timer: NodeJS.Timeout | null = null
+  private pauses = 0
 
   constructor(options: TerminalLogsOptions) {
     this.sessionId = options.sessionId
@@ -49,7 +57,7 @@ export class TerminalLogs {
       this.logFailure(terminalId, `open of ${logPath} failed`, error)
       return
     }
-    this.tails.set(terminalId, { logPath, fd, offset: 0, decoder: new StringDecoder('utf8') })
+    this.tails.set(terminalId, { logPath, fd, offset: 0 })
     if (this.timer === null) {
       this.timer = setInterval(() => this.poll(), this.pollMs)
       this.timer.unref()
@@ -60,24 +68,50 @@ export class TerminalLogs {
     return this.tails.has(terminalId)
   }
 
-  /** Sends at most one chunk of new output per terminal. */
+  /** Where the text sent so far from the log at `logPath` ends, while it is tailed. */
+  sentBytes(logPath: string): number | undefined {
+    for (const tail of this.tails.values()) if (tail.logPath === logPath) return tail.offset
+    return undefined
+  }
+
+  /** Polling stops until every pause is resumed; a drain or an end still reads. */
+  pause(): void {
+    this.pauses++
+  }
+
+  resume(): void {
+    this.pauses--
+  }
+
+  get paused(): boolean {
+    return this.pauses > 0
+  }
+
+  /** Sends at most one chunk of new output per terminal, and nothing while paused. */
   poll(): void {
+    if (this.paused) return
     for (const [terminalId, tail] of this.tails) this.readChunk(terminalId, tail)
   }
 
-  /** Sends the rest of the log, an unfinished character's bytes included. False
-   * when the terminal is not attached or its log failed, so nothing was streamed whole. */
+  /** Sends everything written so far, holding back an unfinished character for
+   * the writer still running. False when the terminal is not attached or its log failed. */
   drain(terminalId: string): boolean {
     const tail = this.tails.get(terminalId)
     if (tail === undefined) return false
     for (;;) {
       const bytesRead = this.readChunk(terminalId, tail)
       if (bytesRead === undefined) return false
-      if (bytesRead === 0) break
+      if (bytesRead === 0) return true
     }
-    const rest = tail.decoder.end()
-    if (rest !== '') this.onData(terminalId, rest)
-    return true
+  }
+
+  /** Sends the rest of a finished log, an unfinished character's bytes included,
+   * and detaches. False when nothing was streamed whole. */
+  end(terminalId: string): boolean {
+    const tail = this.tails.get(terminalId)
+    const drained = this.drain(terminalId) && tail !== undefined && this.readChunk(terminalId, tail, true) !== undefined
+    this.detach(terminalId)
+    return drained
   }
 
   detach(terminalId: string): void {
@@ -95,8 +129,9 @@ export class TerminalLogs {
     for (const terminalId of [...this.tails.keys()]) this.detach(terminalId)
   }
 
-  /** The bytes read, or undefined once a failed read has detached the terminal. */
-  private readChunk(terminalId: string, tail: Tail): number | undefined {
+  /** The bytes sent, or undefined once a failed read has detached the terminal.
+   * A split character waits for its rest unless the log is `final`. */
+  private readChunk(terminalId: string, tail: Tail, final = false): number | undefined {
     let chunk: Buffer
     try {
       const available = fstatSync(tail.fd).size - tail.offset
@@ -108,10 +143,10 @@ export class TerminalLogs {
       this.detach(terminalId)
       return undefined
     }
-    tail.offset += chunk.length
-    const text = tail.decoder.write(chunk)
-    if (text !== '') this.onData(terminalId, text)
-    return chunk.length
+    const sent = final ? chunk.length : wholeCharacterBytes(chunk)
+    tail.offset += sent
+    if (sent > 0) this.onData(terminalId, chunk.toString('utf8', 0, sent))
+    return sent
   }
 
   private logFailure(terminalId: string, what: string, error: unknown): void {
@@ -119,9 +154,21 @@ export class TerminalLogs {
   }
 }
 
+/** The length of `bytes` without a trailing character that is cut short. */
+function wholeCharacterBytes(bytes: Buffer): number {
+  for (let back = 1; back < UTF8_MAX_SEQUENCE_BYTES && back <= bytes.length; back++) {
+    const byte = bytes[bytes.length - back] ?? 0
+    if ((byte & UTF8_CONTINUATION_MASK) === UTF8_CONTINUATION_BITS) continue
+    const length = byte >= UTF8_LEAD_FOUR ? 4 : byte >= UTF8_LEAD_THREE ? 3 : byte >= UTF8_LEAD_TWO ? 2 : 1
+    return length > back ? bytes.length - back : bytes.length
+  }
+  return bytes.length
+}
+
 /** A log as replay chunks of at most `TERMINAL_CHUNK_MAX_BYTES`: all of it, or
- * its last lines. Undefined when it is gone (quietly) or unreadable (logged). */
-export function readLogForReplay(path: string, replay: TerminalReplay, sessionId: string): string[] | undefined {
+ * its last lines, up to `endBytes` when given (a tailed log's sent text). Undefined
+ * when it is gone (quietly) or unreadable (logged). */
+export function readLogForReplay(path: string, replay: TerminalReplay, sessionId: string, endBytes?: number): string[] | undefined {
   let fd: number
   try {
     fd = openSync(path, 'r')
@@ -130,7 +177,7 @@ export function readLogForReplay(path: string, replay: TerminalReplay, sessionId
     return undefined
   }
   try {
-    const size = fstatSync(fd).size
+    const size = Math.min(fstatSync(fd).size, endBytes ?? Number.POSITIVE_INFINITY)
     const decoder = new StringDecoder('utf8')
     const chunks: string[] = []
     let offset = replay.mode === 'full' ? 0 : tailStart(fd, size, replay.lines)

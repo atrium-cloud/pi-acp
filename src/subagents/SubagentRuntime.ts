@@ -42,7 +42,7 @@ import type {
   SubagentHost,
 } from '../session/SessionConnection.js'
 import { type OwnedSubagent, type ReplayMessage, startedSubagentIds, type SubagentReplay } from '../session/replay.js'
-import { branchMessages, listSessions, readSessionEntries, resolveAgentDir } from '../session/sessionDirectory.js'
+import { branchMessages, listSessions, readSessionEntries, resolveAgentDir, type SessionFileEntry } from '../session/sessionDirectory.js'
 import { type EstablishedSession, establishSession, type SessionSetupDeps, type SessionSetupRequest } from '../session/sessionSetup.js'
 import { uuidv7 } from '../session/uuidv7.js'
 import {
@@ -505,18 +505,32 @@ export class SubagentRuntime implements SubagentHost {
     const main = this.mainOf(connection)
     const stored = await this.storedSubagents(main)
     const owned = new Map<string, OwnedSubagent>()
-    for (const subagentId of startedSubagentIds(messages)) {
-      if (owned.has(subagentId)) continue
-      const live = [...main.subagents].find((subagent) => subagent.id === subagentId)
-      const source = live === undefined ? stored.get(subagentId) : { name: live.shownTitle, path: live.connection.sessionFilePath }
-      if (source === undefined) continue
-      const messages = await storedHistory(subagentId, source.path)
-      // Taken once the file is read: Pi writes a call's message before it runs the call.
-      owned.set(subagentId, { title: source.name, messages, runningToolCallIds: live?.connection.runningToolCallIds() ?? new Set() })
+    const releases: (() => void)[] = []
+    const release = (): void => {
+      for (const releaseOne of releases) releaseOne()
+    }
+    try {
+      for (const subagentId of startedSubagentIds(messages)) {
+        if (owned.has(subagentId)) continue
+        const live = [...main.subagents].find((subagent) => subagent.id === subagentId)
+        const source = live === undefined ? stored.get(subagentId) : { name: live.shownTitle, path: live.connection.sessionFilePath }
+        if (source === undefined) continue
+        // Held before the file is read, so an exit is either in it or still held.
+        if (live !== undefined) releases.push(live.connection.holdTerminals())
+        const history = await storedHistory(subagentId, source.path)
+        // A stored subagent's processes ended with its Pi; no call of it is the main session's running one.
+        const shell = (live?.connection ?? connection).replayShell(history.entries)
+        // Taken once the file is read: Pi writes a call's message before it runs the call.
+        const runningToolCallIds = live?.connection.runningToolCallIds() ?? new Set<string>()
+        owned.set(subagentId, { title: source.name, messages: history.messages, runningToolCallIds, shell })
+      }
+    } catch (error) {
+      release()
+      throw error
     }
     // The replay announces each one it owns.
     for (const subagentId of owned.keys()) main.announced.add(subagentId)
-    return { sessionId: connection.id, owned, mintMessageId: uuidv7, chunkMessageIds: connection.chunkMessageIds }
+    return { sessionId: connection.id, owned, mintMessageId: uuidv7, chunkMessageIds: connection.chunkMessageIds, release }
   }
 
   /** Each live subagent's title and current state, once the `session/load` or
@@ -1266,15 +1280,16 @@ function prompted(subagent: Subagent): MessageAnswer {
   }
 }
 
-/** The messages a subagent's session file holds; none when it has no file yet or
- * cannot be read, which the replay then skips. */
-async function storedHistory(subagentId: string, path: string | undefined): Promise<ReplayMessage[]> {
-  if (path === undefined) return []
+/** The entries a subagent's session file holds and the messages on its branch;
+ * none when it has no file yet or cannot be read, which the replay then skips. */
+async function storedHistory(subagentId: string, path: string | undefined): Promise<{ entries: SessionFileEntry[]; messages: ReplayMessage[] }> {
+  if (path === undefined) return { entries: [], messages: [] }
   try {
-    return branchMessages(await readSessionEntries(path))
+    const entries = await readSessionEntries(path)
+    return { entries, messages: branchMessages(entries) }
   } catch (error) {
     console.error(subagentLogLine(subagentId, `reading the subagent's stored history for a replay failed: ${asMessage(error)}`))
-    return []
+    return { entries: [], messages: [] }
   }
 }
 

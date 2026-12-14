@@ -306,7 +306,7 @@ describe('TurnHandler', () => {
 
     function makeLogTurn(finish: (toolCallId: string, backgrounded: boolean) => boolean) {
       const attach = vi.fn()
-      const finishSpy = vi.fn(finish)
+      const finishSpy = vi.fn((toolCallId: string, backgrounded: boolean) => ({ streamed: finish(toolCallId, backgrounded) }))
       const notify = vi.fn(async (_method: string, _params: { sessionId: string; update: SessionUpdate }) => {})
       const turn = new TurnHandler({
         sink: v1ClientSink({ notify } as unknown as AgentContext),
@@ -335,20 +335,29 @@ describe('TurnHandler', () => {
       ])
     })
 
-    it('ends a backgrounded call completed and flagged, and a call whose log failed with the snapshot end', () => {
-      const { turn, updates } = makeLogTurn((toolCallId) => toolCallId === 'bg')
-      for (const id of ['bg', 'lost']) {
+    it('ends a backgrounded call completed and flagged, on its result text when its log failed, and a failed foreground call with the snapshot end', () => {
+      const { turn, finish, updates } = makeLogTurn((toolCallId) => toolCallId === 'bg')
+      for (const id of ['bg', 'bg-lost', 'lost']) {
         turn.handleEvent(evt({ type: 'tool_execution_start', ...bash(id) }))
         turn.handleEvent(evt({ type: 'tool_execution_update', ...bash(id), partialResult: { content: [], details } }))
       }
       const backgrounded = { content: [{ type: 'text', text: 'Running in the background as sh-1' }], details: { ...details, background: true } }
       turn.handleEvent(evt({ type: 'tool_execution_end', ...bash('bg'), result: backgrounded, isError: false }))
+      turn.handleEvent(evt({ type: 'tool_execution_end', ...bash('bg-lost'), result: backgrounded, isError: false }))
       // A thrown tool error reaches Pi's end event with empty details.
       const aborted = { content: [{ type: 'text', text: 'Command aborted' }], details: {} }
       turn.handleEvent(evt({ type: 'tool_execution_end', ...bash('lost'), result: aborted, isError: true }))
 
+      expect(finish.mock.calls).toEqual([['bg', true], ['bg-lost', true], ['lost', false]])
       expect(updates()).toEqual([
         { sessionUpdate: 'tool_call_update', toolCallId: 'bg', status: 'completed', rawOutput: backgrounded, _meta: { acpStack: { backgrounded: true } } },
+        {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'bg-lost',
+          status: 'completed',
+          rawOutput: backgrounded,
+          _meta: { terminal_output: { terminal_id: 'bg-lost', data: 'Running in the background as sh-1' }, acpStack: { backgrounded: true } },
+        },
         {
           sessionUpdate: 'tool_call_update',
           toolCallId: 'lost',

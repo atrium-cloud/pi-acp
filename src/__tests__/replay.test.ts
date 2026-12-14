@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { CURSOR_ID_PREFIX, PI_REDACTED_THINKING_PLACEHOLDER, SUBAGENT_TOOL_START } from '../constants.js'
+import { BASH_EXIT_CUSTOM_TYPE, CURSOR_ID_PREFIX, PI_REDACTED_THINKING_PLACEHOLDER, SUBAGENT_TOOL_START } from '../constants.js'
 import type { ReplayMessage, SubagentReplay } from '../session/replay.js'
 import { replayFrames, replayUpdates as replayUpdatesIn, startedSubagentIds } from '../session/replay.js'
 import { toolCallEnded } from '../turn/mappers.js'
@@ -140,12 +140,28 @@ describe('replayUpdates', () => {
       assistant([{ type: 'toolCall', id: 'sh', name: 'bash', arguments: { command: 'make' } }]),
       toolResult({ toolCallId: 'sh', toolName: 'bash', content: [{ type: 'text', text: 'tail only\n' }], details: resultDetails }),
     ]
-    const replayWithLog = (resultDetails: Record<string, unknown>, chunks: string[] | undefined) =>
-      replayUpdatesIn(history(resultDetails), CWD, undefined, new Set(), { readLog: (path) => (path === LOG_PATH ? chunks : undefined) }).slice(1)
+    const replayWithLog = (
+      resultDetails: Record<string, unknown>,
+      chunks: string[] | undefined,
+      background: { exits?: Map<string, number | null>; running?: Set<string>; after?: ReplayMessage[] } = {},
+    ) =>
+      replayUpdatesIn([...history(resultDetails), ...(background.after ?? [])], CWD, undefined, new Set(), {
+        readLog: (path) => (path === LOG_PATH ? chunks : undefined),
+        exits: background.exits ?? new Map(),
+        running: background.running ?? new Set(),
+      }).slice(1)
     const end = (resultDetails: Record<string, unknown>) => ({
       sessionUpdate: 'tool_call_update',
       toolCallId: 'sh',
       rawOutput: { content: [{ type: 'text', text: 'tail only\n' }], details: resultDetails },
+    })
+    const backgrounded = { ...details, background: true }
+    const backgroundedEnd = { ...end(backgrounded), status: 'completed', _meta: { acpStack: { backgrounded: true } } }
+    const snapshot = (data: string) => ({ sessionUpdate: 'tool_call_update', toolCallId: 'sh', _meta: { terminal_output: { terminal_id: 'sh', data } } })
+    const exited = (exitCode: number | null) => ({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'sh',
+      _meta: { terminal_exit: { terminal_id: 'sh', exit_code: exitCode, signal: null } },
     })
 
     it('replays the log as a snapshot and deltas, then an end with only the exit', () => {
@@ -156,11 +172,24 @@ describe('replayUpdates', () => {
       ])
     })
 
-    it('replays an empty log as one empty snapshot, and a backgrounded result with its flag', () => {
-      const backgrounded = { ...details, background: true }
-      expect(replayWithLog(backgrounded, [])).toEqual([
-        { sessionUpdate: 'tool_call_update', toolCallId: 'sh', _meta: { terminal_output: { terminal_id: 'sh', data: '' } } },
-        { ...end(backgrounded), status: 'completed', _meta: { acpStack: { backgrounded: true } } },
+    it('replays a backgrounded call with its flag, then the exit its entry stored, and the exit message as nothing', () => {
+      const exitMessage = msg({ role: 'custom', customType: BASH_EXIT_CUSTOM_TYPE, content: 'Background command sh-1 exited', display: true, timestamp: 4 })
+      expect(replayWithLog(backgrounded, [], { exits: new Map([['sh', 3]]), after: [exitMessage] })).toEqual([
+        snapshot(''),
+        backgroundedEnd,
+        exited(3),
+      ])
+    })
+
+    it('replays no exit for a backgrounded call still running, and an unknown one for a call with no exit entry', () => {
+      expect(replayWithLog(backgrounded, ['up\n'], { running: new Set(['sh']) })).toEqual([snapshot('up\n'), backgroundedEnd])
+      expect(replayWithLog(backgrounded, ['up\n'])).toEqual([snapshot('up\n'), backgroundedEnd, exited(null)])
+    })
+
+    it('replays a backgrounded call whose log is gone on its result text, still without an exit of its own', () => {
+      expect(replayWithLog(backgrounded, undefined)).toEqual([
+        { ...backgroundedEnd, _meta: { ...backgroundedEnd._meta, terminal_output: { terminal_id: 'sh', data: 'tail only\n' } } },
+        exited(null),
       ])
     })
 
@@ -364,6 +393,7 @@ describe('replayUpdates for a client that handles cursors', () => {
 })
 
 describe('subagent replay', () => {
+  const noShell = { readLog: () => undefined, exits: new Map(), running: new Set<string>() }
   const startCall = (id: string) => assistant([{ type: 'toolCall', id, name: SUBAGENT_TOOL_START, arguments: { task: 'Find the call sites', title: 'Call sites' } }])
   const startResult = (toolCallId: string, subagentId: string) =>
     toolResult({ toolCallId, toolName: SUBAGENT_TOOL_START, content: [], details: { subagentId, title: 'Call sites' } })
@@ -377,10 +407,11 @@ describe('subagent replay', () => {
     const subagents: SubagentReplay = {
       sessionId: 'main',
       owned: new Map([
-        ['sub-1', { title: 'Call sites', messages: [user('Find the call sites'), assistant([{ type: 'toolCall', id: 'tc-bash', name: 'bash', arguments: { command: 'ls' } }])], runningToolCallIds: new Set(['tc-bash']) }],
+        ['sub-1', { title: 'Call sites', messages: [user('Find the call sites'), assistant([{ type: 'toolCall', id: 'tc-bash', name: 'bash', arguments: { command: 'ls' } }])], runningToolCallIds: new Set(['tc-bash']), shell: noShell }],
       ]),
       mintMessageId: () => `m${++minted}`,
       chunkMessageIds: false,
+      release: () => undefined,
     }
     const subagentToolCalls = (running?: ReadonlySet<string>) =>
       replayFrames([startCall('tc-s'), startResult('tc-s', 'sub-1')], CWD, subagents, undefined, running).flatMap(({ sessionId, update }) =>
@@ -391,8 +422,9 @@ describe('subagent replay', () => {
     expect(subagentToolCalls()).toEqual([])
   })
 
-  it("replays a subagent's shell call from its log on the subagent's id", () => {
+  it("replays a subagent's shell calls from its own logs and exits on the subagent's id", () => {
     const details = { logPath: '/subagents/sub-1.bash/sh-1.log', processId: 'sh-1' }
+    const backgrounded = { logPath: '/subagents/sub-1.bash/sh-2.log', processId: 'sh-2', background: true }
     const subagents: SubagentReplay = {
       sessionId: 'main',
       owned: new Map([
@@ -401,25 +433,31 @@ describe('subagent replay', () => {
           {
             title: 'Call sites',
             messages: [
-              assistant([{ type: 'toolCall', id: 'tc-bash', name: 'bash', arguments: { command: 'make' } }]),
+              assistant([
+                { type: 'toolCall', id: 'tc-bash', name: 'bash', arguments: { command: 'make' } },
+                { type: 'toolCall', id: 'tc-serve', name: 'bash', arguments: { command: 'serve' } },
+              ]),
               toolResult({ toolCallId: 'tc-bash', toolName: 'bash', content: [{ type: 'text', text: 'built\n' }], details }),
+              toolResult({ toolCallId: 'tc-serve', toolName: 'bash', content: [{ type: 'text', text: 'Running in the background as sh-2' }], details: backgrounded }),
             ],
             runningToolCallIds: new Set(),
+            shell: { readLog: (path: string) => (path === details.logPath ? ['built\n'] : path === backgrounded.logPath ? ['up\n'] : undefined), exits: new Map([['tc-serve', 2]]), running: new Set() },
           },
         ],
       ]),
       mintMessageId: () => 'm',
       chunkMessageIds: false,
+      release: () => undefined,
     }
-    const shell = { readLog: (path: string) => (path === details.logPath ? ['built\n'] : undefined) }
-    const frames = replayFrames([startCall('tc-s'), startResult('tc-s', 'sub-1')], CWD, subagents, undefined, undefined, shell)
+    const frames = replayFrames([startCall('tc-s'), startResult('tc-s', 'sub-1')], CWD, subagents, undefined, undefined, noShell)
+    const terminal = (id: string, meta: Record<string, unknown>) => ({ sessionId: 'sub-1', update: { sessionUpdate: 'tool_call_update', toolCallId: id, _meta: meta } })
 
-    expect(frames.filter(({ update }) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === 'tc-bash')).toEqual([
-      { sessionId: 'sub-1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-bash', _meta: { terminal_output: { terminal_id: 'tc-bash', data: 'built\n' } } } },
-      {
-        sessionId: 'sub-1',
-        update: expect.objectContaining({ status: 'completed', _meta: { terminal_exit: { terminal_id: 'tc-bash', exit_code: 0, signal: null } } }),
-      },
+    expect(frames.filter(({ update }) => update.sessionUpdate === 'tool_call_update' && update.toolCallId !== 'tc-s')).toEqual([
+      terminal('tc-bash', { terminal_output: { terminal_id: 'tc-bash', data: 'built\n' } }),
+      { sessionId: 'sub-1', update: expect.objectContaining({ status: 'completed', _meta: { terminal_exit: { terminal_id: 'tc-bash', exit_code: 0, signal: null } } }) },
+      terminal('tc-serve', { terminal_output: { terminal_id: 'tc-serve', data: 'up\n' } }),
+      { sessionId: 'sub-1', update: expect.objectContaining({ status: 'completed', _meta: { acpStack: { backgrounded: true } } }) },
+      terminal('tc-serve', { terminal_exit: { terminal_id: 'tc-serve', exit_code: 2, signal: null } }),
     ])
   })
 })

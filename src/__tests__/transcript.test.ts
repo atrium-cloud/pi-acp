@@ -6,6 +6,8 @@ import * as acp from '@agentclientprotocol/sdk/unstable'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
+  BASH_EXIT_CUSTOM_TYPE,
+  type BashExitEntry,
   BUILTIN_COMMANDS,
   PERMISSION_DENIED_REASON,
   PERMISSION_OPTION_ALLOW_ALWAYS,
@@ -317,20 +319,80 @@ describe('a shell call that names its output log', () => {
   })
 
   /** The extension writes the log while the call runs; `whileRunning` stands in for it. */
-  function shellTurn(logPath: string, whileRunning: () => void) {
+  function shellTurn(logPath: string, whileRunning: () => void, background?: { readonly afterEnd?: (emit: Emit) => void }) {
     const details = { logPath, processId: 'sh-1' }
-    const result = { content: [{ type: 'text', text: RESULT_TEXT }], details }
+    const result = { content: [{ type: 'text', text: RESULT_TEXT }], details: background === undefined ? details : { ...details, background: true } }
     const onPrompt = (emit: Emit): void => {
       emit({ type: 'agent_start' } as never)
       emit({ type: 'tool_execution_start', ...BASH_CALL } as never)
       emit({ type: 'tool_execution_update', ...BASH_CALL, partialResult: { content: [], details } } as never)
       whileRunning()
       emit({ type: 'tool_execution_end', ...BASH_CALL, result, isError: false } as never)
+      background?.afterEnd?.(emit)
       emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop' } } as never)
       emit({ type: 'agent_settled', aborted: false } as never)
     }
     return { onPrompt, result }
   }
+
+  const exitEntry = (exit: Partial<BashExitEntry>) => {
+    const data = { processId: 'sh-1', toolCallId: 'tc-bash', exitCode: 0, killed: false, durationMs: 1_500, logLines: 2, logCapped: false, ...exit }
+    return { type: 'entry_appended', entry: { type: 'custom', customType: BASH_EXIT_CUSTOM_TYPE, data, id: 'entry-exit', parentId: null, timestamp: '2026-01-01T00:00:02.000Z' } } as never
+  }
+  const delta = (data: string) => notification({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-bash', _meta: { terminal_output_delta: { terminal_id: 'tc-bash', data } } })
+  const exited = (exitCode: number | null) =>
+    notification({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-bash', _meta: { terminal_exit: { terminal_id: 'tc-bash', exit_code: exitCode, signal: null } } })
+  const backgroundedEnd = (result: unknown, meta: Record<string, unknown> = {}) =>
+    notification({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-bash', status: 'completed', rawOutput: result, _meta: { ...meta, acpStack: { backgrounded: true } } })
+
+  it('keeps streaming a backgrounded call after it completes, until its exit entry ends the terminal', async () => {
+    const logPath = join(logDir, 'sh-1.log')
+    writeFileSync(logPath, '')
+    const turn = shellTurn(logPath, () => appendFileSync(logPath, 'starting\n'), {})
+    const scenario = await startSession({ onPrompt: turn.onPrompt })
+    await prompt(scenario)
+
+    appendFileSync(logPath, 'listening\n')
+    scenario.fake.emit(exitEntry({ exitCode: 3 }))
+    await scenario.flushAnnouncements()
+
+    expect(scenario.transcript().slice(2)).toEqual([delta('starting\n'), backgroundedEnd(turn.result), USAGE_NOTIFICATION, delta('listening\n'), exited(3)])
+  })
+
+  it('ends a backgrounded call whose log is missing on its result text, and reports its kill as a null exit with nothing for the exit message', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const turn = shellTurn(join(logDir, 'missing.log'), () => undefined, {
+      afterEnd: (emit) => {
+        emit(exitEntry({ toolCallId: 'tc-other' }))
+        emit(exitEntry({ exitCode: 'none' as never }))
+        emit(exitEntry({ exitCode: null, killed: true }))
+        const message = { role: 'custom', customType: BASH_EXIT_CUSTOM_TYPE, content: 'Background command sh-1 (make) was killed', display: true, timestamp: 3 }
+        emit({ type: 'message_start', message } as never)
+        emit({ type: 'message_end', message } as never)
+      },
+    })
+
+    expect(await runShellTurn(turn)).toEqual([
+      backgroundedEnd(turn.result, { terminal_output: { terminal_id: 'tc-bash', data: RESULT_TEXT } }),
+      exited(null),
+      USAGE_NOTIFICATION,
+    ])
+    expect(error.mock.calls.some(([line]) => String(line).includes('terminal log: ignoring a malformed exit entry'))).toBe(true)
+  })
+
+  it('ends a running background terminal with a null exit when Pi dies', async () => {
+    const logPath = join(logDir, 'sh-1.log')
+    writeFileSync(logPath, '')
+    const turn = shellTurn(logPath, () => undefined, {})
+    const scenario = await startSession({ onPrompt: turn.onPrompt })
+    await prompt(scenario)
+
+    appendFileSync(logPath, 'last words\n')
+    scenario.fake.exit(new Error('Pi exited'))
+    await scenario.flushAnnouncements()
+
+    expect(scenario.transcript().slice(-2)).toEqual([delta('last words\n'), exited(null)])
+  })
 
   async function runShellTurn(turn: ReturnType<typeof shellTurn>): Promise<readonly unknown[]> {
     const scenario = await startSession({ onPrompt: turn.onPrompt })

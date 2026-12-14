@@ -68,15 +68,27 @@ describe('TerminalLogs', () => {
     logs.detachAll()
   })
 
-  it('drains to the end in chunks of at most the cap, and flushes an unfinished character', () => {
+  it('ends a finished log in chunks of at most the cap, flushing an unfinished character, and detaches', () => {
     const { logs, received } = makeLogs({ chunkMaxBytes: 4 })
     logs.attach(TERMINAL_ID, logPath)
     appendFileSync(logPath, 'abcdefghij')
     appendFileSync(logPath, Buffer.from(EURO).subarray(0, 2))
-    expect(logs.drain(TERMINAL_ID)).toBe(true)
+    expect(logs.end(TERMINAL_ID)).toBe(true)
     expect(received).toEqual([`${TERMINAL_ID}:abcd`, `${TERMINAL_ID}:efgh`, `${TERMINAL_ID}:ij`, `${TERMINAL_ID}:�`])
-    logs.detach(TERMINAL_ID)
     expect(logs.has(TERMINAL_ID)).toBe(false)
+  })
+
+  it('drains a log still being written without breaking a character the writer has not finished', () => {
+    const { logs, received } = makeLogs()
+    logs.attach(TERMINAL_ID, logPath)
+    const euro = Buffer.from(EURO)
+    appendFileSync(logPath, Buffer.concat([Buffer.from('a'), euro.subarray(0, 1)]))
+    expect(logs.drain(TERMINAL_ID)).toBe(true)
+    appendFileSync(logPath, euro.subarray(1))
+    logs.poll()
+    expect(received).toEqual([`${TERMINAL_ID}:a`, `${TERMINAL_ID}:${EURO}`])
+    expect(logs.has(TERMINAL_ID)).toBe(true)
+    logs.detachAll()
   })
 
   it('logs a log it cannot open once, and reports the terminal as not streamed', () => {
@@ -99,6 +111,12 @@ describe('readLogForReplay', () => {
     expect(readLogForReplay(logPath, { mode: 'full' }, SESSION_ID)).toEqual(['a\nb\nc\n'])
     writeFileSync(logPath, 'a\nb\nc')
     expect(readLogForReplay(logPath, { mode: 'tail', lines: 2 }, SESSION_ID)).toEqual(['b\nc'])
+  })
+
+  it('stops at the bytes a tailer has sent, taking the last lines within them', () => {
+    writeFileSync(logPath, 'a\nb\nc\n')
+    expect(readLogForReplay(logPath, { mode: 'tail', lines: 1 }, SESSION_ID, 4)).toEqual(['b\n'])
+    expect(readLogForReplay(logPath, { mode: 'full' }, SESSION_ID, 4)).toEqual(['a\nb\n'])
   })
 
   it('reads an empty log as no chunks and a missing one as undefined, quietly', () => {

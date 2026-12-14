@@ -35,8 +35,15 @@ export interface TurnEventSink {
 /** Streams a shell call's terminal from its output log. */
 export interface TurnTerminals {
   attach(toolCallId: string, logPath: string): void
-  /** Sends the rest of the log; returns false when the log could not be streamed. */
-  finish(toolCallId: string, backgrounded: boolean): boolean
+  /** Sends the log so far. A backgrounded call's terminal stays open until its process exits. */
+  finish(toolCallId: string, backgrounded: boolean): TerminalFinish
+}
+
+export interface TerminalFinish {
+  /** False when the log could not be streamed. */
+  readonly streamed: boolean
+  /** Sent after the end update: the exit of a process that ended before its call did. */
+  readonly exit?: SessionUpdate
 }
 
 type MessageUpdate = Extract<JsonAgentSessionEvent, { type: 'message_update' }>['assistantMessageEvent']
@@ -231,9 +238,10 @@ export class TurnHandler implements TurnEventSink {
       case 'tool_execution_end': {
         const cached = this.announcedToolCalls.get(event.toolCallId)
         // Keyed on the attach, not the end's details: a thrown tool error ends with none.
-        const logStreamed =
-          this.logBackedCalls.has(event.toolCallId) &&
-          this.terminals?.finish(event.toolCallId, shellLog(event.result)?.background === true) === true
+        // A backgrounded call is finished even unattached, so its exit is still awaited.
+        const backgrounded = shellLog(event.result)?.background === true
+        const finished =
+          this.logBackedCalls.has(event.toolCallId) || backgrounded ? this.terminals?.finish(event.toolCallId, backgrounded) : undefined
         this.emitUpdate(
           toolCallEnded({
             toolCallId: event.toolCallId,
@@ -242,9 +250,10 @@ export class TurnHandler implements TurnEventSink {
             isError: event.isError,
             args: cached?.args,
             sessionReferences: this.sessionReferences,
-            logStreamed,
+            logStreamed: finished?.streamed === true,
           }),
         )
+        if (finished?.exit !== undefined) this.emitUpdate(finished.exit)
         this.announcedToolCalls.delete(event.toolCallId)
         this.shellOutput.delete(event.toolCallId)
         this.logBackedCalls.delete(event.toolCallId)

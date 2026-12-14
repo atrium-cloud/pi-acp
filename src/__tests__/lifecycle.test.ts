@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
   AGENT_NAME,
+  BASH_EXIT_CUSTOM_TYPE,
   bashLogDir,
   BUILTIN_COMMANDS,
   CURSOR_ID_PREFIX,
@@ -19,6 +20,7 @@ import {
   PROTOCOL_VERSION,
   SESSION_LIST_PAGE_SIZE,
   SESSION_TITLE_MAX_CHARS,
+  TERMINAL_LOG_POLL_MS,
 } from '../constants.js'
 import { type ClientSink, v1ClientSink } from '../server/clientSink.js'
 import { PiAcpServer } from '../server/PiAcpServer.js'
@@ -406,6 +408,117 @@ describe('session/load', () => {
     expect((notify.mock.calls[1] as unknown[] | undefined)?.[1]).toEqual({
       sessionId: SESSION_ID,
       update: { sessionUpdate: 'tool_call_update', toolCallId: 'sh', _meta: { terminal_output: { terminal_id: 'sh', data: 'built\n' } } },
+    })
+    // No backgrounded call and no cursors, so the session tree is never read.
+    expect(fake.calls.some((call) => call['type'] === 'get_entries')).toBe(false)
+  })
+
+  it('replays a backgrounded shell call with the exit its entry stored', async () => {
+    const logPath = join(root, 'sh-1.log')
+    writeFileSync(logPath, 'listening\n')
+    const details = { logPath, processId: 'sh-1', background: true }
+    const messages = [
+      { role: 'assistant', content: [{ type: 'toolCall', id: 'sh', name: 'bash', arguments: { command: 'serve' } }], timestamp: 1 },
+      { role: 'toolResult', toolCallId: 'sh', toolName: 'bash', content: [{ type: 'text', text: 'Running in the background as sh-1' }], details, isError: false, timestamp: 2 },
+    ]
+    const exit = { processId: 'sh-1', toolCallId: 'sh', exitCode: 0, killed: false, durationMs: 1_000, logLines: 1, logCapped: false }
+    const entries = [{ type: 'custom', customType: BASH_EXIT_CUSTOM_TYPE, data: exit, id: 'exit', parentId: null, timestamp: HEADER_TIME }]
+    const { server, sink, notify } = makeServer(makeSpec({ messages, entries }))
+    await startSession(server, sink)
+    await flushAnnouncements()
+    notify.mockClear()
+
+    await server.loadSession({ params: { sessionId: SESSION_ID, cwd: CWD, mcpServers: [] }, sink })
+
+    expect((notify.mock.calls.at(-1) as unknown[] | undefined)?.[1]).toEqual({
+      sessionId: SESSION_ID,
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'sh', _meta: { terminal_exit: { terminal_id: 'sh', exit_code: 0, signal: null } } },
+    })
+  })
+
+  describe('of a live session with a running background terminal', () => {
+    const CALL = { toolCallId: 'sh', toolName: 'bash', args: { command: 'serve' } }
+    const EURO = Buffer.from('€')
+
+    /** Prompts a turn whose shell call moves to the background with `one\n` in its log. */
+    async function liveBackgroundSession() {
+      const logPath = join(root, 'sh-1.log')
+      writeFileSync(logPath, 'one\n')
+      const details = { logPath, processId: 'sh-1' }
+      const result = { content: [{ type: 'text', text: 'Running in the background as sh-1' }], details: { ...details, background: true } }
+      const messages = [
+        { role: 'assistant', content: [{ type: 'toolCall', id: CALL.toolCallId, name: CALL.toolName, arguments: CALL.args }], timestamp: 1 },
+        { role: 'toolResult', toolCallId: CALL.toolCallId, toolName: CALL.toolName, ...result, isError: false, timestamp: 2 },
+      ]
+      const onPrompt: FakePiSpec['onPrompt'] = (emit) => {
+        emit({ type: 'agent_start' } as never)
+        emit({ type: 'tool_execution_start', ...CALL } as never)
+        emit({ type: 'tool_execution_update', ...CALL, partialResult: { content: [], details } } as never)
+        emit({ type: 'tool_execution_end', ...CALL, result, isError: false } as never)
+        emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop' } } as never)
+        emit({ type: 'agent_settled', aborted: false } as never)
+      }
+      const live = makeServer(makeSpec({ messages, onPrompt }))
+      await startSession(live.server, live.sink)
+      await live.server.prompt({ params: { sessionId: SESSION_ID, prompt: HELLO_PROMPT }, signal: new AbortController().signal, sink: live.sink })
+      const load = () => live.server.loadSession({ params: { sessionId: SESSION_ID, cwd: CWD, mcpServers: [] }, sink: live.sink })
+      return { ...live, logPath, result, load }
+    }
+
+    const terminalUpdates = (notify: ReturnType<typeof vi.fn>) =>
+      (notify.mock.calls as unknown[][])
+        .map((call) => (call[1] as { update: { sessionUpdate: string; toolCallId?: string; _meta?: Record<string, { data?: string }> } }).update)
+        .filter((update) => update.toolCallId === CALL.toolCallId)
+
+    /** The terminal as the client holds it: a snapshot replaces, a delta appends. */
+    function clientTerminal(notify: ReturnType<typeof vi.fn>): string {
+      let text = ''
+      for (const update of terminalUpdates(notify)) {
+        const snapshot = update._meta?.['terminal_output']?.data
+        if (snapshot !== undefined) text = snapshot
+        text += update._meta?.['terminal_output_delta']?.data ?? ''
+      }
+      return text
+    }
+
+    it('rebuilds the terminal exactly from the replay and the deltas after it', async () => {
+      const { notify, logPath, load } = await liveBackgroundSession()
+      // The tailer sends `two\n` and keeps back the first byte of a split character.
+      appendFileSync(logPath, Buffer.concat([Buffer.from('two\n'), EURO.subarray(0, 1)]))
+      await vi.waitFor(() => expect(clientTerminal(notify)).toBe('one\ntwo\n'))
+      appendFileSync(logPath, Buffer.concat([EURO.subarray(1), Buffer.from('three\n')]))
+
+      await load()
+      appendFileSync(logPath, 'four\n')
+
+      await vi.waitFor(() => expect(clientTerminal(notify)).toBe(readFileSync(logPath, 'utf8')))
+      expect(clientTerminal(notify)).toBe('one\ntwo\n€three\nfour\n')
+    })
+
+    it('sends the output and exit that land during the replay after its frames, the exit once', async () => {
+      const { fake, notify, logPath, result, load } = await liveBackgroundSession()
+      notify.mockClear()
+      const exit = { processId: 'sh-1', toolCallId: CALL.toolCallId, exitCode: 0, killed: false, durationMs: 1_000, logLines: 2, logCapped: false }
+      let first = true
+      notify.mockImplementation(async () => {
+        if (!first) return
+        first = false
+        appendFileSync(logPath, 'two\n')
+        // Long enough for the tailer's poll to come round while the replay is out.
+        await new Promise((resolve) => setTimeout(resolve, TERMINAL_LOG_POLL_MS * 2))
+        fake.emit({ type: 'entry_appended', entry: { type: 'custom', customType: BASH_EXIT_CUSTOM_TYPE, data: exit, id: 'exit', parentId: null, timestamp: HEADER_TIME } } as never)
+      })
+
+      await load()
+
+      const meta = (key: string, value: unknown) => ({ sessionUpdate: 'tool_call_update', toolCallId: CALL.toolCallId, _meta: { [key]: value } })
+      expect(terminalUpdates(notify)).toEqual([
+        expect.objectContaining({ sessionUpdate: 'tool_call' }),
+        meta('terminal_output', { terminal_id: CALL.toolCallId, data: 'one\n' }),
+        { sessionUpdate: 'tool_call_update', toolCallId: CALL.toolCallId, status: 'completed', rawOutput: result, _meta: { acpStack: { backgrounded: true } } },
+        meta('terminal_output_delta', { terminal_id: CALL.toolCallId, data: 'two\n' }),
+        meta('terminal_exit', { terminal_id: CALL.toolCallId, exit_code: 0, signal: null }),
+      ])
     })
   })
 

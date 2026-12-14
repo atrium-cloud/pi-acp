@@ -51,6 +51,12 @@ export interface ShellLog {
   readonly background: boolean
 }
 
+/** What the adapter reads from a background process's exit entry. */
+export interface BashExit {
+  readonly toolCallId: string
+  readonly exitCode: number | null
+}
+
 /** The result of folding one shell partial into the streamed output so far. */
 export interface ShellProgress {
   readonly update: SessionUpdate | undefined
@@ -116,7 +122,7 @@ export function shellProgress(toolCallId: string, partialResult: unknown, previo
  * content at all, so the terminal item from its `tool_call` persists; its exit,
  * and its full output snapshot unless its log streamed the output, ride `_meta`. */
 export function toolCallEnded(end: ToolEnd): SessionUpdate {
-  if (isShellTool(end.toolName)) return end.logStreamed === true ? shellLogEnded(end) : shellEnded(end)
+  if (isShellTool(end.toolName)) return shellEnded(end)
   const ended =
     end.toolName === TOOL_NAME_EDIT && !end.isError
       ? (editDiffContent(end.args) ?? resultContent(end.result))
@@ -143,6 +149,11 @@ export function terminalSnapshot(toolCallId: string, data: string): SessionUpdat
   return { sessionUpdate: 'tool_call_update', toolCallId, _meta: { terminal_output: { terminal_id: toolCallId, data } } }
 }
 
+/** A background process's exit on its terminal; a null code is a kill or an unknown exit. */
+export function terminalExited(toolCallId: string, exitCode: number | null): SessionUpdate {
+  return { sessionUpdate: 'tool_call_update', toolCallId, _meta: { terminal_exit: { terminal_id: toolCallId, exit_code: exitCode, signal: null } } }
+}
+
 /** The log a shell result or partial names in its `details`, if any. */
 export function shellLog(resultOrPartial: unknown): ShellLog | undefined {
   const details = fieldOf(resultOrPartial, 'details')
@@ -150,6 +161,15 @@ export function shellLog(resultOrPartial: unknown): ShellLog | undefined {
   const processId = stringField(details, 'processId')
   if (logPath === undefined || processId === undefined) return undefined
   return { logPath, processId, background: fieldOf(details, 'background') === true }
+}
+
+/** The `data` of an exit entry, or undefined when it is malformed. */
+export function readBashExit(data: unknown): BashExit | undefined {
+  const toolCallId = stringField(data, 'toolCallId')
+  const exitCode = fieldOf(data, 'exitCode')
+  if (toolCallId === undefined) return undefined
+  if (exitCode === null || (typeof exitCode === 'number' && Number.isInteger(exitCode))) return { toolCallId, exitCode }
+  return undefined
 }
 
 /** `cost` is the session's running total; `turnCost`, when given, is the turn's
@@ -221,31 +241,19 @@ export function toolTitle(toolName: string, args: unknown): string {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
+/** A backgrounded call ends `completed` with no exit, since its process is still
+ * running. Its output is the snapshot of Pi's result text unless its log streamed it. */
 function shellEnded(end: ToolEnd): SessionUpdate {
-  const { data, exitCode } = shellOutcome(resultText(end.result) ?? '', end.isError)
-  return {
-    sessionUpdate: 'tool_call_update',
-    toolCallId: end.toolCallId,
-    status: end.isError ? 'failed' : 'completed',
-    rawOutput: end.result,
-    _meta: {
-      terminal_output: { terminal_id: end.toolCallId, data },
-      terminal_exit: { terminal_id: end.toolCallId, exit_code: exitCode, signal: null },
-    },
-  }
-}
-
-/** A backgrounded call ends `completed` with no exit: its process is still running. */
-function shellLogEnded(end: ToolEnd): SessionUpdate {
   const base = { sessionUpdate: 'tool_call_update', toolCallId: end.toolCallId, rawOutput: end.result } as const
+  const { data, exitCode } = shellOutcome(resultText(end.result) ?? '', end.isError)
+  const output = end.logStreamed === true ? {} : { terminal_output: { terminal_id: end.toolCallId, data } }
   if (shellLog(end.result)?.background === true) {
-    return { ...base, status: 'completed', _meta: { [META_KEY_ACP_STACK_NAMESPACE]: { [META_KEY_BACKGROUNDED]: true } } }
+    return { ...base, status: 'completed', _meta: { ...output, [META_KEY_ACP_STACK_NAMESPACE]: { [META_KEY_BACKGROUNDED]: true } } }
   }
-  const { exitCode } = shellOutcome(resultText(end.result) ?? '', end.isError)
   return {
     ...base,
     status: end.isError ? 'failed' : 'completed',
-    _meta: { terminal_exit: { terminal_id: end.toolCallId, exit_code: exitCode, signal: null } },
+    _meta: { ...output, terminal_exit: { terminal_id: end.toolCallId, exit_code: exitCode, signal: null } },
   }
 }
 

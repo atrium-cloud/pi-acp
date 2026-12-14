@@ -8,6 +8,7 @@ import {
   readableThinking,
   shellLog,
   terminalChunk,
+  terminalExited,
   terminalSnapshot,
   type ToolEnd,
   toolCallEnded,
@@ -43,6 +44,8 @@ export interface OwnedSubagent {
   readonly messages: readonly ReplayMessage[]
   /** The tool calls its live turn runs, whose ends it still reports. */
   readonly runningToolCallIds: ReadonlySet<string>
+  /** Its own logs, stored exits and running background terminals. */
+  readonly shell: ReplayShell
 }
 
 /** What a main session's replay adds for a client that takes subagent sessions. */
@@ -53,6 +56,8 @@ export interface SubagentReplay {
   readonly mintMessageId: () => string
   /** Whether a subagent's chunks carry a `messageId`, as its live ones do. */
   readonly chunkMessageIds: boolean
+  /** Lets the live subagents' terminal output and exits go once the replay is out. */
+  readonly release: () => void
 }
 
 /** Where a replay departs from the plain one. */
@@ -64,10 +69,19 @@ interface ReplayHooks {
   readonly customMessage?: (message: CustomMessage) => void
 }
 
-/** How a replay reads the output logs shell results name. */
+/** How a replay reads the output logs shell results name, and ends backgrounded calls. */
 export interface ReplayShell {
   /** The log's text in chunks, or undefined when it cannot be read. */
   readLog(path: string): string[] | undefined
+  /** The stored exit code of each background process that ended, by tool call id. */
+  readonly exits: ReadonlyMap<string, number | null>
+  /** Background terminals still running, whose live tailer reports the exit. */
+  readonly running: ReadonlySet<string>
+}
+
+/** Whether the history holds a backgrounded shell result, whose exit only an entry records. */
+export function holdsBackgroundedShellResult(messages: readonly ReplayMessage[]): boolean {
+  return messages.some((message) => message.role === 'toolResult' && isShellTool(message.toolName) && shellLog(message)?.background === true)
 }
 
 /** Replays a stored transcript as the `session/update`s a live turn would have
@@ -111,7 +125,7 @@ export function replayFrames(
       if (subagentId !== undefined && owned !== undefined) {
         announced.add(subagentId)
         const running = runningToolCallIds === undefined ? new Set<string>() : owned.runningToolCallIds
-        frames.push(...subagentFrames(subagentId, owned, end, cwd, subagents, running, shell))
+        frames.push(...subagentFrames(subagentId, owned, end, cwd, subagents, running))
       }
       frames.push({ sessionId: mainId, update: toolCallEnded({ ...end, sessionReferences: (sessionId) => announced.has(sessionId) }) })
     },
@@ -224,6 +238,10 @@ function replayInto(
         }
         if (hooks.toolEnded === undefined) emit(toolCallEnded(end))
         else hooks.toolEnded(end)
+        if (isShellTool(message.toolName) && shellLog(result)?.background === true) {
+          const exit = backgroundExit(message.toolCallId, shell)
+          if (exit !== undefined) emit(exit)
+        }
         toolCallArgs.delete(message.toolCallId)
         break
       }
@@ -256,7 +274,6 @@ function subagentFrames(
   cwd: string,
   context: SubagentReplay,
   runningToolCallIds: ReadonlySet<string>,
-  shell: ReplayShell | undefined,
 ): ReplayFrame[] {
   const mainId = context.sessionId
   const title = owned.title ?? stringField(start.result, 'details', 'title')
@@ -282,13 +299,21 @@ function subagentFrames(
       const update: SessionUpdate = { sessionUpdate: 'session_message', messageId, ...participants, ...(linked === undefined ? {} : { senderMessageId: linked.outgoing }), content: blocks }
       frames.push({ sessionId: subagentId, update })
     },
-  }, shell)
+  }, owned.shell)
   return frames
 }
 
 function readShellLog(result: unknown, shell: ReplayShell | undefined): string[] | undefined {
   const log = shellLog(result)
   return log === undefined ? undefined : shell?.readLog(log.logPath)
+}
+
+/** The stored exit, none while the process still runs, else an unknown one,
+ * since a background process never outlives its Pi. */
+function backgroundExit(toolCallId: string, shell: ReplayShell | undefined): SessionUpdate | undefined {
+  const exitCode = shell?.exits.get(toolCallId)
+  if (exitCode !== undefined) return terminalExited(toolCallId, exitCode)
+  return shell?.running.has(toolCallId) === true ? undefined : terminalExited(toolCallId, null)
 }
 
 function agentChunk(

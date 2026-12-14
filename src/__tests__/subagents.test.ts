@@ -6,6 +6,7 @@ import * as acp from '@agentclientprotocol/sdk/unstable'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
+  BASH_EXIT_CUSTOM_TYPE,
   CONFIG_ID_THOUGHT_LEVEL,
   ENV_SUBAGENT_LIMIT,
   ENV_SUBAGENTS,
@@ -1300,6 +1301,46 @@ describe('stored subagents', () => {
     expect(fixture.transcript().slice(replayed.length)).toEqual([
       frame(TEST_SESSION_ID, expect.objectContaining({ sessionUpdate: 'available_commands_update' })),
       frame(TEST_SESSION_ID, { sessionUpdate: 'subagent_update', sessionId: 'sub-1', title: TITLE, state: { state: 'idle', stopReason: 'end_turn' }, capabilities: { cancel: null } }),
+    ])
+  })
+
+  it("are replayed with a background terminal still running on the subagent's own terms, its exit following live", async () => {
+    const agentDir = tempAgentDir()
+    const logPath = join(agentDir, 'sh-1.log')
+    writeFileSync(logPath, 'listening\n')
+    const call = { toolCallId: 'tc-serve', toolName: 'bash', args: { command: 'serve' } }
+    const details = { logPath, processId: 'sh-1' }
+    const result = { content: [{ type: 'text', text: 'Running in the background as sh-1' }], details: { ...details, background: true } }
+    const sessionFile = writeSessionFile(subagentDirOf(agentDir), 'sub-1', [
+      SUBAGENT_ENTRIES[0],
+      { type: 'message', id: 'e2', parentId: 'e1', timestamp: ENTRY_TIME, message: { role: 'assistant', content: [{ type: 'toolCall', id: call.toolCallId, name: call.toolName, arguments: call.args }], stopReason: 'toolUse', timestamp: 2 } },
+      { type: 'message', id: 'e3', parentId: 'e2', timestamp: ENTRY_TIME, message: { role: 'toolResult', toolCallId: call.toolCallId, toolName: call.toolName, ...result, isError: false, timestamp: 3 } },
+    ])
+    const { fixture, main, subagents } = await startScenario({ exposed: true, agentDir, mainSpec: { messages: mainHistory('sub-1') }, subagentSpec: { state: { sessionId: 'sub-1', thinkingLevel: TEST_THINKING_LEVEL, sessionFile } } })
+    announceStarts(main, ['tc-1'])
+    await start(main, 'tc-1')
+    const subagent = await promptSent(subagents[0])
+    subagent.emit({ type: 'agent_start' } as never)
+    subagent.emit({ type: 'tool_execution_start', ...call } as never)
+    subagent.emit({ type: 'tool_execution_update', ...call, partialResult: { content: [], details } } as never)
+    subagent.emit({ type: 'tool_execution_end', ...call, result, isError: false } as never)
+    runTurn(subagent, FINAL_TEXT)
+    await finished(subagent)
+    await fixture.flushAnnouncements()
+    fixture.clearTranscript()
+
+    await load(fixture)
+    const terminalFrames = () => updatesOf(fixture).filter(({ update }) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === call.toolCallId)
+    expect(terminalFrames()).toEqual([
+      { sessionId: 'sub-1', update: { sessionUpdate: 'tool_call_update', toolCallId: call.toolCallId, _meta: { terminal_output: { terminal_id: call.toolCallId, data: 'listening\n' } } } },
+      { sessionId: 'sub-1', update: expect.objectContaining({ status: 'completed', _meta: { acpStack: { backgrounded: true } } }) },
+    ])
+
+    const exit = { processId: 'sh-1', toolCallId: call.toolCallId, exitCode: 0, killed: false, durationMs: 1_000, logLines: 1, logCapped: false }
+    subagent.emit({ type: 'entry_appended', entry: { type: 'custom', customType: BASH_EXIT_CUSTOM_TYPE, data: exit, id: 'e4', parentId: 'e3', timestamp: ENTRY_TIME } } as never)
+    await fixture.flushAnnouncements()
+    expect(terminalFrames().slice(2)).toEqual([
+      { sessionId: 'sub-1', update: { sessionUpdate: 'tool_call_update', toolCallId: call.toolCallId, _meta: { terminal_exit: { terminal_id: call.toolCallId, exit_code: 0, signal: null } } } },
     ])
   })
 

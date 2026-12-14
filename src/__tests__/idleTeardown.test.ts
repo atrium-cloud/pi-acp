@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -8,6 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, type Mock, type MockInstan
 
 import {
   AGENT_NAME,
+  AGENT_START_GRACE_MS,
+  BASH_EXIT_CUSTOM_TYPE,
   BUILTIN_COMMANDS,
   CONFIG_ID_MODEL,
   CONFIG_ID_THOUGHT_LEVEL,
@@ -74,6 +76,40 @@ const settledTurn = (emit: Emit): void => {
 }
 
 const startOnly = (emit: Emit): void => emit({ type: 'agent_start' } as never)
+
+const EXIT_RUN_LATENCY_MS = 50
+const BASH_CALL ={ toolCallId: 'tc-bash', toolName: 'bash', args: { command: 'npm run dev' } }
+
+const BACKGROUNDED_TEXT = 'Running in the background as sh-1'
+
+/** A turn whose shell call moves to the background, still running as the turn ends,
+ * or, with `exitFirst`, exiting while Pi is still finalizing the call. */
+const backgroundTurn = (logPath: string, exitFirst = false) => (emit: Emit): void => {
+  const details = { logPath, processId: 'sh-1' }
+  const result = { content: [{ type: 'text', text: BACKGROUNDED_TEXT }], details: { ...details, background: true } }
+  emit({ type: 'agent_start' } as never)
+  emit({ type: 'tool_execution_start', ...BASH_CALL } as never)
+  emit({ type: 'tool_execution_update', ...BASH_CALL, partialResult: { content: [], details } } as never)
+  if (exitFirst) {
+    appendFileSync(logPath, 'done\n')
+    emit(BASH_EXIT)
+  }
+  emit({ type: 'tool_execution_end', ...BASH_CALL, result, isError: false } as never)
+  emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop' } } as never)
+  emit({ type: 'agent_settled', aborted: false } as never)
+}
+
+const BASH_EXIT = {
+  type: 'entry_appended',
+  entry: {
+    type: 'custom',
+    customType: BASH_EXIT_CUSTOM_TYPE,
+    data: { processId: 'sh-1', toolCallId: BASH_CALL.toolCallId, exitCode: 0, killed: false, durationMs: 1_000, logLines: 0, logCapped: false },
+    id: 'entry-exit',
+    parentId: null,
+    timestamp: '2026-01-01T00:00:02.000Z',
+  },
+} as never
 
 function finishTurn(fake: FakePiClient): void {
   fake.emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop' } } as never)
@@ -326,6 +362,43 @@ describe('idle teardown', () => {
     await vi.advanceTimersByTimeAsync(IDLE_MS - 1)
     expect(spawner.fake(0).wasStopped()).toBe(false)
     await vi.advanceTimersByTimeAsync(1)
+    expect(spawner.fake(0).wasStopped()).toBe(true)
+  })
+
+  it('waits for the last background terminal to exit, and counts from the agent-start grace after it', async () => {
+    const logPath = join(tempDir, 'sh-1.log')
+    writeFileSync(logPath, '')
+    const spawner = makeSpawner([{ spec: { onPrompt: backgroundTurn(logPath) } }])
+    const connection = await connect(spawner)
+
+    await prompt(connection)
+    await vi.advanceTimersByTimeAsync(IDLE_MS * 2)
+    expect(spawner.fake(0).wasStopped()).toBe(false)
+
+    spawner.fake(0).emit(BASH_EXIT)
+    await vi.advanceTimersByTimeAsync(AGENT_START_GRACE_MS + IDLE_MS - 1)
+    expect(spawner.fake(0).wasStopped()).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(spawner.fake(0).wasStopped()).toBe(true)
+  })
+
+  it('ends a backgrounded call whose exit entry came before its end right after the end, and arms', async () => {
+    const logPath = join(tempDir, 'sh-1.log')
+    writeFileSync(logPath, '')
+    const notifier = makeNotifier()
+    const spawner = makeSpawner([{ spec: { onPrompt: backgroundTurn(logPath, true) } }])
+    const connection = await connect(spawner, notifier)
+
+    await prompt(connection)
+
+    const result = { content: [{ type: 'text', text: BACKGROUNDED_TEXT }], details: { logPath, processId: 'sh-1', background: true } }
+    const terminalId = BASH_CALL.toolCallId
+    expect(updates(notifier, 'tool_call_update')).toEqual([
+      { sessionUpdate: 'tool_call_update', toolCallId: terminalId, _meta: { terminal_output_delta: { terminal_id: terminalId, data: 'done\n' } } },
+      { sessionUpdate: 'tool_call_update', toolCallId: terminalId, status: 'completed', rawOutput: result, _meta: { acpStack: { backgrounded: true } } },
+      { sessionUpdate: 'tool_call_update', toolCallId: terminalId, _meta: { terminal_exit: { terminal_id: terminalId, exit_code: 0, signal: null } } },
+    ])
+    await idleOut()
     expect(spawner.fake(0).wasStopped()).toBe(true)
   })
 
@@ -1010,5 +1083,46 @@ describe('idle teardown through the server', () => {
 
     await promptOver(scenario, created.sessionId)
     expect(spawner.fake(1).spawns).toStrictEqual([{ cwd: CWD, args: [PI_SESSION_ID_ARG, SESSION_ID], env: LAUNCH_ENV_SPAWN }])
+  })
+
+  it('keeps a session with a running background terminal on its Pi until the exit, then relaunches it on the new launch env', async () => {
+    const logPath = join(tempDir, 'sh-1.log')
+    writeFileSync(logPath, '')
+    const spawner = makeSpawner([{ spec: { onPrompt: backgroundTurn(logPath) } }, {}])
+    const scenario = await open(spawner, {})
+    const created = await newSession(scenario)
+    await promptOver(scenario, created.sessionId)
+
+    await expect(scenario.client.request(LAUNCH_ENV_METHOD, LAUNCH_ENV)).resolves.toStrictEqual({})
+    expect(spawner.stops(0)).toBe(0)
+    spawner.fake(0).emit(BASH_EXIT)
+    await vi.advanceTimersByTimeAsync(AGENT_START_GRACE_MS - 1)
+    expect(spawner.stops(0)).toBe(0)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(spawner.stops(0)).toBe(1)
+
+    await promptOver(scenario, created.sessionId)
+    expect(spawner.fake(1).spawns).toStrictEqual([{ cwd: CWD, args: [PI_SESSION_ID_ARG, SESSION_ID], env: LAUNCH_ENV_SPAWN }])
+  })
+
+  it('lets the run a background exit starts finish on its Pi before a stale relaunch', async () => {
+    const logPath = join(tempDir, 'sh-1.log')
+    writeFileSync(logPath, '')
+    const spawner = makeSpawner([{ spec: { onPrompt: backgroundTurn(logPath) } }, {}])
+    const scenario = await open(spawner, {})
+    const created = await newSession(scenario)
+    await promptOver(scenario, created.sessionId)
+    await scenario.client.request(LAUNCH_ENV_METHOD, LAUNCH_ENV)
+
+    spawner.fake(0).emit(BASH_EXIT)
+    // Pi starts the exit message's run a moment after the entry.
+    await vi.advanceTimersByTimeAsync(EXIT_RUN_LATENCY_MS)
+    spawner.fake(0).emit({ type: 'agent_start' } as never)
+    await vi.advanceTimersByTimeAsync(AGENT_START_GRACE_MS)
+    expect(spawner.stops(0)).toBe(0)
+
+    finishTurn(spawner.fake(0))
+    await flush()
+    expect(spawner.stops(0)).toBe(1)
   })
 })
