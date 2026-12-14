@@ -1924,6 +1924,81 @@ describe('ACP v2 agent', () => {
         { sessionUpdate: 'state_update', state: 'idle', stopReason: 'error', error: { code: -32_603, message: 'provider overloaded' } },
       ])
     })
+
+    it('leaves its tool calls and permission requests to it when a failed run before it is still finishing', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      fixture = await createAcpV2TestFixture({ entries: [USER_ENTRY], onPrompt: startTurn })
+      fixture.answerRequests(() => ({ outcome: { outcome: 'selected', optionId: 'allow_once' } }))
+      const sessionId = await fixture.newSession()
+      const start = fixture.frames.length
+      const { emit } = fixture.fake
+
+      await fixture.request(METHOD.prompt, { sessionId, prompt: PROMPT })
+      // Pi starts the next run before the failed one's end is reported.
+      emit(assistantEnd('error', 'provider overloaded'))
+      emit(settled(false))
+      selfStart(emit)
+      emit(toolStart('tc1', 'read', { path: '/a.txt' }))
+      await expect(fixture.fake.requestUi(sentinelSelect('tc1', 'read'))).resolves.toMatchObject({ value: 'allow_once' })
+      finishRead(emit)
+      end(emit)
+      await vi.waitFor(() => expect(fixture?.frames.filter(isState('idle'))).toHaveLength(2))
+
+      expect(fixture.kinds(start).filter((kind) => !kind.startsWith('response:'))).toEqual([
+        'update:user_message',
+        'update:state_update:running',
+        'update:state_update:idle',
+        'update:state_update:running',
+        'update:tool_call_update',
+        'update:state_update:requires_action',
+        'request:session/request_permission',
+        'update:state_update:running',
+        'update:tool_call_update',
+        'update:usage_update',
+        'update:state_update:idle',
+      ])
+      const statuses = updatesOf(transcript(fixture, start)).flatMap((update) => {
+        const { toolCallId, status } = update as { toolCallId?: string; status?: string }
+        return toolCallId === 'tc1' ? [status] : []
+      })
+      expect(statuses).toEqual(['in_progress', 'completed'])
+    })
+
+    it("leaves the tool calls of a run an extension command started ahead of the prompt's handled ack to that run", async () => {
+      fixture = await createAcpV2TestFixture({
+        promptDisposition: 'handled',
+        onPrompt: (emit) => {
+          selfStart(emit)
+          emit(toolStart('tc1', 'read', { path: '/a.txt' }))
+        },
+      })
+      const sessionId = await fixture.newSession()
+      const start = fixture.frames.length
+      const { emit } = fixture.fake
+
+      await fixture.request(METHOD.prompt, { sessionId, prompt: [{ type: 'text', text: '/review' }] })
+      await fixture.waitForFrame(isState('idle'))
+      finishRead(emit)
+      end(emit)
+      await vi.waitFor(() => expect(fixture?.frames.filter(isState('idle'))).toHaveLength(2))
+
+      expect(fixture.kinds(start).filter((kind) => !kind.startsWith('response:'))).toEqual([
+        'update:user_message',
+        'update:state_update:running',
+        'update:tool_call_update',
+        'update:state_update:idle',
+        'update:state_update:running',
+        'update:tool_call_update',
+        'update:usage_update',
+        'update:state_update:idle',
+      ])
+      const statuses = updatesOf(transcript(fixture, start)).flatMap((update) => {
+        const { toolCallId, status } = update as { toolCallId?: string; status?: string }
+        return toolCallId === 'tc1' ? [status] : []
+      })
+      expect(statuses).toEqual(['in_progress', 'completed'])
+      expect(updateOf(fixture.frames.at(-1) ?? {})).toMatchObject({ state: 'idle', stopReason: 'end_turn' })
+    })
   })
 
   describe('subagents', () => {

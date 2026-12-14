@@ -622,13 +622,18 @@ export class PiAcpV2Agent {
       // A prompt response is written a few promise hops after its insertion
       // answers it; one macrotask puts it on the wire ahead of these frames.
       await new Promise<void>((resolve) => setImmediate(resolve))
+      // Once a run Pi started holds the session, the open tool calls and permission
+      // requests are that run's, and its own end finishes them.
+      const ownsOpenWork = session.run === run
       if ('error' in ending) {
         // A failed turn can leave a permission request open at the client.
-        sink.cancelPermissions(sessionId)
-        await sink.finishToolCalls(sessionId, 'failed')
+        if (ownsOpenWork) {
+          sink.cancelPermissions(sessionId)
+          await sink.finishToolCalls(sessionId, 'failed')
+        }
         await sink.sendState(sessionId, idleOnError(ending.error))
       } else {
-        await sink.finishToolCalls(sessionId, 'cancelled')
+        if (ownsOpenWork) await sink.finishToolCalls(sessionId, 'cancelled')
         await sink.sendState(sessionId, idleOn(ending.outcome))
       }
     } catch (error) {
