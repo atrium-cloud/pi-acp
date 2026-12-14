@@ -11,6 +11,8 @@ import {
   ENV_RPC_TIMEOUT_MS,
   ENV_SUBAGENT_LIMIT,
   ENV_SUBAGENTS,
+  ENV_TERMINAL_REPLAY,
+  ENV_TERMINAL_REPLAY_LINES,
   ENV_WARM_SPARE_MAX_AGE_MS,
   resolveBashAutoBackgroundSeconds,
   resolveHiddenCommands,
@@ -19,7 +21,9 @@ import {
   resolveStartupTiming,
   resolveSubagentLimit,
   resolveSubagents,
+  resolveTerminalReplay,
   resolveWarmSpareMaxAgeMs,
+  TERMINAL_REPLAY_LINES_DEFAULT,
 } from '../constants.js'
 
 describe('resolveRpcTimeoutMs', () => {
@@ -107,6 +111,20 @@ describe('resolveBashAutoBackgroundSeconds', () => {
     expect(() => resolveBashAutoBackgroundSeconds({ [ENV_BASH_AUTO_BACKGROUND_SECONDS]: '-1' })).toThrow(/whole number/)
     expect(() => resolveBashAutoBackgroundSeconds({ [ENV_BASH_AUTO_BACKGROUND_SECONDS]: 'never' })).toThrow(/whole number/)
     expect(() => resolveBashAutoBackgroundSeconds({ [ENV_BASH_AUTO_BACKGROUND_SECONDS]: '2147484' })).toThrow(/exceeds the maximum/)
+  })
+})
+
+describe('resolveTerminalReplay', () => {
+  it('replays the default tail when unset, and takes either mode with whole lines', () => {
+    expect(resolveTerminalReplay({})).toEqual({ mode: 'tail', lines: TERMINAL_REPLAY_LINES_DEFAULT })
+    expect(resolveTerminalReplay({ [ENV_TERMINAL_REPLAY]: ' tail ', [ENV_TERMINAL_REPLAY_LINES]: '50' })).toEqual({ mode: 'tail', lines: 50 })
+    expect(resolveTerminalReplay({ [ENV_TERMINAL_REPLAY]: 'full' })).toEqual({ mode: 'full' })
+  })
+
+  it('rejects an unknown mode, and zero or a fraction of lines in either mode, naming the setting', () => {
+    expect(() => resolveTerminalReplay({ [ENV_TERMINAL_REPLAY]: 'head' })).toThrow(`${ENV_TERMINAL_REPLAY}="head" must be one of tail, full`)
+    expect(() => resolveTerminalReplay({ [ENV_TERMINAL_REPLAY_LINES]: '0' })).toThrow(ENV_TERMINAL_REPLAY_LINES)
+    expect(() => resolveTerminalReplay({ [ENV_TERMINAL_REPLAY]: 'full', [ENV_TERMINAL_REPLAY_LINES]: '1.5' })).toThrow(/whole number/)
   })
 })
 

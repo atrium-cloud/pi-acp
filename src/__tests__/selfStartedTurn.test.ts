@@ -1,3 +1,7 @@
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
 import * as acp from '@agentclientprotocol/sdk/unstable'
 import type { AgentContext } from '@agentclientprotocol/sdk/unstable'
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest'
@@ -137,6 +141,29 @@ describe('a turn Pi starts with no prompt', () => {
       notification(USAGE_UPDATE),
     ])
     expect(commandTypes(scenario)).not.toContain('set_session_name')
+  })
+
+  it('streams a shell call from its output log as a prompted turn does', async () => {
+    const logDir = mkdtempSync(join(tmpdir(), 'pi-acp-self-started-logs-'))
+    const logPath = join(logDir, 'sh-1.log')
+    writeFileSync(logPath, '')
+    const scenario = await startSession()
+    const emit = scenario.fake.emit
+    const bash = { toolCallId: 'tc-bash', toolName: 'bash', args: { command: 'make' } }
+    const details = { logPath, processId: 'sh-1' }
+    emitSelfStart(emit)
+    emit({ type: 'tool_execution_start', ...bash } as never)
+    emit({ type: 'tool_execution_update', ...bash, partialResult: { content: [], details } } as never)
+    appendFileSync(logPath, 'built\n')
+    emit({ type: 'tool_execution_end', ...bash, result: { content: [{ type: 'text', text: 'built\n' }], details }, isError: false } as never)
+    emitSettle(emit)
+
+    await vi.waitFor(() => expect(updates(scenario).at(-1)).toEqual(USAGE_UPDATE))
+    expect(updates(scenario).slice(2, 4)).toEqual([
+      { sessionUpdate: 'tool_call_update', toolCallId: 'tc-bash', _meta: { terminal_output_delta: { terminal_id: 'tc-bash', data: 'built\n' } } },
+      expect.objectContaining({ status: 'completed', _meta: { terminal_exit: { terminal_id: 'tc-bash', exit_code: 0, signal: null } } }),
+    ])
+    rmSync(logDir, { recursive: true, force: true })
   })
 
   it('hands the outcome to the hook before any of its updates go out', async () => {

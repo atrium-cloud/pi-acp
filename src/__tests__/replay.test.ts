@@ -133,6 +133,48 @@ describe('replayUpdates', () => {
     ])
   })
 
+  describe('a shell call whose result names its output log', () => {
+    const LOG_PATH = '/sessions/s.bash/sh-1.log'
+    const details = { logPath: LOG_PATH, processId: 'sh-1' }
+    const history = (resultDetails: Record<string, unknown>) => [
+      assistant([{ type: 'toolCall', id: 'sh', name: 'bash', arguments: { command: 'make' } }]),
+      toolResult({ toolCallId: 'sh', toolName: 'bash', content: [{ type: 'text', text: 'tail only\n' }], details: resultDetails }),
+    ]
+    const replayWithLog = (resultDetails: Record<string, unknown>, chunks: string[] | undefined) =>
+      replayUpdatesIn(history(resultDetails), CWD, undefined, new Set(), { readLog: (path) => (path === LOG_PATH ? chunks : undefined) }).slice(1)
+    const end = (resultDetails: Record<string, unknown>) => ({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'sh',
+      rawOutput: { content: [{ type: 'text', text: 'tail only\n' }], details: resultDetails },
+    })
+
+    it('replays the log as a snapshot and deltas, then an end with only the exit', () => {
+      expect(replayWithLog(details, ['line 1\n', 'line 2\n'])).toEqual([
+        { sessionUpdate: 'tool_call_update', toolCallId: 'sh', _meta: { terminal_output: { terminal_id: 'sh', data: 'line 1\n' } } },
+        { sessionUpdate: 'tool_call_update', toolCallId: 'sh', _meta: { terminal_output_delta: { terminal_id: 'sh', data: 'line 2\n' } } },
+        { ...end(details), status: 'completed', _meta: { terminal_exit: { terminal_id: 'sh', exit_code: 0, signal: null } } },
+      ])
+    })
+
+    it('replays an empty log as one empty snapshot, and a backgrounded result with its flag', () => {
+      const backgrounded = { ...details, background: true }
+      expect(replayWithLog(backgrounded, [])).toEqual([
+        { sessionUpdate: 'tool_call_update', toolCallId: 'sh', _meta: { terminal_output: { terminal_id: 'sh', data: '' } } },
+        { ...end(backgrounded), status: 'completed', _meta: { acpStack: { backgrounded: true } } },
+      ])
+    })
+
+    it('replays the result text when the log is gone', () => {
+      expect(replayWithLog(details, undefined)).toEqual([
+        {
+          ...end(details),
+          status: 'completed',
+          _meta: { terminal_output: { terminal_id: 'sh', data: 'tail only\n' }, terminal_exit: { terminal_id: 'sh', exit_code: 0, signal: null } },
+        },
+      ])
+    })
+  })
+
   it('carries usage into the replayed raw output', () => {
     const updates = replayUpdates([
       assistant([{ type: 'toolCall', id: 't3', name: 'bash', arguments: { command: 'ls' } }]),
@@ -347,5 +389,37 @@ describe('subagent replay', () => {
 
     expect(subagentToolCalls(new Set())).toEqual(['tc-bash'])
     expect(subagentToolCalls()).toEqual([])
+  })
+
+  it("replays a subagent's shell call from its log on the subagent's id", () => {
+    const details = { logPath: '/subagents/sub-1.bash/sh-1.log', processId: 'sh-1' }
+    const subagents: SubagentReplay = {
+      sessionId: 'main',
+      owned: new Map([
+        [
+          'sub-1',
+          {
+            title: 'Call sites',
+            messages: [
+              assistant([{ type: 'toolCall', id: 'tc-bash', name: 'bash', arguments: { command: 'make' } }]),
+              toolResult({ toolCallId: 'tc-bash', toolName: 'bash', content: [{ type: 'text', text: 'built\n' }], details }),
+            ],
+            runningToolCallIds: new Set(),
+          },
+        ],
+      ]),
+      mintMessageId: () => 'm',
+      chunkMessageIds: false,
+    }
+    const shell = { readLog: (path: string) => (path === details.logPath ? ['built\n'] : undefined) }
+    const frames = replayFrames([startCall('tc-s'), startResult('tc-s', 'sub-1')], CWD, subagents, undefined, undefined, shell)
+
+    expect(frames.filter(({ update }) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === 'tc-bash')).toEqual([
+      { sessionId: 'sub-1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-bash', _meta: { terminal_output: { terminal_id: 'tc-bash', data: 'built\n' } } } },
+      {
+        sessionId: 'sub-1',
+        update: expect.objectContaining({ status: 'completed', _meta: { terminal_exit: { terminal_id: 'tc-bash', exit_code: 0, signal: null } } }),
+      },
+    ])
   })
 })

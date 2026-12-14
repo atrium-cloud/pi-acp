@@ -299,6 +299,70 @@ describe('TurnHandler', () => {
     for (const update of updates.slice(1)) expect(update).not.toHaveProperty('content')
   })
 
+  describe('a shell call that names its output log', () => {
+    const LOG_PATH = '/sessions/s.bash/sh-1.log'
+    const details = { logPath: LOG_PATH, processId: 'sh-1' }
+    const bash = (toolCallId: string) => ({ toolCallId, toolName: 'bash', args: { command: 'make' } })
+
+    function makeLogTurn(finish: (toolCallId: string, backgrounded: boolean) => boolean) {
+      const attach = vi.fn()
+      const finishSpy = vi.fn(finish)
+      const notify = vi.fn(async (_method: string, _params: { sessionId: string; update: SessionUpdate }) => {})
+      const turn = new TurnHandler({
+        sink: v1ClientSink({ notify } as unknown as AgentContext),
+        sessionId: SESSION_ID,
+        cwd: CWD,
+        terminals: { attach, finish: finishSpy },
+      })
+      const updates = () => notify.mock.calls.map((call) => call[1].update).filter((update) => update.sessionUpdate !== 'tool_call')
+      return { turn, attach, finish: finishSpy, updates }
+    }
+
+    it('attaches once, ignores Pi snapshots, and ends with the exit and no output snapshot', () => {
+      const { turn, attach, finish, updates } = makeLogTurn(() => true)
+      turn.handleEvent(evt({ type: 'tool_execution_start', ...bash('b') }))
+      // The extension sends its first partial twice before any output.
+      turn.handleEvent(evt({ type: 'tool_execution_update', ...bash('b'), partialResult: { content: [], details } }))
+      turn.handleEvent(evt({ type: 'tool_execution_update', ...bash('b'), partialResult: { content: [], details } }))
+      turn.handleEvent(evt({ type: 'tool_execution_update', ...bash('b'), partialResult: { content: [{ type: 'text', text: 'one\n' }], details } }))
+      const result = { content: [{ type: 'text', text: 'one\n\n\nCommand exited with code 2' }], details }
+      turn.handleEvent(evt({ type: 'tool_execution_end', ...bash('b'), result, isError: true }))
+
+      expect(attach.mock.calls).toEqual([['b', LOG_PATH]])
+      expect(finish.mock.calls).toEqual([['b', false]])
+      expect(updates()).toEqual([
+        { sessionUpdate: 'tool_call_update', toolCallId: 'b', status: 'failed', rawOutput: result, _meta: { terminal_exit: { terminal_id: 'b', exit_code: 2, signal: null } } },
+      ])
+    })
+
+    it('ends a backgrounded call completed and flagged, and a call whose log failed with the snapshot end', () => {
+      const { turn, updates } = makeLogTurn((toolCallId) => toolCallId === 'bg')
+      for (const id of ['bg', 'lost']) {
+        turn.handleEvent(evt({ type: 'tool_execution_start', ...bash(id) }))
+        turn.handleEvent(evt({ type: 'tool_execution_update', ...bash(id), partialResult: { content: [], details } }))
+      }
+      const backgrounded = { content: [{ type: 'text', text: 'Running in the background as sh-1' }], details: { ...details, background: true } }
+      turn.handleEvent(evt({ type: 'tool_execution_end', ...bash('bg'), result: backgrounded, isError: false }))
+      // A thrown tool error reaches Pi's end event with empty details.
+      const aborted = { content: [{ type: 'text', text: 'Command aborted' }], details: {} }
+      turn.handleEvent(evt({ type: 'tool_execution_end', ...bash('lost'), result: aborted, isError: true }))
+
+      expect(updates()).toEqual([
+        { sessionUpdate: 'tool_call_update', toolCallId: 'bg', status: 'completed', rawOutput: backgrounded, _meta: { acpStack: { backgrounded: true } } },
+        {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'lost',
+          status: 'failed',
+          rawOutput: aborted,
+          _meta: {
+            terminal_output: { terminal_id: 'lost', data: 'Command aborted' },
+            terminal_exit: { terminal_id: 'lost', exit_code: 1, signal: null },
+          },
+        },
+      ])
+    })
+  })
+
   it('exposes the cached input for a running tool and diffs an edit from it at the end', async () => {
     const { turn, notify } = makeTurn()
     turn.handleEvent(evt({ type: 'agent_start' }))

@@ -20,6 +20,7 @@ import {
   resolveStartupTiming,
   resolveSubagentLimit,
   resolveSubagents,
+  resolveTerminalReplay,
   resolveWarmSpareMaxAgeMs,
 } from './constants.js'
 import { materializeBackgroundBashExtension } from './extensions/backgroundBashFile.js'
@@ -98,6 +99,7 @@ async function main(): Promise<void> {
     manualSessionTitles: resolveManualSessionTitles(process.env),
     subagents: resolveSubagents(process.env),
     subagentLimit: resolveSubagentLimit(process.env),
+    terminalReplay: resolveTerminalReplay(process.env),
     // The subprocess inherits this environment, so both sides resolve the same
     // store; a later env change does not move it under a running adapter.
     sessionDirs: resolveSessionDirs(process.env),

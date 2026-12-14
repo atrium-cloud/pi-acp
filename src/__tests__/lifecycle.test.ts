@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
   AGENT_NAME,
+  bashLogDir,
   BUILTIN_COMMANDS,
   CURSOR_ID_PREFIX,
   FORK_INSTRUCTIONS_ENTRY_TYPE,
@@ -374,6 +375,38 @@ describe('session/load', () => {
       'user_message_chunk',
       'agent_message_chunk',
     ])
+  })
+
+  it('replays a shell call from its log, as many last lines as the server is set to', async () => {
+    const logPath = join(root, 'sh-1.log')
+    writeFileSync(logPath, 'compiling\nbuilt\n')
+    const messages = [
+      { role: 'assistant', content: [{ type: 'toolCall', id: 'sh', name: 'bash', arguments: { command: 'make' } }], timestamp: 1 },
+      { role: 'toolResult', toolCallId: 'sh', toolName: 'bash', content: [{ type: 'text', text: 'built\n' }], details: { logPath, processId: 'sh-1' }, isError: false, timestamp: 2 },
+    ]
+    const fake = makeFakePiClient(makeSpec({ messages }))
+    const server = new PiAcpServer({
+      launch: LAUNCH,
+      rpcTimeoutMs: 1_000,
+      sessionDirs: dirs,
+      mcpExtensionPath: MCP_EXTENSION_PATH,
+      hiddenCommands: new Set(),
+      logStartupTiming: false,
+      createPiClient: fake.createPiClient,
+      terminalReplay: { mode: 'tail', lines: 1 },
+    })
+    const notify = vi.fn(async () => {})
+    const sink = v1ClientSink({ notify } as unknown as AgentContext)
+    await startSession(server, sink)
+    await flushAnnouncements()
+    notify.mockClear()
+
+    await server.loadSession({ params: { sessionId: SESSION_ID, cwd: CWD, mcpServers: [] }, sink })
+
+    expect((notify.mock.calls[1] as unknown[] | undefined)?.[1]).toEqual({
+      sessionId: SESSION_ID,
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'sh', _meta: { terminal_output: { terminal_id: 'sh', data: 'built\n' } } },
+    })
   })
 
   describe('for a client that handles cursors', () => {
@@ -904,6 +937,17 @@ describe('session/delete', () => {
 
     await expect(server.deleteSession({ params: { sessionId: SESSION_ID } })).resolves.toEqual({})
     expect(existsSync(path)).toBe(false)
+  })
+
+  it("removes the session's bash log directory with its file", async () => {
+    const path = writeSession(CWD, SESSION_ID, [message('user', 'hi', 1_000)])
+    const logDir = bashLogDir(path, SESSION_ID, tmpdir())
+    mkdirSync(logDir)
+    writeFileSync(join(logDir, 'sh-1.log'), 'out\n')
+    const { server } = makeServer()
+
+    await server.deleteSession({ params: { sessionId: SESSION_ID } })
+    expect(existsSync(logDir)).toBe(false)
   })
 
   it('closes a live session before unlinking', async () => {

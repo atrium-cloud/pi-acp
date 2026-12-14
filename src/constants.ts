@@ -213,6 +213,28 @@ export const SHELL_EMPTY_OUTPUT_PLACEHOLDER = '(no output)'
 export const SHELL_FAILURE_EXIT_CODE = 1
 export const SHELL_SUCCESS_EXIT_CODE = 0
 
+// ── Log-backed terminals ─────────────────────────────────────────────────────
+//
+// A shell call whose result names an output log (the background bash extension's)
+// streams from that file instead of Pi's capped snapshots.
+
+/** How often a running call's log is read for new output. */
+export const TERMINAL_LOG_POLL_MS = 250
+/** The most a single delta carries, so one burst of output never becomes one huge frame. */
+export const TERMINAL_CHUNK_MAX_BYTES = 1_048_576
+/** How much of each log `session/load` replays: `tail` (the last lines) or `full`. */
+export const ENV_TERMINAL_REPLAY = 'PI_ACP_TERMINAL_REPLAY'
+export const ENV_TERMINAL_REPLAY_LINES = 'PI_ACP_TERMINAL_REPLAY_LINES'
+// The line limit of a tool result's content block, so a tail replay shows what the model saw.
+export const TERMINAL_REPLAY_LINES_DEFAULT = 2_000
+export const TERMINAL_REPLAY_MODES = ['tail', 'full'] as const
+export type TerminalReplay = { readonly mode: 'tail'; readonly lines: number } | { readonly mode: 'full' }
+export const DEFAULT_TERMINAL_REPLAY: TerminalReplay = { mode: 'tail', lines: TERMINAL_REPLAY_LINES_DEFAULT }
+/** `_meta.acpStack.backgrounded` on the end of a call whose process moved to the background. */
+export const META_KEY_BACKGROUNDED = 'backgrounded'
+export const terminalLogLine = (sessionId: string, message: string): string =>
+  `[${AGENT_NAME}] [${sessionId}] terminal log: ${message}`
+
 // ── ACP v2 translation ───────────────────────────────────────────────────────
 //
 // The v2 agent sends the v1 shapes these layers produce through pure translations.
@@ -587,6 +609,23 @@ export function resolveBashAutoBackgroundSeconds(env: NodeJS.ProcessEnv): number
   const seconds = Number(raw)
   if (seconds * 1_000 > MAX_TIMER_MS) throw new Error(`${name}="${raw}" exceeds the maximum ${Math.floor(MAX_TIMER_MS / 1_000)}`)
   return seconds
+}
+
+/** `tail` with the default lines when unset or empty; the lines are validated in either mode. */
+export function resolveTerminalReplay(env: NodeJS.ProcessEnv): TerminalReplay {
+  const rawLines = env[ENV_TERMINAL_REPLAY_LINES]?.trim()
+  let lines = TERMINAL_REPLAY_LINES_DEFAULT
+  if (rawLines !== undefined && rawLines !== '') {
+    lines = Number(rawLines)
+    if (!/^\d+$/.test(rawLines) || lines <= 0 || !Number.isSafeInteger(lines)) {
+      throw new Error(`${ENV_TERMINAL_REPLAY_LINES}="${rawLines}" must be a whole number of lines greater than zero`)
+    }
+  }
+  const raw = env[ENV_TERMINAL_REPLAY]?.trim()
+  if (raw === undefined || raw === '') return { mode: 'tail', lines }
+  const mode = TERMINAL_REPLAY_MODES.find((candidate) => candidate === raw)
+  if (mode === undefined) throw new Error(`${ENV_TERMINAL_REPLAY}="${raw}" must be one of ${TERMINAL_REPLAY_MODES.join(', ')}`)
+  return mode === 'full' ? { mode } : { mode, lines }
 }
 
 export function resolveStartupTiming(env: NodeJS.ProcessEnv): boolean {

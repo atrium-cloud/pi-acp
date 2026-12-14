@@ -1,4 +1,5 @@
-import { unlink } from 'node:fs/promises'
+import { rm, unlink } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { isAbsolute, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 
@@ -32,6 +33,7 @@ import {
   AGENT_NAME,
   AGENT_TITLE,
   AGENT_VERSION,
+  bashLogDir,
   CATALOG_REFRESH_INTERVAL_MS,
   CATALOG_REFRESH_STARTUP_DELAY_MS,
   DEFAULT_SUBAGENT_LIMIT,
@@ -59,6 +61,7 @@ import {
   SESSION_LIST_CURSOR_PATTERN,
   SESSION_LIST_PAGE_SIZE,
   subagentLogLine,
+  type TerminalReplay,
 } from '../constants.js'
 import type { PiLaunch } from '../pi/errors.js'
 import { startupTimingLogLine } from '../pi/startupTimings.js'
@@ -131,6 +134,8 @@ export interface PiAcpServerOptions {
    * sets or unsets it; absent leaves automatic naming on. */
   readonly manualSessionTitles?: boolean | undefined
   readonly logStartupTiming: boolean
+  /** How much of each shell log `session/load` replays; absent replays the default tail. */
+  readonly terminalReplay?: TerminalReplay | undefined
   /** Injectable for tests; defaults to spawning a real Pi RPC subprocess. */
   readonly createPiClient?: CreatePiClient | undefined
   /** The warm spare's age cap; undefined leaves the spare off. */
@@ -512,7 +517,9 @@ export class PiAcpServer {
     }
     if (sessionFile === null) return {}
     await unlink(sessionFile)
+    await rm(bashLogDir(sessionFile, sessionId, tmpdir()), { recursive: true, force: true })
     // Left behind, the subagent sessions are unreachable rather than harmful.
+    // Their log directories sit beside their files, inside the directory removed here.
     await this.subagents?.deleteStored(sessionId).catch((error: unknown) => {
       console.error(subagentLogLine(sessionId, `removing the subagent sessions of a deleted session failed: ${asMessage(error)}`))
     })
@@ -745,6 +752,7 @@ export class PiAcpServer {
       hiddenCommands: this.options.hiddenCommands,
       launchEnvironment: () => this.launchEnvironment,
       logStartupTiming: this.options.logStartupTiming,
+      terminalReplay: this.options.terminalReplay,
       createPiClient: this.options.createPiClient,
       onSelfStartedTurn: this.selfStartedTurnHook,
       subagentExtensionPath: this.options.subagentRuntime?.extensionPath,

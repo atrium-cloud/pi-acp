@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
+  bashLogDir,
   DEFAULT_PI_AGENT_DIR_SEGMENTS,
   ENV_PI_AGENT_DIR,
   ENV_PI_SESSION_DIR,
@@ -316,6 +317,17 @@ describe('listSessions', () => {
     const sessions = await listSessions({ dirs: perCwd(root), cwd })
     expect(sessions).toHaveLength(count)
     expect(sessions[0]?.id).toBe(`s${count - 1}`)
+  })
+
+  it('lists and finds a session that has a bash log directory beside its file', async () => {
+    const cwd = '/workspace/logged'
+    const path = writeSession(sessionDirForCwd(root, cwd), 'logged', [header('logged', cwd)])
+    const logDir = bashLogDir(path, 'logged', tmpdir())
+    mkdirSync(logDir)
+    writeFileSync(join(logDir, 'sh-1.log'), 'out\n')
+
+    expect((await listSessions({ dirs: perCwd(root), cwd })).map((session) => session.id)).toEqual(['logged'])
+    expect(await findSessionFile({ dirs: perCwd(root), id: 'logged' })).toBe(path)
   })
 
   it('scans a flat directory and filters it by header cwd, never matching a cwd-less header', async () => {

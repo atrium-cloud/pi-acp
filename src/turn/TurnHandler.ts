@@ -6,7 +6,7 @@ import type { JsonAgentSessionEvent, PromptDisposition } from '../pi/types.js'
 import type { ClientSink } from '../server/clientSink.js'
 import { asMessage, toRequestError } from '../server/errors.js'
 import { ChunkMessageIds } from './cursors.js'
-import { isShellTool, readableThinking, shellProgress, toolCallEnded, toolCallProgress, toolCallStarted } from './mappers.js'
+import { isShellTool, readableThinking, shellLog, shellProgress, toolCallEnded, toolCallProgress, toolCallStarted } from './mappers.js'
 
 export interface AnnouncedToolCall {
   readonly toolName: string
@@ -32,6 +32,13 @@ export interface TurnEventSink {
   announcedToolCall(toolCallId: string): AnnouncedToolCall | undefined
 }
 
+/** Streams a shell call's terminal from its output log. */
+export interface TurnTerminals {
+  attach(toolCallId: string, logPath: string): void
+  /** Sends the rest of the log; returns false when the log could not be streamed. */
+  finish(toolCallId: string, backgrounded: boolean): boolean
+}
+
 type MessageUpdate = Extract<JsonAgentSessionEvent, { type: 'message_update' }>['assistantMessageEvent']
 
 export interface TurnHandlerOptions {
@@ -54,6 +61,8 @@ export interface TurnHandlerOptions {
   readonly onUserMessage?: (message: unknown) => void
   /** Which subagents a subagent tool's completing update may name; absent names none. */
   readonly sessionReferences?: ((sessionId: string) => boolean) | undefined
+  /** Absent streams every shell call from Pi's snapshots. */
+  readonly terminals?: TurnTerminals | undefined
 }
 
 /** Translates one Pi turn into ACP `session/update`s and a final `StopReason`.
@@ -75,6 +84,7 @@ export class TurnHandler implements TurnEventSink {
   private readonly onUpdate: ((update: SessionUpdate) => void) | undefined
   private readonly onUserMessage: ((message: unknown) => void) | undefined
   private readonly sessionReferences: ((sessionId: string) => boolean) | undefined
+  private readonly terminals: TurnTerminals | undefined
 
   private done = false
   private startSeen = false
@@ -94,6 +104,8 @@ export class TurnHandler implements TurnEventSink {
   /** Running shell calls → the output snapshot streamed so far, since a shell
    * partial is cumulative and only its new tail goes out as a delta. */
   private readonly shellOutput = new Map<string, string>()
+  /** Shell calls streaming from their log, whose snapshots are ignored. */
+  private readonly logBackedCalls = new Set<string>()
 
   constructor(options: TurnHandlerOptions) {
     this.sink = options.sink
@@ -105,6 +117,7 @@ export class TurnHandler implements TurnEventSink {
     this.onUpdate = options.onUpdate
     this.onUserMessage = options.onUserMessage
     this.sessionReferences = options.sessionReferences
+    this.terminals = options.terminals
     this.settled = new Promise<StopReason>((resolve, reject) => {
       this.resolve = resolve
       this.reject = reject
@@ -217,6 +230,10 @@ export class TurnHandler implements TurnEventSink {
       // immediate error result, so the denial reason arrives as a failed end.
       case 'tool_execution_end': {
         const cached = this.announcedToolCalls.get(event.toolCallId)
+        // Keyed on the attach, not the end's details: a thrown tool error ends with none.
+        const logStreamed =
+          this.logBackedCalls.has(event.toolCallId) &&
+          this.terminals?.finish(event.toolCallId, shellLog(event.result)?.background === true) === true
         this.emitUpdate(
           toolCallEnded({
             toolCallId: event.toolCallId,
@@ -225,10 +242,12 @@ export class TurnHandler implements TurnEventSink {
             isError: event.isError,
             args: cached?.args,
             sessionReferences: this.sessionReferences,
+            logStreamed,
           }),
         )
         this.announcedToolCalls.delete(event.toolCallId)
         this.shellOutput.delete(event.toolCallId)
+        this.logBackedCalls.delete(event.toolCallId)
         return
       }
       case 'message_end':
@@ -307,7 +326,15 @@ export class TurnHandler implements TurnEventSink {
     if (readable !== '') this.emitChunk('agent_thought_chunk', readable)
   }
 
+  /** The first partial naming a log moves the call to it for good. */
   private shellProgressUpdate(toolCallId: string, partialResult: unknown): SessionUpdate | undefined {
+    if (this.logBackedCalls.has(toolCallId)) return undefined
+    const log = this.terminals === undefined ? undefined : shellLog(partialResult)
+    if (log !== undefined) {
+      this.logBackedCalls.add(toolCallId)
+      this.terminals?.attach(toolCallId, log.logPath)
+      return undefined
+    }
     const progress = shellProgress(toolCallId, partialResult, this.shellOutput.get(toolCallId) ?? '')
     this.shellOutput.set(toolCallId, progress.text)
     return progress.update

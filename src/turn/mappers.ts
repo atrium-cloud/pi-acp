@@ -2,6 +2,7 @@ import type { SessionConfigOption, SessionUpdate, ToolCallContent, ToolCallLocat
 
 import {
   META_KEY_ACP_STACK_NAMESPACE,
+  META_KEY_BACKGROUNDED,
   META_KEY_TURN_COST,
   PI_REDACTED_THINKING_PLACEHOLDER,
   SHELL_EMPTY_OUTPUT_PLACEHOLDER,
@@ -39,6 +40,15 @@ export interface ToolEnd {
   /** Which of the subagents a subagent tool's result names it may reference as
    * `session` content: those its client was announced. Absent references none. */
   readonly sessionReferences?: ((sessionId: string) => boolean) | undefined
+  /** The shell call's output already went out from its log, so the end carries none. */
+  readonly logStreamed?: boolean
+}
+
+/** What the background bash extension puts in a shell result's `details`. */
+export interface ShellLog {
+  readonly logPath: string
+  readonly processId: string
+  readonly background: boolean
 }
 
 /** The result of folding one shell partial into the streamed output so far. */
@@ -103,10 +113,10 @@ export function shellProgress(toolCallId: string, partialResult: unknown, previo
 
 /** The terminal `tool_call_update`: status, raw output, and content (an edit's
  * diff blocks from its input, otherwise the result's text). A shell tool sends no
- * content at all, so the terminal item from its `tool_call` persists; its full
- * output snapshot and exit ride `_meta`. */
+ * content at all, so the terminal item from its `tool_call` persists; its exit,
+ * and its full output snapshot unless its log streamed the output, ride `_meta`. */
 export function toolCallEnded(end: ToolEnd): SessionUpdate {
-  if (isShellTool(end.toolName)) return shellEnded(end)
+  if (isShellTool(end.toolName)) return end.logStreamed === true ? shellLogEnded(end) : shellEnded(end)
   const ended =
     end.toolName === TOOL_NAME_EDIT && !end.isError
       ? (editDiffContent(end.args) ?? resultContent(end.result))
@@ -121,6 +131,25 @@ export function toolCallEnded(end: ToolEnd): SessionUpdate {
     rawOutput: end.result,
     ...(content ? { content } : {}),
   }
+}
+
+/** Appends log text to a terminal. */
+export function terminalChunk(toolCallId: string, data: string): SessionUpdate {
+  return { sessionUpdate: 'tool_call_update', toolCallId, _meta: { terminal_output_delta: { terminal_id: toolCallId, data } } }
+}
+
+/** Replaces a terminal's text; a replay opens a terminal with it. */
+export function terminalSnapshot(toolCallId: string, data: string): SessionUpdate {
+  return { sessionUpdate: 'tool_call_update', toolCallId, _meta: { terminal_output: { terminal_id: toolCallId, data } } }
+}
+
+/** The log a shell result or partial names in its `details`, if any. */
+export function shellLog(resultOrPartial: unknown): ShellLog | undefined {
+  const details = fieldOf(resultOrPartial, 'details')
+  const logPath = stringField(details, 'logPath')
+  const processId = stringField(details, 'processId')
+  if (logPath === undefined || processId === undefined) return undefined
+  return { logPath, processId, background: fieldOf(details, 'background') === true }
 }
 
 /** `cost` is the session's running total; `turnCost`, when given, is the turn's
@@ -203,6 +232,20 @@ function shellEnded(end: ToolEnd): SessionUpdate {
       terminal_output: { terminal_id: end.toolCallId, data },
       terminal_exit: { terminal_id: end.toolCallId, exit_code: exitCode, signal: null },
     },
+  }
+}
+
+/** A backgrounded call ends `completed` with no exit: its process is still running. */
+function shellLogEnded(end: ToolEnd): SessionUpdate {
+  const base = { sessionUpdate: 'tool_call_update', toolCallId: end.toolCallId, rawOutput: end.result } as const
+  if (shellLog(end.result)?.background === true) {
+    return { ...base, status: 'completed', _meta: { [META_KEY_ACP_STACK_NAMESPACE]: { [META_KEY_BACKGROUNDED]: true } } }
+  }
+  const { exitCode } = shellOutcome(resultText(end.result) ?? '', end.isError)
+  return {
+    ...base,
+    status: end.isError ? 'failed' : 'completed',
+    _meta: { terminal_exit: { terminal_id: end.toolCallId, exit_code: exitCode, signal: null } },
   }
 }
 

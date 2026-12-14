@@ -11,6 +11,8 @@ import {
   configOptionUpdate,
   sessionInfoUpdate,
   shellProgress,
+  terminalChunk,
+  terminalSnapshot,
   toolCallEnded,
   toolCallStarted,
   toolKind,
@@ -257,6 +259,10 @@ describe('toV2Replay', () => {
       // The edit's diff has no v2 form, as live.
       { sessionUpdate: 'tool_call_update', toolCallId: 'e1', status: 'completed', rawOutput: { content: [{ type: 'text', text: 'edited' }] } },
     ])
+  })
+
+  it("drops a shell log's replayed terminal output, which has no v2 form yet", () => {
+    expect(translateReplay([terminalSnapshot('s1', 'out\n'), terminalChunk('s1', 'more\n')])).toEqual([])
   })
 
   it('drops cursors and throws for a kind that is no replayed history', () => {

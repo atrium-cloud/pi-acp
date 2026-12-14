@@ -1,5 +1,9 @@
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
 import * as acp from '@agentclientprotocol/sdk/unstable'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
   BUILTIN_COMMANDS,
@@ -293,6 +297,85 @@ describe('a gated mutating turn', () => {
       }),
       USAGE_NOTIFICATION,
     ])
+  })
+})
+
+// ── A shell call streamed from its output log ─────────────────────────────────
+
+describe('a shell call that names its output log', () => {
+  const BASH_CALL = { toolCallId: 'tc-bash', toolName: 'bash', args: { command: 'make' } }
+  const RESULT_TEXT = 'built\n'
+  let logDir: string
+
+  beforeEach(() => {
+    logDir = mkdtempSync(join(tmpdir(), 'pi-acp-transcript-logs-'))
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    rmSync(logDir, { recursive: true, force: true })
+  })
+
+  /** The extension writes the log while the call runs; `whileRunning` stands in for it. */
+  function shellTurn(logPath: string, whileRunning: () => void) {
+    const details = { logPath, processId: 'sh-1' }
+    const result = { content: [{ type: 'text', text: RESULT_TEXT }], details }
+    const onPrompt = (emit: Emit): void => {
+      emit({ type: 'agent_start' } as never)
+      emit({ type: 'tool_execution_start', ...BASH_CALL } as never)
+      emit({ type: 'tool_execution_update', ...BASH_CALL, partialResult: { content: [], details } } as never)
+      whileRunning()
+      emit({ type: 'tool_execution_end', ...BASH_CALL, result, isError: false } as never)
+      emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop' } } as never)
+      emit({ type: 'agent_settled', aborted: false } as never)
+    }
+    return { onPrompt, result }
+  }
+
+  async function runShellTurn(turn: ReturnType<typeof shellTurn>): Promise<readonly unknown[]> {
+    const scenario = await startSession({ onPrompt: turn.onPrompt })
+    await prompt(scenario)
+    await scenario.flushAnnouncements()
+    // After the command announcement and the tool call.
+    return scenario.transcript().slice(2)
+  }
+
+  it('sends the log written up to the end ahead of the end, which carries the exit and no snapshot', async () => {
+    const logPath = join(logDir, 'sh-1.log')
+    writeFileSync(logPath, '')
+    const turn = shellTurn(logPath, () => appendFileSync(logPath, RESULT_TEXT))
+
+    expect(await runShellTurn(turn)).toEqual([
+      notification({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-bash', _meta: { terminal_output_delta: { terminal_id: 'tc-bash', data: RESULT_TEXT } } }),
+      notification({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-bash',
+        status: 'completed',
+        rawOutput: turn.result,
+        _meta: { terminal_exit: { terminal_id: 'tc-bash', exit_code: 0, signal: null } },
+      }),
+      USAGE_NOTIFICATION,
+    ])
+  })
+
+  it("ends a call whose log is missing on Pi's result text", async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const turn = shellTurn(join(logDir, 'missing.log'), () => undefined)
+
+    expect(await runShellTurn(turn)).toEqual([
+      notification({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-bash',
+        status: 'completed',
+        rawOutput: turn.result,
+        _meta: {
+          terminal_output: { terminal_id: 'tc-bash', data: RESULT_TEXT },
+          terminal_exit: { terminal_id: 'tc-bash', exit_code: 0, signal: null },
+        },
+      }),
+      USAGE_NOTIFICATION,
+    ])
+    expect(error.mock.calls.some(([line]) => String(line).includes('terminal log: tc-bash: open of'))).toBe(true)
   })
 })
 

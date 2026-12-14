@@ -3,7 +3,16 @@ import type { ContentBlock, SessionUpdate } from '@agentclientprotocol/sdk/unsta
 import { SUBAGENT_RESULT_MESSAGE_TYPE, SUBAGENT_TOOL_START } from '../constants.js'
 import type { RpcResponse } from '../pi/types.js'
 import { ChunkMessageIds, forkCursorUpdate } from '../turn/cursors.js'
-import { readableThinking, type ToolEnd, toolCallEnded, toolCallStarted } from '../turn/mappers.js'
+import {
+  isShellTool,
+  readableThinking,
+  shellLog,
+  terminalChunk,
+  terminalSnapshot,
+  type ToolEnd,
+  toolCallEnded,
+  toolCallStarted,
+} from '../turn/mappers.js'
 
 /** One entry of the active-branch, post-compaction history `get_messages` returns. */
 export type ReplayMessage = Extract<RpcResponse, { command: 'get_messages'; success: true }>['data']['messages'][number]
@@ -55,20 +64,28 @@ interface ReplayHooks {
   readonly customMessage?: (message: CustomMessage) => void
 }
 
+/** How a replay reads the output logs shell results name. */
+export interface ReplayShell {
+  /** The log's text in chunks, or undefined when it cannot be read. */
+  readLog(path: string): string[] | undefined
+}
+
 /** Replays a stored transcript as the `session/update`s a live turn would have
  * sent. History keeps messages, not events, so only what a message preserves is
  * reproducible: no deltas (each block is one whole chunk) and no mid-run tool
  * progress. A replayed shell call is the same terminal entry the live turn sent,
- * rooted at the session cwd. A call with no result is replayed only when it is
- * one of `runningToolCallIds`, whose end the live turn still reports. */
+ * rooted at the session cwd, its output read from its log when one is readable.
+ * A call with no result is replayed only when it is one of `runningToolCallIds`,
+ * whose end the live turn still reports. */
 export function replayUpdates(
   messages: readonly ReplayMessage[],
   cwd: string,
   ids?: ReplayIds,
   runningToolCallIds: ReadonlySet<string> = new Set(),
+  shell?: ReplayShell,
 ): SessionUpdate[] {
   const updates: SessionUpdate[] = []
-  replayInto(messages, cwd, (update) => updates.push(update), ids, runningToolCallIds, {})
+  replayInto(messages, cwd, (update) => updates.push(update), ids, runningToolCallIds, {}, shell)
   return updates
 }
 
@@ -82,6 +99,7 @@ export function replayFrames(
   subagents: SubagentReplay,
   ids?: ReplayIds,
   runningToolCallIds?: ReadonlySet<string>,
+  shell?: ReplayShell,
 ): ReplayFrame[] {
   const mainId = subagents.sessionId
   const frames: ReplayFrame[] = []
@@ -93,7 +111,7 @@ export function replayFrames(
       if (subagentId !== undefined && owned !== undefined) {
         announced.add(subagentId)
         const running = runningToolCallIds === undefined ? new Set<string>() : owned.runningToolCallIds
-        frames.push(...subagentFrames(subagentId, owned, end, cwd, subagents, running))
+        frames.push(...subagentFrames(subagentId, owned, end, cwd, subagents, running, shell))
       }
       frames.push({ sessionId: mainId, update: toolCallEnded({ ...end, sessionReferences: (sessionId) => announced.has(sessionId) }) })
     },
@@ -106,7 +124,7 @@ export function replayFrames(
       const update: SessionUpdate = { sessionUpdate: 'session_message', messageId: subagents.mintMessageId(), senderSessionId: subagentId, recipientSessionId: mainId, content }
       frames.push({ sessionId: mainId, update })
     },
-  })
+  }, shell)
   return frames
 }
 
@@ -131,6 +149,7 @@ function replayInto(
   ids: ReplayIds | undefined,
   runningToolCallIds: ReadonlySet<string>,
   hooks: ReplayHooks,
+  shell: ReplayShell | undefined,
 ): void {
   const resultIds = new Set<string>()
   for (const message of messages) {
@@ -188,12 +207,20 @@ function replayInto(
         // A result whose call fell before the compaction cut was never announced;
         // an update for an unknown id is a protocol error on the client side.
         if (!toolCallArgs.has(message.toolCallId)) break
+        const result = toolResultPayload(message)
+        const logChunks = isShellTool(message.toolName) ? readShellLog(result, shell) : undefined
+        if (logChunks !== undefined) {
+          const [first = '', ...rest] = logChunks
+          emit(terminalSnapshot(message.toolCallId, first))
+          for (const chunk of rest) emit(terminalChunk(message.toolCallId, chunk))
+        }
         const end: ToolEnd = {
           toolCallId: message.toolCallId,
           toolName: message.toolName,
-          result: toolResultPayload(message),
+          result,
           isError: message.isError,
           args: toolCallArgs.get(message.toolCallId),
+          logStreamed: logChunks !== undefined,
         }
         if (hooks.toolEnded === undefined) emit(toolCallEnded(end))
         else hooks.toolEnded(end)
@@ -229,6 +256,7 @@ function subagentFrames(
   cwd: string,
   context: SubagentReplay,
   runningToolCallIds: ReadonlySet<string>,
+  shell: ReplayShell | undefined,
 ): ReplayFrame[] {
   const mainId = context.sessionId
   const title = owned.title ?? stringField(start.result, 'details', 'title')
@@ -254,8 +282,13 @@ function subagentFrames(
       const update: SessionUpdate = { sessionUpdate: 'session_message', messageId, ...participants, ...(linked === undefined ? {} : { senderMessageId: linked.outgoing }), content: blocks }
       frames.push({ sessionId: subagentId, update })
     },
-  })
+  }, shell)
   return frames
+}
+
+function readShellLog(result: unknown, shell: ReplayShell | undefined): string[] | undefined {
+  const log = shellLog(result)
+  return log === undefined ? undefined : shell?.readLog(log.logPath)
 }
 
 function agentChunk(

@@ -8,7 +8,7 @@ import type {
 
 import { AGENT_NAME } from '../constants.js'
 import { uuidv7 } from '../session/uuidv7.js'
-import { toV1PermissionResponse, toV2PermissionRequest, toV2Update } from '../turn/v2Mappers.js'
+import { carriesNothing, toV1PermissionResponse, toV2PermissionRequest, toV2Update } from '../turn/v2Mappers.js'
 import type { ClientSink } from './clientSink.js'
 import { asMessage } from './errors.js'
 
@@ -479,13 +479,6 @@ function withMessageId(update: SessionUpdate): SessionUpdate {
   if (update.sessionUpdate !== 'agent_message_chunk' && update.sessionUpdate !== 'agent_thought_chunk') return update
   if (typeof update.messageId === 'string' && update.messageId !== '') return update
   return { ...update, messageId: uuidv7() }
-}
-
-function carriesNothing(update: acpV2.SessionUpdate): boolean {
-  return (
-    acpV2.SessionUpdate.isToolCallUpdate(update) &&
-    Object.keys(update).every((key) => key === 'sessionUpdate' || key === 'toolCallId')
-  )
 }
 
 function trackToolCall(open: Set<string>, update: SessionUpdate): void {

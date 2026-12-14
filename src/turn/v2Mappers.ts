@@ -103,7 +103,7 @@ export function toV2Update(update: SessionUpdate): acpV2.SessionUpdate {
   return unhandled
 }
 
-type V1SubagentUpdate = Extract<SessionUpdate, { sessionUpdate: 'subagent_update' }>
+type V1SubagentUpdate =Extract<SessionUpdate, { sessionUpdate: 'subagent_update' }>
 
 /** A subagent patch; v1 also defines each null as a clear. Only a state the
  * runtime reports has a translation. */
@@ -179,6 +179,15 @@ export interface V2ReplayFrame {
   readonly update: acpV2.SessionUpdate
 }
 
+/** A tool call update left with only its id, as a terminal update is once v2 drops
+ * the Zed `_meta` keys; nothing to send. */
+export function carriesNothing(update: acpV2.SessionUpdate): boolean {
+  return (
+    acpV2.SessionUpdate.isToolCallUpdate(update) &&
+    Object.keys(update).every((key) => key === 'sessionUpdate' || key === 'toolCallId')
+  )
+}
+
 /** A replay's v1 updates as v2 upserts: an upsert replaces content, so one id's
  * chunks all go into one, sent where the message starts. An id-less user message
  * gets a minted id, its chunks grouped by adjacency. Cursors are left out. */
@@ -226,9 +235,11 @@ export function toV2ReplayFrames(frames: readonly V1ReplayFrame[], mintMessageId
       case 'tool_call':
       case 'tool_call_update':
       case 'subagent_update':
-      case 'session_message':
-        replayed.push({ sessionId, update: toV2Update(update) })
+      case 'session_message': {
+        const translated = toV2Update(update)
+        if (!carriesNothing(translated)) replayed.push({ sessionId, update: translated })
         return
+      }
       case 'cursor_update':
         return
       case 'plan':

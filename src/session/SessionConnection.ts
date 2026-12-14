@@ -39,6 +39,7 @@ import {
   SUBAGENT_RESULT_MESSAGE_TYPE,
   SUBAGENT_SENTINEL_PREFIX,
   subagentLogLine,
+  type TerminalReplay,
 } from '../constants.js'
 import type { McpServerSpec } from '../mcp/servers.js'
 import { buildPermissionOptions, decodeSentinelTitle } from '../permissions/gate.js'
@@ -56,14 +57,15 @@ import type {
 import type { ClientSink } from '../server/clientSink.js'
 import { asMessage } from '../server/errors.js'
 import { buildConfigOptions, type ModelChoice, resolveModelSelection, toModelChoices } from '../turn/configOptions.js'
-import { configOptionUpdate, sessionInfoUpdate, toolKind, toolTitle, turnUsage, usageUpdate } from '../turn/mappers.js'
+import { configOptionUpdate, sessionInfoUpdate, terminalChunk, toolKind, toolTitle, turnUsage, usageUpdate } from '../turn/mappers.js'
 import type { FlattenedPrompt } from '../turn/promptContent.js'
 import { type CursorEntity, cursorEntityOf, cursorIdForEntry, forkCursorUpdate } from '../turn/cursors.js'
-import { type AnnouncedToolCall, type TurnEventSink, TurnHandler } from '../turn/TurnHandler.js'
+import { type AnnouncedToolCall, type TurnEventSink, TurnHandler, type TurnTerminals } from '../turn/TurnHandler.js'
 import { type BuiltinCommand, BuiltinCommandRun, formatSessionInfo, parseBuiltinCommand } from './builtinCommands.js'
 import { type ReplayFrame, type ReplayIds, type ReplayMessage, replayFrames, replayUpdates, type SubagentReplay } from './replay.js'
 import { branchPromptKeys, branchUserEntryIds, branchUserEntryMatcher, type UnsettledTurn } from './sessionDirectory.js'
 import { SteerLedger } from './steerLedger.js'
+import { readLogForReplay, TerminalLogs } from './terminalLogs.js'
 import { deriveTitle } from './title.js'
 import { uuidv7 } from './uuidv7.js'
 
@@ -293,6 +295,17 @@ export class SessionConnection {
   private readonly steerLedger = new SteerLedger<SteerOwner>()
   /** Key commands awaiting their ack; Pi reports a stored entry before it. */
   private readonly keyRecords = new Set<KeyRecord>()
+  private readonly terminalReplay: TerminalReplay
+  /** Its deltas go out through `emit`, the sink the turn sends through, so they
+   * keep their place among the turn's own updates. */
+  private readonly terminalLogs = new TerminalLogs({
+    sessionId: () => this.sessionId,
+    onData: (terminalId, text) => this.emit(terminalChunk(terminalId, text)),
+  })
+  private readonly turnTerminals: TurnTerminals = {
+    attach: (toolCallId, logPath) => this.terminalLogs.attach(toolCallId, logPath),
+    finish: (toolCallId, backgrounded) => this.finishTerminal(toolCallId, backgrounded),
+  }
 
   constructor(init: {
     sink: ClientSink
@@ -309,6 +322,7 @@ export class SessionConnection {
     /** A subagent's session: the adapter names it whatever the client's setting,
      * since its stored name is how the subagent is found again by title. */
     adapterTitled?: boolean | undefined
+    terminalReplay: TerminalReplay
   }) {
     this.sink = init.sink
     this.cwd = init.cwd
@@ -325,6 +339,7 @@ export class SessionConnection {
     this.referableSubagents =
       init.clientSupportsSubagents && subagentHost !== undefined ? (sessionId) => subagentHost.isAnnounced(this, sessionId) : undefined
     this.adapterTitled = init.adapterTitled === true
+    this.terminalReplay = init.terminalReplay
   }
 
   attach(launched: LaunchedPi): void {
@@ -493,8 +508,11 @@ export class SessionConnection {
     const running = withRunningToolCalls ? this.runningToolCallIds() : undefined
     const ids = this.chunkMessageIds ? await this.replayIds(client) : undefined
     const messages = history.data.messages
-    if (subagents === undefined) return replayUpdates(messages, this.cwd, ids, running).map((update) => ({ sessionId: this.sessionId, update }))
-    return replayFrames(messages, this.cwd, await subagents(messages), ids, running)
+    const shell = { readLog: (path: string): string[] | undefined => readLogForReplay(path, this.terminalReplay, this.sessionId) }
+    if (subagents === undefined) {
+      return replayUpdates(messages, this.cwd, ids, running, shell).map((update) => ({ sessionId: this.sessionId, update }))
+    }
+    return replayFrames(messages, this.cwd, await subagents(messages), ids, running, shell)
   }
 
   /** The tool calls of the live turn that have not ended. */
@@ -684,6 +702,19 @@ export class SessionConnection {
       })
   }
 
+  /** A foreground call's log is complete on disk by its end, so the drain sends all of it. */
+  private finishTerminal(toolCallId: string, backgrounded: boolean): boolean {
+    const streamed = this.terminalLogs.drain(toolCallId)
+    if (!backgrounded) {
+      this.terminalLogs.detach(toolCallId)
+      return streamed
+    }
+    // A backgrounded process keeps writing, but its exit has no route to the
+    // terminal yet, so its tailer stops with the call as well.
+    this.terminalLogs.detach(toolCallId)
+    return streamed
+  }
+
   /** Wakes a dormant session first. A cancel, the prompt's abort signal or a
    * close during the wake answers `cancelled` without sending the prompt; the
    * turn checks run only once the wake lands, so two prompts racing one wake
@@ -741,6 +772,7 @@ export class SessionConnection {
       requestAbort: () => this.requestAbort(),
       mintMessageId: this.chunkMessageIds ? uuidv7 : undefined,
       sessionReferences: this.referableSubagents,
+      terminals: this.turnTerminals,
       onUpdate: (update) => this.track(update),
       onUserMessage: (message) => {
         this.lastReportedUserMessage = message
@@ -841,6 +873,7 @@ export class SessionConnection {
       requestAbort: () => this.requestAbort(),
       mintMessageId: this.chunkMessageIds ? uuidv7 : undefined,
       sessionReferences: this.referableSubagents,
+      terminals: this.turnTerminals,
       onUpdate: (update) => this.track(update),
       onUserMessage: (message) => {
         this.lastReportedUserMessage = message
@@ -1218,6 +1251,7 @@ export class SessionConnection {
     }
     if (this.exitError === null) this.exitError = error
     this.steerLedger.reset()
+    this.terminalLogs.detachAll()
     this.activeTurn?.fail(error)
     this.subagentHost?.piStopped(this, true)
   }
@@ -1233,6 +1267,7 @@ export class SessionConnection {
     this.cancel()
     this.activeTurn?.abandon()
     this.steerLedger.reset()
+    this.terminalLogs.detachAll()
     await this.settleIdleWork()
     await this.piClient?.stop()
   }
@@ -1247,6 +1282,7 @@ export class SessionConnection {
     // client is gone, so the turn ends as an error rather than a cancel.
     const error = new Error('the session was closed while a turn was in progress')
     for (const waiter of [...this.promptWaiters]) waiter.fail(error)
+    this.terminalLogs.detachAll()
     this.activeTurn?.fail(error)
     await this.settleIdleWork()
     await this.piClient?.stop()
