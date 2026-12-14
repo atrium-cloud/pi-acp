@@ -12,7 +12,14 @@ import { rmSync } from 'node:fs'
 import * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable'
 import { afterEach, expect, it, vi } from 'vitest'
 
-import { CONFIG_ID_MODEL, ENV_PROTOCOL, MODEL_VALUE_SEPARATOR, PERMISSION_OPTION_ALLOW_ONCE } from '../../constants.js'
+import {
+  CONFIG_ID_MODEL,
+  ENV_PROTOCOL,
+  MODEL_VALUE_SEPARATOR,
+  PERMISSION_OPTION_ALLOW_ONCE,
+  SUBAGENT_TOOL_START,
+  SUBAGENT_TOOL_WAIT,
+} from '../../constants.js'
 import {
   describeE2E,
   E2E_BOOT_AND_TURN_TIMEOUT_MS,
@@ -36,6 +43,13 @@ const STEERED_PROMPT = 'Also tell me the current year.'
 const STEERED_IMAGE_PROMPT = 'Also tell me the color of the attached image.'
 /** A 1x1 PNG; Pi may append image hints to a queued message's text as it lands. */
 const PIXEL_PNG = { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=' }
+const SUBAGENT_MARKER = 'plum-5520'
+const SUBAGENT_PROMPT = [
+  'Do these steps in order, calling no other tools:',
+  `1. Call ${SUBAGENT_TOOL_START} with title "echo check" and task "Run the shell command \`echo ${SUBAGENT_MARKER}\` with the bash tool and reply with exactly its output."`,
+  `2. Call ${SUBAGENT_TOOL_WAIT} with no arguments and read the result.`,
+  "3. Reply with exactly the subagent's output.",
+].join('\n')
 /** How long the session stays quiet after its idle, so a second run would have shown. */
 const AFTER_IDLE_QUIET_MS = 1_000
 const POLL_INTERVAL_MS = 50
@@ -427,5 +441,48 @@ describeE2E('pi live turns over ACP v2', () => {
     },
     // Two adapter boots against one session store, plus the turn the first runs.
     2 * E2E_SETUP_TIMEOUT_MS + E2E_TURN_TIMEOUT_MS,
+  )
+
+  it(
+    'reports a subagent as a session of its own, listed in the background of the session that runs it',
+    async () => {
+      agent = await spawnRawV2Agent()
+      const live = agent
+      const sessionId = await openPinnedV2Session(live)
+      const start = live.frames.length
+
+      await live.request(acpV2.methods.agent.session.prompt, { sessionId, prompt: [{ type: 'text', text: SUBAGENT_PROMPT }] }, E2E_TURN_TIMEOUT_MS)
+      const announce = await live.waitForFrame(
+        (frame) => live.updates(sessionId, live.frames.indexOf(frame), live.frames.indexOf(frame) + 1)[0]?.['sessionUpdate'] === 'subagent_update',
+        E2E_TURN_TIMEOUT_MS,
+      )
+      const subagentId = (announce['params'] as { update: { sessionId: string } }).update.sessionId
+      const subagentIdle = await live.waitForFrame(isIdleOf(subagentId), E2E_TURN_TIMEOUT_MS)
+      // The main session's own idle follows the subagent's: it waited on the result.
+      const mainIdle = await live.waitForFrame(
+        (frame) => isIdleOf(sessionId)(frame) && live.frames.indexOf(frame) > live.frames.indexOf(subagentIdle),
+        E2E_TURN_TIMEOUT_MS,
+      )
+
+      const main = live.updates(sessionId, start)
+      const own = live.updates(subagentId, start)
+      // The announce precedes every frame on the subagent's id.
+      const firstOwn = live.frames.findIndex((frame) => (frame['params'] as { sessionId?: unknown } | undefined)?.sessionId === subagentId)
+      expect(firstOwn).toBeGreaterThan(live.frames.indexOf(announce))
+      expect(own.map((update) => update['sessionUpdate'])).toEqual(expect.arrayContaining(['state_update', 'session_message', 'agent_message_chunk']))
+      expect((subagentIdle['params'] as { update: unknown }).update).toMatchObject({ state: 'idle', stopReason: 'end_turn' })
+      const listed = { type: 'subagent', sessionId: subagentId }
+      expect(main.some((update) => update['sessionUpdate'] === 'state_update' && JSON.stringify(update['background'] ?? []).includes(JSON.stringify(listed)))).toBe(true)
+      expect((mainIdle['params'] as { update: unknown }).update).toMatchObject({ state: 'idle', stopReason: 'end_turn', background: [] })
+      const text = main
+        .filter((update) => update['sessionUpdate'] === 'agent_message_chunk')
+        .map((update) => (update['content'] as { text?: string }).text ?? '')
+        .join('')
+      expect(text).toContain(SUBAGENT_MARKER)
+
+      // A subagent's files live in Pi's agent dir, outside the scratch store.
+      await live.request(acpV2.methods.agent.session.delete, { sessionId }, E2E_SETUP_TIMEOUT_MS)
+    },
+    E2E_BOOT_AND_TURN_TIMEOUT_MS + E2E_TURN_TIMEOUT_MS,
   )
 })

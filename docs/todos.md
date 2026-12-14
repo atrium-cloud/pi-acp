@@ -123,13 +123,17 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - Results reach the main session through an event channel, one extension dialog the adapter answers per event.
             - The extension records the subagent's usage with `pi.appendUsage`, so the main session's totals include it.
             - It hands the result to the agent with `pi.sendMessage` and `triggerTurn`, which starts a turn on an idle session.
+            - The adapter answers the channel only while the main session has no turn in flight, so each result runs as a turn of its own and never waits in Pi's queue.
         - `session/cancel` on a main session stops every running subagent of that session.
+            - A result that cancel caused, or found undelivered, is appended to the session without starting a turn.
+        - A tool's parameters are the arguments Pi announced for its call; a sentinel carries the operation and the tool call id only.
+        - One event channel is open per Pi; a second dialog opened beside it is refused.
     - Settings
         - `PI_ACP_SUBAGENTS`: `0` leaves the tools out of every session; unset or `1` loads them.
         - `PI_ACP_SUBAGENT_LIMIT`: the subagents one main session runs at once; default 5, `0` lifts the limit.
             - A `start_subagent` over the limit returns an error with the running count.
             - An idle subagent stays outside the count.
-        - Both apply to sessions started after they are set, `_acpStack/launch_env` included.
+        - `_acpStack/launch_env` sets either: `PI_ACP_SUBAGENTS` for sessions launched afterward, the limit for subagents started afterward.
     - ACP surface
         - `subagent_update` on the main session announces a subagent before any of its traffic.
         - A subagent's updates and permission requests carry its own `sessionId`, which is its Pi session id.
@@ -157,10 +161,13 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
             - A given model with no given level keeps the main session's level when that model has it, else the level Pi resolves for the model.
             - A main session is held against idle teardown and a stale relaunch while a subagent starts or runs, or a finish is undelivered.
             - A finish with no channel dialog open is queued and delivered when the extension opens the next one.
-            - A subagent whose Pi exits mid-turn finishes with the error and no usage.
+            - A subagent whose Pi exits mid-turn finishes with the error and no usage, and its next message reopens it from its file.
+            - Accepted limits
+                - A `session/prompt` that reaches an idle session in the moment after a result was handed to Pi races that result's turn.
+                - A `message_subagent` sent while a subagent's finished turn is still being metered is queued for that subagent's next run.
             - Until the ACP surface lands, a subagent's output stays inside the adapter and its permission requests reach the client on the main session.
         - [x] ACP surface for a client that advertises `subagents`, and the tool-call form for one that does not (v1).
-            - The four tools stay visible on the main session; each completed call names the subagents it operated on with `session` content.
+            - The four tools stay visible on the main session; each completed call names the announced subagents it operated on with `session` content.
             - `subagent_update` carries the title, `running` with `capabilities.cancel`, `requires_action` around a permission request, and `idle` with the stop reason and `cancel` cleared.
             - Forwarded on the subagent's id: message and thought chunks, tool calls, plans and `usage_update`; its session name becomes a title patch.
             - A task is a linked `session_message` pair; a finished turn's final text is one from the subagent to the main session.
@@ -200,7 +207,15 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
                 - A subagent still launching has no id yet, so `background` lists it once it is announced.
                 - A resume during a subagent's run can send its current state ahead of frames still held behind the replay.
                 - A main session that closes or loses its Pi sends nothing further for its running subagents.
-        - [ ] Live tier, user docs and the changelog.
+        - [x] Live tier, user docs and the changelog.
+            - Four live cases: the held prompt of a client without the capability, the exposed form across all four tools, a stored subagent found again and replayed on `session/load`, and a subagent with its `background` entry on v2.
+            - A model can send a tool a stray field from another tool (seen live: `interval: null` on `list_subagents`), so the tools' schemas accept extra fields.
+        - [ ] An ACP client rendering subagent sessions end to end; the exposed form has so far met only the live tier's own client.
+    - Verified live against Pi 1.10.0 (2026-12-14) by the e2e tier, with a model
+        - `start_subagent`, `wait_subagent`, `message_subagent` and `list_subagents` called by the model, each completing with its `session` content.
+        - A subagent's shell command asking permission on the subagent's id, and on the main session's for a client without the capability.
+        - A result starting a turn on an idle main session, with the subagent's cost in the next `usage_update`.
+        - A subagent filed under its session directory, named by its title, and listed by a session opened again.
     - Verified live against Pi 1.10.0 (2026-12-14), with no model call
         - A dialog an extension opens at `session_start` stays pending while the session is idle and serves other commands.
         - Answering it lets the extension call `pi.appendUsage`, and `get_session_stats` then counts that usage.
@@ -555,7 +570,8 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
 - [x] E2E harness (`src/__tests__/e2e/`): the built `dist/index.js` driven as a real ACP client against a real Pi.
     - Uses the host's own Pi credentials; only the session store is redirected to scratch (`PI_CODING_AGENT_SESSION_DIR`).
     - `RUN_PI_E2E=true` (`pnpm run test:e2e`); model `openrouter/deepseek/deepseek-v4.1-flash` (moved from `deepseek-v4-flash-0731` on 2026-09-30, at a third of the output price).
-    - 37 cases across turns, config, lifecycle, fork, permissions, prompt content, MCP stdio, extension commands, prompt template hints, built-in commands, notices, warm spare, idle teardown, catalog refresh, ACP v2 turns and steering. 37/37 live against Pi 1.10.0 and ACP SDK 2.15.0 (2026-12-14).
+    - 41 cases across turns, config, lifecycle, fork, permissions, prompt content, MCP stdio, extension commands, prompt template hints, built-in commands, notices, warm spare, idle teardown, catalog refresh, subagents, ACP v2 turns, steering and subagents. 41/41 live against Pi 1.10.0 and ACP SDK 2.15.0 (2026-12-14, Node 24.22.1).
+    - The subagent cases delete their session at the end, since a subagent's files go to Pi's agent directory, outside the scratch store.
     - The catalog refresh cases are hermetic: the adapter inherits no host environment beyond `PATH` and `TMPDIR`, gets a scratch agent dir as its home, a fake key, and a local forward proxy that terminates TLS for the hosts they use under a certificate only the child trusts and refuses any other, so they spend no tokens and reach no vendor host.
     - The three cancel cases hold the turn open with a `sleep 30` bash call and cancel on the `tool_call` update: a long streamed reply can arrive from the provider as one burst with the settle right behind it, which is how they failed on 2026-09-21.
 - [x] Distribution: one `pi-acp.zip` (the `pi-acp` executable, a hashbang bundle, plus LICENSE and NOTICE) on GitHub Releases, no npm. Needs Node 22.19+ on PATH and `PI_ACP_PI_BIN`.

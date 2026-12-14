@@ -21,6 +21,9 @@
     - `SessionConfigOptionCategory` includes `thought_level` (docs/todos.md, the Config options entry under Delivered)
     - `notice` session update (stable since schema v1.25.0): sent only to a client that advertises `clientCapabilities.session.notices` (docs/todos.md, the Other extension UI requests entry)
     - Session notices RFD: https://agentclientprotocol.com/rfds/session-notices
+    - Subagents (stable v1, gated on `clientCapabilities.subagents`; baseline in v2): `subagent_update`, `session_message`, `session` tool call content, and in v2 a `StateUpdate` with `background` (docs/todos.md, the Subagents entry under Planned)
+        - Protocol docs: https://agentclientprotocol.com/protocol/v1/subagents and https://agentclientprotocol.com/protocol/v2/subagents
+        - The v2 module doc (`dist/v2/acp.d.ts`) carries the replay, `background` and restricted-method rules for subagent sessions
     - `ToolCall.name` (stable since 1.5.0): Pi's tool name, on the `tool_call` only
     - `ndJsonStream` caps one incoming message at `maxMessageBytes` (since 1.5.1, default 32 MiB); the adapter passes no override, and a larger message errors the stream, which ends the connection
     - ACP v2 (Preview) from `@agentclientprotocol/sdk/experimental/v2/unstable`: the v2 agent app, its method names and guards, and `agentProtocolRouter`
@@ -66,6 +69,13 @@ Shell tools (`bash`, `powershell`) render as terminal entries via the Zed `_meta
     - Extensions
         - `src/core/extensions/types.ts`, `docs/extensions.md` (Tool Events): `tool_call` handler contract (`{ block, reason, terminate }`), `ctx.ui.select/confirm/input/editor`
         - `examples/extensions/permission-gate.ts`: permission prompt from a `tool_call` handler
+        - `docs/extensions.md` (Custom Tools, `pi.sendMessage`, `pi.appendUsage`): what the subagent extension uses
+            - `pi.registerTool` with a plain JSON-schema `parameters` and `execute(toolCallId, params, signal, onUpdate, ctx)`
+            - A custom message with `triggerTurn`, which starts a run on an idle session and queues behind a running one (`src/core/agent-session.ts` `sendCustomMessage`)
+            - `pi.appendUsage`, usage a session's own messages do not carry, counted by `get_session_stats`
+        - `src/modes/rpc/rpc-mode.ts` `createDialogPromise`: a dialog has no timeout unless one is passed, several can be pending, and one given a `signal` ends on abort with no message to the RPC host
+        - `packages/agent/src/agent-loop.ts` `executeToolCallsParallel`: one message's tool calls are all announced, then run concurrently
+        - `src/core/session-manager.ts` `CustomMessageEntry`: the `custom_message` entry a fork cuts a self-started turn at
         - `src/core/http-dispatcher.ts`: `configureHttpDispatcher`, the undici global dispatcher Pi installs at startup and again after extensions load (`src/main.ts`), which the origin overrides extension wraps; `src/core/extensions/runner.ts` `emitBeforeProviderHeaders`, the per-call hook that re-wraps it
         - `src/core/source-info.ts`: `builtin:<name>` extension paths (`builtin:mcp`, `builtin:llama.cpp`), whose commands `get_commands` reports with `sourceInfo.source` `builtin`
     - MCP (built in since 0.99.0)
@@ -76,6 +86,7 @@ Shell tools (`bash`, `powershell`) render as terminal entries via the Zed `_meta
         - `packages/mcp`: Pi's own MCP client (stdio and streamable HTTP; no SSE)
     - CLI
         - `src/cli/args.ts`: flags consumed at spawn: `--mode rpc`, `--session`, `--session-id`, `--session-dir`, `--extension` / `-e`, `--no-extensions`, `--model`, `--thinking`, `--name`
+        - `src/main.ts`: `--session-dir` outranks `PI_CODING_AGENT_SESSION_DIR` and the `sessionDir` setting, which keeps a subagent's files in its own directory
         - `src/cli/auth-command.ts`: `pi auth check --provider`, the only non-interactive credential check
     - Prompt templates
         - `src/core/prompt-templates.ts`, `src/utils/frontmatter.ts`: the `argument-hint` parse the adapter mirrors

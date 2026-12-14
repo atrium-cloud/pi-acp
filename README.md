@@ -19,6 +19,8 @@ The release is a single executable, `pi-acp`; put it on PATH or point your ACP c
 - `PI_ACP_MANUAL_SESSION_TITLES`: set to `1`, pi-acp leaves an unnamed session unnamed and lists it with a `null` title, so only `/name` or a Pi extension names a session; unset, pi-acp names an unnamed session from the first line of its first prompt; a launch env request sets or unsets it like any other variable.
 - `PI_ACP_WARM_SPARE_MAX_AGE_MS`: keeps one Pi subprocess started ahead for the next `session/new` with the same cwd and MCP servers, stopped at this age; off when unset.
 - `PI_ACP_IDLE_TIMEOUT_MS`: stops a session's Pi subprocess once the session has had no request in flight for this long, and relaunches it on the session's next prompt, config change or load; off when unset.
+- `PI_ACP_SUBAGENTS`: set to `0`, sessions get no subagent tools; unset or `1`, a session's agent can start subagents; a launch env request sets or unsets it like any other variable, for sessions started afterward.
+- `PI_ACP_SUBAGENT_LIMIT`: how many subagents one session runs at once; default 5, and `0` lifts the limit; a launch env request sets or unsets it for every subagent started afterward, in open sessions too.
 - `PI_TIMING`: Pi's own startup profiling switch; with it set to `1`, pi-acp also logs the Pi launch and a startup timing line for each session start and each wake to stderr.
 
 ## ACP support
@@ -26,6 +28,8 @@ The release is a single executable, `pi-acp`; put it on PATH or point your ACP c
 The adapter supports rich prompts, streamed message and tool updates, permissions, model and thinking-level configuration, slash commands, MCP servers (stdio, streamable HTTP) through Pi's own MCP support, session list/resume/load/close/delete, and forks either from the last settled turn or at the session cursor of an earlier prompt.
 
 The adapter refreshes Pi's model catalog in a Pi subprocess of its own, 60 s after it starts and hourly after that, so each session started afterward offers the models Pi saved from the latest refresh.
+
+A session's agent can delegate work to subagents with four tools the adapter adds: `start_subagent`, `message_subagent`, `list_subagents` and `wait_subagent`. Each subagent is a Pi session of its own with the same tools, MCP servers and permission prompts, running in the background on the session's model and thinking level unless the agent is told otherwise; its result comes back to the agent as a message, and its cost counts in the session's total. A client that advertises the ACP `subagents` capability sees each subagent as a session of its own; any other client sees the four tool calls and their results.
 
 A parent process can change provider credentials without restarting the adapter: the `_acpStack/launch_env` request, advertised as `agentCapabilities._meta.acpStack.launchEnv`, sets the env and hidden providers of every later Pi launch. Each session's Pi is stopped once no request is in flight, and the session's next prompt, config change or load relaunches it on the new env.
 

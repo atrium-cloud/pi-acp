@@ -56,3 +56,19 @@ With `PI_ACP_WARM_SPARE_MAX_AGE_MS` set, a `session/new` that matches the spare'
 With `PI_ACP_IDLE_TIMEOUT_MS` set, a session with no request in flight for that long has its Pi subprocess stopped, and its next prompt, config change or `session/load` relaunches one on the same session; a `session/resume` answers from what the adapter kept and relaunches nothing. The first such request pays a cold start. While the subprocess is stopped, extension background work stops and the session's MCP servers are disconnected; the woken subprocess connects them again, and a server that fails to connect is reported again on each wake. Pi's prompt cache warming between runs (`cacheWarming: "idle"`, the default since Pi 1.5.1) stops with the subprocess. A woken Pi re-reads its settings, `AGENTS.md`, skills, prompt templates and models, so commands or options that changed meanwhile reach the client as `available_commands_update` or `config_option_update`. Where the woken Pi's model, thinking level or session name differs from the session's, the adapter re-applies it, and `allow_always` grants live in the adapter, so they are kept. A session woken before its first prompt is filed under the wake's timestamp, not its creation's.
 
 A launch env request stops every session's Pi subprocess the same way, each once no request is in flight, whether or not `PI_ACP_IDLE_TIMEOUT_MS` is set.
+
+## Subagents run as Pi subprocesses of their own
+
+Each subagent is one more Pi subprocess (about 135 MB resident) that stays up, idle, after its turn so the agent can message it again; `PI_ACP_IDLE_TIMEOUT_MS` stops an idle one like any session, and closing the session stops them all. `PI_ACP_SUBAGENT_LIMIT` bounds how many run at once per session, and the number a session starts over its life is unbounded.
+
+A subagent has the session's tools, MCP servers and permission prompts and no subagent tools of its own, so delegation is one level deep. A Pi extension installed in the user's agent directory loads in a subagent as in any Pi, including one that adds its own delegation tool.
+
+The agent can also run `pi` from the shell tool. That goes through the permission prompt like any command, and a Pi started that way runs outside the adapter: its tools are unprompted, its cost is uncounted and the client sees only the command's output.
+
+## Subagent results and the client's view
+
+A finished subagent's result reaches the agent as a message that starts a turn when the agent is idle. A client that advertises the ACP `subagents` capability receives that turn with no prompt pending. A client without it has its `session/prompt` kept open until the session's subagents and their result turns are done, so it accepts no new prompt meanwhile; cancelling answers the prompt and stops the subagents.
+
+A result the agent takes with `wait_subagent` is a tool result, which leaves no result message in the session, so a `session/load` replays that subagent's own history and no reply from it. A subagent's replayed history is its stored branch in full, while the session's own replay follows Pi's compacted view; a `start_subagent` call compacted out of the session replays without its subagent.
+
+With a client that names its own sessions (`PI_ACP_MANUAL_SESSION_TITLES`), the adapter still names each subagent's Pi session with its title, since that stored name is how a session opened again lists its subagents.
