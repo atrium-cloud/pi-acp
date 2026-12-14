@@ -10,6 +10,8 @@ import {
   AGENT_NAME,
   BUILTIN_COMMANDS,
   CURSOR_ID_PREFIX,
+  FORK_INSTRUCTIONS_ENTRY_TYPE,
+  FORK_INSTRUCTIONS_MAX_BYTES,
   JSONRPC_INTERNAL_ERROR,
   JSONRPC_INVALID_PARAMS,
   PI_SESSION_ARG,
@@ -771,6 +773,90 @@ describe('session/fork', () => {
     await expect(forkAt(server, sink, cursorId)).rejects.toMatchObject({
       code: JSONRPC_INVALID_PARAMS,
       message: expect.stringContaining(cursorId),
+    })
+    expect(readdirSync(sessionDirForCwd(root, CWD))).toEqual([basename(parentPath)])
+    expect(fake.spawns).toEqual([])
+  })
+
+  // ── Fork instructions ───────────────────────────────────────────────────────
+
+  const INSTRUCTIONS = 'This is a side session. Read, search and answer by default.'
+
+  function forkWithInstructions(server: PiAcpServer, sink: ClientSink, forkInstructions: unknown) {
+    return server.forkSession({ params: { sessionId: SESSION_ID, cwd: CWD, _meta: { acpStack: { forkInstructions } } }, sink })
+  }
+
+  it('ends the fork with the instructions as a hidden entry under its leaf, which a replay leaves out', async () => {
+    writeSession(CWD, SESSION_ID, PARENT_TREE)
+    // What Pi answers for the fork: the active branch, then the instructions as a custom message.
+    const spec = makeSpec({
+      sessionIdFromSessionFile: true,
+      messages: [
+        { role: 'user', content: 'first' },
+        { role: 'assistant', content: [{ type: 'text', text: 'answer one' }] },
+        { role: 'user', content: 'retry' },
+        { role: 'assistant', content: [{ type: 'text', text: 'answer three' }] },
+        { role: 'custom', customType: FORK_INSTRUCTIONS_ENTRY_TYPE, content: INSTRUCTIONS, display: false, timestamp: 1 },
+      ] as never,
+      entries: () => readEntries(forkSpawn(fake, 0).path).slice(1),
+    })
+    const { fake, server, sink, notify } = makeServer(spec)
+    server.initialize(CURSORS_INIT_REQUEST)
+
+    const fork = await forkWithInstructions(server, sink, INSTRUCTIONS)
+    expect(readEntries(forkSpawn(fake, 0).path).slice(1)).toEqual([
+      ...PARENT_TREE,
+      {
+        type: 'custom_message',
+        customType: FORK_INSTRUCTIONS_ENTRY_TYPE,
+        content: INSTRUCTIONS,
+        display: false,
+        id: expect.any(String),
+        parentId: 'a3',
+        timestamp: expect.any(String),
+      },
+    ])
+
+    await flushAnnouncements()
+    notify.mockClear()
+    await server.loadSession({ params: { sessionId: fork.sessionId, cwd: CWD, mcpServers: [] }, sink })
+    const updates = notify.mock.calls.map((call) => (call[1] as acp.SessionNotification).update)
+    expect(updates.map((update) => update.sessionUpdate)).toEqual([
+      'user_message_chunk',
+      'cursor_update',
+      'agent_message_chunk',
+      'user_message_chunk',
+      'cursor_update',
+      'agent_message_chunk',
+    ])
+    expect(updates.flatMap((update) => (update.sessionUpdate === 'cursor_update' ? [update.cursorId] : []))).toEqual([
+      `${CURSOR_ID_PREFIX}u1`,
+      `${CURSOR_ID_PREFIX}u3`,
+    ])
+  })
+
+  it.each([
+    ['empty', ''],
+    ['null', null],
+  ])('writes no entry for %s instructions', async (_case, forkInstructions) => {
+    writeSession(CWD, SESSION_ID, PARENT_TREE)
+    const { fake, server, sink } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
+
+    await forkWithInstructions(server, sink, forkInstructions)
+
+    expect(readEntries(forkSpawn(fake, 0).path).slice(1)).toEqual(PARENT_TREE)
+  })
+
+  it.each([
+    ['are not a string', 42],
+    ['exceed the byte limit', 'é'.repeat(FORK_INSTRUCTIONS_MAX_BYTES / 2 + 1)],
+  ])('rejects instructions that %s, writing no fork file and spawning nothing', async (_case, forkInstructions) => {
+    const parentPath = writeSession(CWD, SESSION_ID, PARENT_TREE)
+    const { fake, server, sink } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
+
+    await expect(forkWithInstructions(server, sink, forkInstructions)).rejects.toMatchObject({
+      code: JSONRPC_INVALID_PARAMS,
+      message: expect.stringContaining('forkInstructions'),
     })
     expect(readdirSync(sessionDirForCwd(root, CWD))).toEqual([basename(parentPath)])
     expect(fake.spawns).toEqual([])

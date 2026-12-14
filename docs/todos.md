@@ -386,6 +386,10 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - A `cursorId` that names no user entry on the parent's current branch (the one ending at the file's last entry) is `invalid_params`, never a whole-session fork.
         - The fork announces its own cursors; the parent's ids happen to name the same copied entries.
         - Verified live against Pi 1.10.0.
+    - Fork instructions: `_meta.acpStack.forkInstructions` on `session/fork`, advertised as `agentCapabilities._meta.acpStack.forkInstructions` on v1.
+        - The text ends the fork's file as one Pi `custom_message` entry (`customType` `pi-acp-fork-instructions`, `display: false`), parented on the fork's leaf, so the model reads it before the fork's first prompt.
+        - A replay leaves it out: Pi returns it as a `custom` message, which has no ACP update, and it carries no cursor.
+        - `null` or an empty string adds no entry; a non-string or one over 8 KiB of UTF-8 is `invalid_params`, refused before any file is written.
 - [x] MCP through Pi's built-in support (Pi 0.99.0; the adapter's own bundled MCP client, shipped 2026-08-29, was dropped on 2026-09-30)
     - A pi-acp-owned Pi extension of a few lines, built from a source string like the gate and loaded with a second `-e` by a session whose request carries servers, calls `pi.registerMcpServer(name, config)` for each server; Pi's built-in `builtin:mcp` extension connects them on `session_start` and registers their tools as `mcp__<server>__<tool>`, every call running through Pi's tool pipeline.
     - The translated server list is handed over in `PI_ACP_MCP_SERVERS`, which the extension parses and deletes as its first action: Pi spawns every stdio server with the whole `process.env`, so an undeleted payload would hand each server every other server's headers and env.

@@ -364,6 +364,7 @@ export const SESSION_DIR_WRAP = '--'
 export const SESSION_ENTRY_TYPE_HEADER = 'session'
 export const SESSION_ENTRY_TYPE_INFO = 'session_info'
 export const SESSION_ENTRY_TYPE_MESSAGE = 'message'
+export const SESSION_ENTRY_TYPE_CUSTOM_MESSAGE = 'custom_message'
 /** Pi's current session file version, written into a fork's header. */
 export const SESSION_FILE_VERSION = 3
 /** Reopens a stored session; the value is always an absolute `.jsonl` path,
@@ -399,6 +400,17 @@ export const LAUNCH_ENV_METHOD = '_acpStack/launch_env'
 // or value holding one is refused before it gets there.
 export const LAUNCH_ENV_NAME_PATTERN = /^[^=\0]+$/
 export const LAUNCH_ENV_VALUE_PATTERN = /^[^\0]*$/
+
+// ── Fork instructions (`session/fork` extension field) ────────────────────────
+//
+// `_meta.acpStack.forkInstructions` on a `session/fork` request becomes a hidden
+// Pi `custom_message` entry at the end of the fork's file, which the model reads
+// and no client sees. Advertised as `agentCapabilities._meta.acpStack.forkInstructions`.
+
+export const META_KEY_FORK_INSTRUCTIONS = 'forkInstructions'
+export const FORK_INSTRUCTIONS_ENTRY_TYPE = 'pi-acp-fork-instructions'
+/** UTF-8 bytes. */
+export const FORK_INSTRUCTIONS_MAX_BYTES = 8_192
 
 // ── ACP / JSON-RPC ────────────────────────────────────────────────────────────
 //

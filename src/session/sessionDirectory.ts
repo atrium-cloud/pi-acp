@@ -8,11 +8,13 @@ import {
   DEFAULT_PI_AGENT_DIR_SEGMENTS,
   ENV_PI_AGENT_DIR,
   ENV_PI_SESSION_DIR,
+  FORK_INSTRUCTIONS_ENTRY_TYPE,
   PI_SESSIONS_DIR_NAME,
   PI_SETTINGS_FILE_NAME,
   PROMPT_KEY_ENTRY_TYPE,
   SESSION_DIR_WRAP,
   SESSION_ENTRY_TYPE_CUSTOM,
+  SESSION_ENTRY_TYPE_CUSTOM_MESSAGE,
   SESSION_ENTRY_TYPE_HEADER,
   SESSION_ENTRY_TYPE_INFO,
   SESSION_ENTRY_TYPE_MESSAGE,
@@ -104,6 +106,8 @@ export interface WriteForkFileOptions {
   readonly entries: readonly SessionFileEntry[]
   /** The fork's own cwd, which decides where the file lands. */
   readonly cwd: string
+  /** Model context for the fork, stored as a hidden entry after the copied ones. */
+  readonly instructions?: string | undefined
 }
 
 export interface ForkFile {
@@ -410,14 +414,27 @@ export function writeForkFile(options: WriteForkFileOptions): ForkFile {
     parentSession: resolve(options.parentPath),
   }
 
+  const nodes = options.entries.filter((entry) => entry.type !== SESSION_ENTRY_TYPE_HEADER)
+  const instructions = options.instructions === undefined ? [] : [instructionsEntry(options.instructions, nodes.at(-1), timestamp)]
   // One write: a per-entry append would hold the event loop, and with it every
   // other session's RPC traffic, for the length of a long parent.
-  const body = options.entries
-    .filter((entry) => entry.type !== SESSION_ENTRY_TYPE_HEADER)
-    .map((entry) => serializeEntry(entry))
-    .join('')
+  const body = [...nodes, ...instructions].map((entry) => serializeEntry(entry)).join('')
   writeFileSync(path, serializeEntry(header) + body, { encoding: FILE_ENCODING, flag: FORK_FILE_WRITE_FLAG })
   return { path, id }
+}
+
+/** Shaped as Pi's own `appendCustomMessageEntry` writes it, under the leaf Pi
+ * adopts on open, so it ends the active branch. */
+function instructionsEntry(content: string, leaf: SessionFileEntry | undefined, timestamp: string): unknown {
+  return {
+    type: SESSION_ENTRY_TYPE_CUSTOM_MESSAGE,
+    customType: FORK_INSTRUCTIONS_ENTRY_TYPE,
+    content,
+    display: false,
+    id: uuidv7(),
+    parentId: typeof leaf?.id === 'string' ? leaf.id : null,
+    timestamp,
+  }
 }
 
 /** The parent's entries up to its last settled turn. Pi appends a turn's user

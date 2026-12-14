@@ -36,12 +36,14 @@ import {
   CATALOG_REFRESH_STARTUP_DELAY_MS,
   ENV_MANUAL_SESSION_TITLES,
   ENV_PROVIDER_MODELS,
+  FORK_INSTRUCTIONS_MAX_BYTES,
   JSONRPC_INTERNAL_ERROR,
   JSONRPC_INVALID_PARAMS,
   LAUNCH_ENV_METHOD,
   LAUNCH_ENV_NAME_PATTERN,
   LAUNCH_ENV_VALUE_PATTERN,
   META_KEY_ACP_STACK_NAMESPACE,
+  META_KEY_FORK_INSTRUCTIONS,
   META_KEY_LAUNCH_ENV,
   META_KEY_PROMPT_CURSOR_ID,
   parseManualSessionTitles,
@@ -273,7 +275,7 @@ export class PiAcpServer {
           close: {},
           delete: {},
         },
-        _meta: { [META_KEY_ACP_STACK_NAMESPACE]: { [META_KEY_LAUNCH_ENV]: {} } },
+        _meta: { [META_KEY_ACP_STACK_NAMESPACE]: { [META_KEY_LAUNCH_ENV]: {}, [META_KEY_FORK_INSTRUCTIONS]: {} } },
       },
     }
   }
@@ -362,6 +364,7 @@ export class PiAcpServer {
   async forkSession(context: { params: ForkSessionRequest; sink: ClientSink }): Promise<ForkSessionResponse> {
     const request = context.params
     validateSessionRequest(request)
+    const instructions = forkInstructions(request._meta)
 
     // Same lookup as an open; no header-cwd equality, since forking a session
     // into another project directory is the point of the method.
@@ -382,7 +385,7 @@ export class PiAcpServer {
       cursorId === undefined
         ? settledEntries(parentEntries, parentHasUnsettledTurn)
         : cursorCut(parentEntries, cursorId, request.sessionId)
-    const fork = writeForkFile({ dirs: this.options.sessionDirs, parentPath, entries, cwd: request.cwd })
+    const fork = writeForkFile({ dirs: this.options.sessionDirs, parentPath, entries, cwd: request.cwd, instructions })
 
     let established: EstablishedSession
     try {
@@ -675,6 +678,20 @@ function cursorCut(
     throw invalidParams(`cursor "${cursorId}" is not one session "${sessionId}" announced`)
   }
   return branchEntriesBefore(entries, entryId)
+}
+
+/** `_meta.acpStack.forkInstructions`, `null` and an empty string being none. The
+ * text is prompt-like, so a refusal never echoes it. */
+function forkInstructions(meta: unknown): string | undefined {
+  const namespace = isRecord(meta) ? meta[META_KEY_ACP_STACK_NAMESPACE] : undefined
+  const value = isRecord(namespace) ? namespace[META_KEY_FORK_INSTRUCTIONS] : undefined
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'string' || Buffer.byteLength(value) > FORK_INSTRUCTIONS_MAX_BYTES) {
+    throw invalidParams(
+      `_meta.${META_KEY_ACP_STACK_NAMESPACE}.${META_KEY_FORK_INSTRUCTIONS} must be a string of at most ${FORK_INSTRUCTIONS_MAX_BYTES} UTF-8 bytes`,
+    )
+  }
+  return value === '' ? undefined : value
 }
 
 function toSessionInfo(info: SessionFileInfo, manualSessionTitles: boolean): SessionInfo {

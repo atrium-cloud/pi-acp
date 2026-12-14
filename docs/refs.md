@@ -15,6 +15,7 @@
     - Authoritative method list: `dist/v1/methods.d.ts` `methods`, which `dist/v1/acp.d.ts` and `dist/v1/unstable/acp.d.ts` re-export
     - The connection reads one incoming message per event-loop task, so a message takes effect before the next is dispatched (`dist/core/jsonrpc.js` `nextTask`)
     - `session/fork` (unstable): the whole session by default, or cut at a `cursorId` from a `cursor_update` (unstable, `clientCapabilities.session.cursors`) or from the `_meta.acpStack.promptCursorId` extension field of a `session/prompt` response (docs/todos.md, the Fork entry under Delivered)
+        - `_meta.acpStack.forkInstructions` on the request, advertised as `agentCapabilities._meta.acpStack.forkInstructions`, is stored as a hidden Pi `custom_message` entry ending the fork (same entry)
     - `_acpStack/launch_env`: an extension request, registered with the SDK's custom-method `onRequest` and advertised as `agentCapabilities._meta.acpStack.launchEnv` (docs/todos.md, the Launch env entry under Delivered)
     - `usage_update`: the cost spent since the previous update rides the `_meta.acpStack.turnCost` extension field as an amount and currency (docs/todos.md, the Usage entry under Delivered)
     - `SessionConfigOptionCategory` includes `thought_level` (docs/todos.md, the Config options entry under Delivered)
@@ -61,6 +62,7 @@ Shell tools (`bash`, `powershell`) render as terminal entries via the Zed `_meta
         - `src/core/output-guard.ts`: stdout is reserved for protocol frames; stray writes go to stderr
     - Sessions
         - `src/core/session-manager.ts`: `SessionHeader` (`id`, `cwd`, `parentSession`), the `<sessions-dir>/<encoded-cwd>/<timestamp>_<id>.jsonl` layout, `SessionManager.list` / `listAll`; `_hasConversation` is the rule that creates the file at the first user message (since 0.99.0)
+        - `src/core/session-manager.ts` `CustomMessageEntry` and `sessionEntryToContextMessages`, with `src/core/messages.ts` `convertToLlm`: a `custom_message` entry on the branch reaches the model as a user message whatever its `display`, which the fork instructions rely on
     - Extensions
         - `src/core/extensions/types.ts`, `docs/extensions.md` (Tool Events): `tool_call` handler contract (`{ block, reason, terminate }`), `ctx.ui.select/confirm/input/editor`
         - `examples/extensions/permission-gate.ts`: permission prompt from a `tool_call` handler
