@@ -39,8 +39,14 @@ Shell tools (`bash`, `powershell`) render as terminal entries via the Zed `_meta
 - `tool_call`: titled by the verbatim command; carries `content: [{ type: 'terminal', terminalId: <toolCallId> }]` and `_meta.terminal_info { terminal_id, cwd }` (the session cwd, where Pi runs every command). Terminal id == tool call id.
 - A call whose partial result names an output log (`details.logPath`, from the background bash extension) streams from that log.
     - While running: the adapter tails the file and sends its new bytes as `_meta.terminal_output_delta { terminal_id, data }` (append), ANSI intact, in UTF-8-safe chunks of at most 1 MiB. Pi's snapshots for the call are ignored.
-    - At the end: the rest of the log as deltas, then `_meta.terminal_exit` with no `terminal_output`. A backgrounded call ends `completed` with `_meta.acpStack.backgrounded: true` and no `terminal_exit`.
+    - At the end: the rest of the log as deltas, then `_meta.terminal_exit` with no `terminal_output`.
     - A log that cannot be read ends the call as a call without a log does.
+- A backgrounded call (the extension moved its process to the background) ends `completed` with `_meta.acpStack.backgrounded: true` and no `terminal_exit`.
+    - Its terminal stays open: deltas from the log keep arriving outside any turn.
+    - The process's exit entry (a Pi `custom` entry, `customType` `pi-acp.bash-exit`) sends the rest of the log, then a `tool_call_update` carrying only `_meta.terminal_exit`.
+    - A process that exits before its call's end update gets that `terminal_exit` right after the end update.
+    - `exit_code` is null for a killed process, and for every running one when Pi dies.
+- A subagent's shell calls carry the same keys on the subagent's own session id.
 - A call without a log, while running, per `tool_execution_update`: `_meta.terminal_output_delta { terminal_id, data }` (append), the new tail of Pi's cumulative snapshot, ANSI intact. Once the snapshot stops extending the previous one (Pi's accumulator drops scrolled-off lines), `_meta.terminal_output` is sent instead (replace).
 - A call without a log, at the end: `_meta.terminal_output` (full snapshot, replace) and `_meta.terminal_exit { terminal_id, exit_code, signal }` (`signal` always null).
 - Exit code: Pi's appended `Command exited with code N` line is parsed into `exit_code` and removed from `data`; the `(no output)` placeholder becomes empty `data`; a failure without the line (denied, aborted, timed out) reports exit 1.
@@ -50,6 +56,15 @@ Shell tools (`bash`, `powershell`) render as terminal entries via the Zed `_meta
     - `PI_ACP_TERMINAL_REPLAY=tail` (the default) replays the last `PI_ACP_TERMINAL_REPLAY_LINES` lines (default 2000).
     - `PI_ACP_TERMINAL_REPLAY=full` replays the whole log.
     - A call whose log is gone replays its result text.
+    - A backgrounded call replays its stored exit entry as `terminal_exit`, nothing while its process still runs, and a null `exit_code` otherwise.
+    - A running terminal replays what its tailer has sent; live output and exits wait for the replay and follow it.
+- ACP v2 (`src/turn/v2Mappers.ts`, `src/server/V2ClientSink.ts`) turns the same keys into terminal updates.
+    - `terminal_info`: a `terminal_update { terminalId, command, cwd }` ahead of the tool call, which keeps its `terminal` content.
+    - `terminal_output_delta`: `terminal_output_chunk`; `terminal_output`: `terminal_update.output`; both carry base64 of the text's UTF-8 bytes.
+    - The backgrounded flag: `terminal_update` with `capabilities.cancel`.
+    - `terminal_exit`: `terminal_update` with `exitStatus` and `capabilities: null`, after the tool call update.
+    - A session's `state_update`s list its running background terminals in `background`, beside its subagents, from its first background terminal or subagent on; a subagent's terminals ride the subagent's own state.
+    - `terminal/cancel` on the session's id or a subagent's stops a running one through the extension's hidden `pi-acp-bash-kill` command.
 
 ## Pi Agent
 
@@ -79,9 +94,13 @@ Shell tools (`bash`, `powershell`) render as terminal entries via the Zed `_meta
     - Extensions
         - `src/core/extensions/types.ts`, `docs/extensions.md` (Tool Events): `tool_call` handler contract (`{ block, reason, terminate }`), `ctx.ui.select/confirm/input/editor`
         - `examples/extensions/permission-gate.ts`: permission prompt from a `tool_call` handler
+        - `src/core/extensions/loader.ts`: the import mapping that hands a `-e` extension Pi's own copies of `typebox` and `@earendil-works/pi-coding-agent`, which the background bash bundle leaves external
+        - `src/core/extensions/types.ts` `ExtensionAPI.getSettings` (the user's `shellPath` and `shellCommandPrefix`, which the background bash extension passes to Pi's bash) and `appendEntry` (emits `entry_appended` at once, idle or mid-turn)
+        - `src/core/settings-manager.ts` `getShellPath`: Pi's own getter normalizes the path (`src/utils/paths.ts` `normalizePath`), which `getSettings()` bypasses
         - `docs/extensions.md` (Custom Tools, `pi.sendMessage`, `pi.appendUsage`): what the subagent extension uses
             - `pi.registerTool` with a plain JSON-schema `parameters` and `execute(toolCallId, params, signal, onUpdate, ctx)`
             - A custom message with `triggerTurn`, which starts a run on an idle session and queues behind a running one (`src/core/agent-session.ts` `sendCustomMessage`)
+            - With `deliverAs: 'steer'`, which the background bash exit message uses, it is steered into a running run; `clearQueue` drops it with the rest of the queue
             - `pi.appendUsage`, usage a session's own messages do not carry, counted by `get_session_stats`
         - `src/modes/rpc/rpc-mode.ts` `createDialogPromise`: a dialog has no timeout unless one is passed, several can be pending, and one given a `signal` ends on abort with no message to the RPC host
         - `packages/agent/src/agent-loop.ts` `executeToolCallsParallel`: one message's tool calls are all announced, then run concurrently
@@ -102,7 +121,10 @@ Shell tools (`bash`, `powershell`) render as terminal entries via the Zed `_meta
         - `src/core/prompt-templates.ts`, `src/utils/frontmatter.ts`: the `argument-hint` parse the adapter mirrors
     - Tools
         - `src/core/tools/edit.ts`: `EditToolDetails` (`diff`, `patch`, `firstChangedLine`) behind the ACP `diff` content block
+        - `src/core/tools/bash.ts`: `BashOperations`, `createBashToolDefinition`, `createLocalBashOperations`, all exported from the package root; the background bash extension runs Pi's own bash tool over its own `exec`
+        - `src/core/tools/output-accumulator.ts`: the temp file Pi's bash writes once output passes its line or byte limit
 - `yaml` 2.9.1: parses a prompt template's frontmatter, as Pi does (Pi pins 2.9.0)
+- `typebox` 1.3.27, a dev dependency pinned to the version Pi depends on: the background bash extension imports it as a value, and typecheck and unit tests need it; inside Pi the loader supplies Pi's own copy
 
 ## MCP
 

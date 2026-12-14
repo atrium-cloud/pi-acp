@@ -35,7 +35,7 @@
     - Pi does not check the process `cwd` against the header `cwd` on `--session` (it adopts the header cwd); the adapter enforces the equality before spawning and refuses a mismatch with `invalid_params`.
     - Pi's RPC mode has no id resolution; only an absolute path is ever passed. A bare id on the CLI can resolve as a "global" match and trigger Pi's interactive fork confirmation on stdin, which is why the path form is used.
     - A session whose header `cwd` no longer exists makes Pi exit 1 at open with a stderr message; the adapter reports it through the existing start-failure path (a missing request cwd fails at spawn the same way `session/new` does).
-    - Pi has no delete API; its docs bless removing the `.jsonl`. Delete is a plain `unlink`.
+    - Pi has no delete API; its docs bless removing the `.jsonl`. Delete is a plain `unlink`, plus removal of the session's `.bash` log directory.
 
 ## Known limits
 
@@ -73,7 +73,8 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - [x] Baseline for an idle session: `initialize`, `session/new`, `session/list`, `session/close`, `session/delete`, `session/set_config_option`, `session/prompt`, `session/cancel`, `state_update` with usage on `idle`, tool-call upserts, permission requests.
         - [x] `session/resume` with `replayFrom`, `replay_complete` and the state snapshot.
         - [x] Prompts during active work, and `idempotencyKey`.
-        - [ ] `terminal_update` / `terminal_output_chunk` and v2 diffs.
+        - [x] `terminal_update` / `terminal_output_chunk`, the `background` list and `terminal/cancel` (the Background bash entry under Delivered).
+        - [ ] v2 diffs.
         - [ ] Unstable v2: `session/fork`, cursors, `session/set_title`.
         - [ ] A v2 live tier, docs, and `auto` as the `PI_ACP_PROTOCOL` default.
             - [ ] Validate every v2 frame in tests against the SDK's v2 JSON schema.
@@ -229,71 +230,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - Several dialogs can be pending at once, each under its own id, with no timeout unless one is passed.
         - A dialog ends on abort only when it is given the tool's `signal`, and `abort` waits for every `execute` to return.
         - Two extensions registering one tool name stop Pi at startup in RPC mode.
-- [ ] Background bash and full-scrollback terminals: shell commands keep running while the agent works, and every shell call is a live terminal holding its complete output.
-    - Tools
-        - A pi-acp-owned Pi extension replaces the built-in `bash` and registers four companion tools.
-        - `bash` runs through Pi's own bash tool definition and local shell operations, so its model-facing text and truncation stay Pi's.
-            - `background: true` moves the command to the background at once.
-            - A foreground command still running at the threshold moves to the background on its own.
-            - A backgrounded call returns the process id and the last lines of output.
-        - `bash_output` pages a process's log by line, with `offset`, `limit` and a `pattern` filter.
-        - `bash_wait` waits for a process to end, up to a timeout.
-        - `bash_kill` stops a process and returns its final state.
-        - `bash_list` lists the session's processes, newest first.
-        - A process id is short and minted by the extension; a provider's tool call id can run past 400 characters and contain `/`.
-        - The companion tools run ungated; `bash` stays behind the permission gate.
-    - Runtime
-        - The extension is TypeScript in `src/extensions/`, bundled by esbuild, embedded in `dist/index.js` and written to the adapter's temp directory at startup, so the release stays one file.
-        - Each process writes its raw output to `<session file without .jsonl>.bash/<process id>.log`.
-            - One log stops at 64 MiB with a marker line; the process keeps running.
-            - A session's logs total 512 MiB at most; the oldest logs of ended processes go first.
-            - A session without a file logs under the system temp directory.
-        - The companion tools and the size cap read the log directory, so they serve processes started before a Pi relaunch.
-        - A process ending writes a custom session entry, then sends the agent a message with `pi.sendMessage` and `triggerTurn`, which starts a turn on an idle session.
-            - The entry carries the process id, exit code and duration, and is what the adapter acts on.
-            - Pi's `clear_queue` drops a steered custom message, so the message only informs the agent.
-        - A call that ends by abort or timeout returns an error result carrying its log path, like every other result.
-        - `session_shutdown` stops every running process.
-        - A model-given `timeout` applies to a backgrounded command too.
-    - Settings
-        - `PI_ACP_BASH_AUTO_BACKGROUND_SECONDS`: the threshold; default 120, `0` turns automatic backgrounding off.
-        - `PI_ACP_TERMINAL_REPLAY`: how much of a log `session/load` replays; `tail` (the default) or `full`.
-        - `PI_ACP_TERMINAL_REPLAY_LINES`: the lines `tail` replays from the end of each log; default 2000, the line limit of the result's content block.
-        - The live stream is complete under either value.
-    - ACP surface
-        - A shell call whose first partial result names a log streams from that log: the adapter tails the file and sends `terminal_output_delta`s, with no closing `terminal_output` replace.
-        - A shell call without a log, such as one from another extension's `bash`, keeps today's snapshot path.
-        - A backgrounded call ends `completed` with a backgrounded `_meta` flag and no `terminal_exit`; its terminal keeps receiving deltas outside any turn.
-        - The exit entry sends the remaining output and `terminal_exit` on the call's terminal.
-        - A session with a running background terminal stays out of idle teardown.
-        - `session/load` replays each shell call's log, its last lines or the whole of it by `PI_ACP_TERMINAL_REPLAY`, and a stored exit entry as its `terminal_exit`; a call whose log is gone replays its result text.
-        - `session/delete` removes the session's log directory with its file.
-        - v2: `terminal_update` and `terminal_output_chunk` carry the log's raw bytes, running background terminals ride the `background` list of every state update, and `terminal/cancel` stops a process.
-    - Phases
-        - [ ] The extension: the `bash` replacement, the four companion tools, logs with their caps, the exit entry and message, the embedded bundle.
-        - [ ] Log-backed foreground terminals: the tailer, the delta mapper, replay from the log, log directory removal on delete.
-        - [ ] Background terminals: deltas outside a turn, `terminal_exit` from the exit entry, the idle teardown hold, exit replay.
-        - [x] Turns Pi starts on its own, the phase the Subagents entry lists first.
-            - [x] Session layer: a turn with no `session/prompt` pending streams to the client, counts as busy, and reports a failure as a `notice`; a v1 prompt sent during it waits for its end.
-            - [x] v2: `running` and `idle` around the turn; a prompt sent during it is held until it ends.
-        - [ ] v2 terminal mapping, which completes the `terminal_update` / `terminal_output_chunk` item under ACP v2.
-        - [ ] Live tier, user docs and the changelog.
-    - Accepted limits
-        - A Pi that is killed outright leaves its background processes running; they are stopped on every orderly shutdown.
-        - Pi's bash tool also saves a truncated output to its own temp file, so a large output is written twice.
-        - A terminal's output and `terminal_exit` can arrive after its tool call is `completed`, which a client must accept.
-    - Open checks
-        - What a user extension that also registers `bash` does to a session, since two extensions registering one tool name stop Pi at startup.
-    - Verified live against Pi 1.10.0 (2026-12-14)
-        - A plain `.js` extension loaded with `-e` imports `typebox` and `@earendil-works/pi-coding-agent` as values, and registers a tool named `bash` at `session_start`.
-        - Pi's bash tool definition, run by the extension with its `ctx`, sets the `PI_*` session variables.
-        - A non-zero exit returns an error result with `structuredContent.exit_code`; an abort throws a message ending in `Command aborted`.
-        - `pi.appendEntry` from a timer on an idle session emits `entry_appended` at once.
-        - A turn started by `pi.sendMessage` on a new session emits `agent_start`, a `system` message, the `custom` message, the reply and `agent_settled`.
-    - Read in Pi 1.10.0 source
-        - `ctx.sessionManager.getSessionFile()` is set when the session is created; the file is written at the first message.
-        - Pi tracks every shell its local bash operations spawn and stops them on SIGTERM.
-        - A tool's partial results reach RPC as `tool_execution_update.partialResult`, `details` included.
+            - Live against Pi 1.10.0, a second extension registering `bash` beside the background bash extension does not (the Background bash entry).
 
 ## Delivered
 
@@ -342,6 +279,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
     - `prompt` response `success: false` is a JSON-RPC error.
     - The turn ends on `agent_settled`, not `agent_end`; `agent_end` can be followed by retry, overflow compaction, or queued continuations.
     - A second prompt while the child is streaming is refused; ACP v1 has no steering surface.
+        - A prompt sent during a turn Pi started on its own waits for that turn's end instead (the Subagents entry under Planned, first phase).
     - The `prompt` ack's `disposition` (Pi 0.99.0) decides what follows: `started` arms the bounded wait for `agent_start`, `handled` (an extension command or input handler consumed the prompt, no run) ends the turn as `end_turn` at once, and `queued` is an internal error, since the adapter refuses a second prompt while one streams.
     - A prompt accepted as `started` that shows no `agent_start` within the bounded window is a protocol error, not a silent `end_turn`.
 - [x] Stop reasons
@@ -367,11 +305,13 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - The `tool_call` carries Pi's tool name verbatim as `name` (stable since ACP SDK 1.5.0); updates omit it, which leaves it unchanged.
         - `edit` rendered as one `diff` content block per `edits[]` entry, built from the INPUT `{oldText,newText}` (ACP's `Diff` doesn't decompose `details.patch`).
         - `bash` / `powershell` render as terminal entries (Zed `_meta` convention; contract in docs/refs.md): a `terminal` content item on the `tool_call`, partial snapshots stream as `terminal_output_delta` (a full `terminal_output` replace once the snapshot stops extending), and the end update carries no text content, only the output snapshot plus `terminal_exit` with the parsed exit code. Other tools' partial results replace the row content via `tool_execution_update.partialResult`; `bash_execution_update` is ignored: Pi emits it only from `AgentSession.executeBash`, which RPC mode calls only for its `bash` command, and the adapter never sends that command.
+            - A call whose partial result names an output log streams from that log instead, with no closing `terminal_output` (the Background bash entry).
     - Pi's default tool set is `read`, `bash`, `edit`, `write`; `grep` / `find` / `ls` are opt-in and `powershell` is Windows-only. The kind map covers all eight.
 - [x] Session-level wire events not in the RPC docs' event table
     - `session_info_changed { name }` → `session_info_update`
     - `thinking_level_changed { level }` → `config_option_update` (full set, rebuilt from the cached current model, no round-trip; see Config options for how it orders with a client-initiated set)
-    - `entry_appended`, `queue_update`: ignored
+    - `entry_appended`: read for the adapter's own custom entries (prompt keys, background exits)
+    - `queue_update`: feeds the steer ledger
     - Exhaustive switch over `JsonAgentSessionEvent` with no `default` keeps the list honest.
 - [x] Usage
     - `usage_update` from `get_session_stats.contextUsage` at turn end; `contextWindow` is the gauge size; `null` tokens right after compaction are skipped.
@@ -477,12 +417,13 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
     - `mcpServers` (optional on resume) are translated and registered for the reopened session, as on `session/new`; `additionalDirectories` are refused non-empty.
     - An id already live in this adapter is reused rather than opened again (no lock upstream; a second child on one file forks the history, see Known limits): the request `cwd` must equal the live connection's cwd.
     - Load replays `get_messages` (the active-branch, post-compaction view) before responding: `user_message_chunk` per block (string content is one text block, images map to image content), `agent_message_chunk` / `agent_thought_chunk`, and completed tool calls as `tool_call` + `tool_call_update` built by the live mappers from the cached `toolCall` arguments (edit diffs identical to live). A `toolCall` with no `toolResult` is omitted entirely so no row is stranded; `system`, `bashExecution`, `custom`, `branchSummary`, `compactionSummary` are skipped (no ACP surface). Pure `src/session/replay.ts`.
+        - A shell call whose result names an output log replays its output from that log (the Background bash entry).
     - Both respond `{ configOptions }` (no modes); `available_commands_update` lands after the response, as on `session/new`.
     - Load on an id that is already live replays the full history again from the live subprocess: the replay is unconditional by design, the client asked for a load, and `cwd` equality is checked the same way. Path equality everywhere is `path.resolve` on both sides with no case folding, which is Pi's own rule.
 - [x] `session/close` and `session/delete`
     - Close cancels the in-flight turn so the pending `session/prompt` resolves `cancelled` (a new `TurnHandler.abandon` path; `fail` stays the error path for subprocess death), sends `abort` best-effort, stops the child, and drops the session. Unknown id is `invalid_params`.
     - A `closing` flag refuses mid-teardown work with `invalid_request`. A close during the prompt ack window (preflight) swallows the transport rejection of that ack, since the turn already holds `cancelled`; a closing turn skips the title and usage round-trips.
-    - Delete locates the file first (a lookup error before any side effect), closes the session if live and locates the file again, then unlinks it. An unknown or fileless session answers `{}`, per ACP.
+    - Delete locates the file first (a lookup error before any side effect), closes the session if live and locates the file again, then unlinks it and removes its log directory. An unknown or fileless session answers `{}`, per ACP.
 - [x] Concurrent access to one session file characterized live against Pi 0.84.3 (a pi-acp child plus a `pi -p --session <file>` run); recorded under Known limits.
 - [x] Verified live: list (title, cwd, updatedAt, paging errors), close then resume with context continuity, load replay from both the live subprocess and disk (same tool call id as the live turn, `rawInput`/`rawOutput` present, `available_commands_update` after the response), delete, mid-turn close resolving `cancelled` in under 30 ms, never-flushed and other-cwd sessions.
 
@@ -557,6 +498,113 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
     - `PI_ACP_IDLE_TIMEOUT_MS` stops a registered session's subprocess once no request has been in flight for that long; unset leaves it off.
     - The next prompt, config change or `session/load` relaunches Pi with `--session <file>`, or `--session-id <id>` when Pi never filed one; every request that finds the session stopped shares one wake.
     - The wake re-applies the model, thinking level and session name where the new Pi differs, and sends `config_option_update` or `available_commands_update` when what Pi reports changed. A failed wake fails the requests waiting on it and leaves the session stopped for the next request to retry.
+    - A running background shell process keeps its session's subprocess up (the Background bash entry).
+- [x] Background bash and full-scrollback terminals: shell commands keep running while the agent works, and every shell call is a live terminal holding its complete output.
+    - Tools (`src/extensions/backgroundBash.ts`, a pi-acp-owned Pi extension every session and every subagent loads with `-e`)
+        - The extension replaces the built-in `bash` and registers four companion tools.
+        - `bash` runs Pi's own bash tool definition over Pi's local shell operations, so its model-facing text and truncation stay Pi's.
+            - It applies the user's `shellPath` and `shellCommandPrefix` settings, as Pi's own `bash` does.
+            - `background: true` moves the command to the background at once.
+            - A foreground command still running at the threshold moves to the background on its own.
+            - A backgrounded call returns the process id and the last 20 lines of output.
+            - A call that ends by abort or timeout returns an error result carrying its log path.
+        - `bash_output` pages a process's log by line, with `offset`, `limit` (default 200, at most 2000) and a regular expression `pattern`.
+        - `bash_wait` waits for a process to end, up to a timeout (default 30 s, at most 600 s); ending the wait leaves the process running.
+        - `bash_kill` stops a process and returns its final state.
+        - `bash_list` lists the session's processes, newest first.
+        - A process id is `sh-<n>`, minted by the extension; a provider's tool call id can run past 400 characters and contain `/`.
+        - Every id a tool receives is checked against `sh-<n>` before any file access.
+        - The companion tools run ungated; `bash` stays behind the permission gate.
+        - The tool guidance tells the model to background servers and watchers, to wait for the exit message rather than poll with `sleep`, and to page long output with `bash_output`.
+    - Runtime
+        - esbuild bundles the extension on its own, and `dist/index.js` embeds it as base64; it is written to the adapter's temp directory at startup, so the release stays one file.
+            - The build fails if the bundle carries ACP SDK or `zod` code, which Pi does not supply.
+            - The catalog refresher's Pi does not load it.
+        - Each process writes its raw output to `<session file without .jsonl>.bash/sh-<n>.log`.
+            - A subagent's logs sit beside its own session file, in the main session's subagent directory.
+            - One log stops at 64 MiB with a marker line; the process keeps running.
+            - A session's logs total 512 MiB at most; the oldest logs of ended processes go first.
+            - A session without a file logs to `pi-acp-bash-<session id>` under the system temp directory.
+        - Process ids continue after the logs already in the directory, and the companion tools serve those logs as `ended`, so processes from before a Pi relaunch stay readable.
+        - A background process ending writes a custom session entry (`pi-acp.bash-exit`), then sends the agent a message with `pi.sendMessage`, `deliverAs: 'steer'` and `triggerTurn`.
+            - The message is steered into a running turn, and starts a turn on an idle session, served as a turn Pi starts on its own (the Subagents entry under Planned, first phase).
+            - The entry carries the process id, tool call id, exit code, duration and log line count, and is what the adapter acts on.
+            - A killed process has a null exit code.
+            - Pi's `clear_queue` drops a steered custom message, so the message only informs the agent.
+        - `ctx.ui.setStatus` carries the count of running background processes, which the adapter drops like every status.
+        - `session_shutdown` stops every running process and writes no entry.
+        - A model-given `timeout` applies to a backgrounded command too.
+    - Settings
+        - `PI_ACP_BASH_AUTO_BACKGROUND_SECONDS`: the threshold; default 120, `0` turns automatic backgrounding off.
+        - `PI_ACP_TERMINAL_REPLAY`: how much of a log `session/load` replays; `tail` (the default) or `full`.
+        - `PI_ACP_TERMINAL_REPLAY_LINES`: the lines `tail` replays from the end of each log; default 2000, the line limit of the result's content block.
+        - A malformed value of any of the three fails startup.
+        - The live stream is complete under either replay value.
+    - ACP surface on v1 (contract in docs/refs.md, Terminal entries)
+        - A shell call whose first partial result names a log streams from that log.
+            - The adapter tails the file every 250 ms and sends `terminal_output_delta`s of at most 1 MiB.
+            - The end update carries no `terminal_output` replace.
+        - A shell call without a log, such as one from another extension's `bash`, keeps the snapshot path, and so does a call whose log cannot be read.
+        - A backgrounded call ends `completed` with `_meta.acpStack.backgrounded: true` and no `terminal_exit`.
+            - Its terminal keeps receiving deltas outside any turn.
+            - The exit entry sends the rest of the log and `terminal_exit`; a killed process reports a null `exit_code`.
+            - A process that exits before its call's end update gets its `terminal_exit` right after that update.
+            - A Pi that dies ends each running background terminal with a null `exit_code`.
+        - A running background terminal holds its session busy, so it stays out of idle teardown and launch env restarts.
+            - The hold outlasts the exit by one agent-start grace (10 s), so the turn the exit message starts takes it over before a teardown.
+        - A subagent's terminals stream and replay on the subagent's own id, for a client shown subagents.
+        - `session/load` replays each shell call's log, its last lines or the whole of it by `PI_ACP_TERMINAL_REPLAY`.
+            - The first chunk goes out as `terminal_output`, the rest as deltas.
+            - A call whose log is gone replays its result text.
+            - A backgrounded call replays its stored exit entry as `terminal_exit`, nothing while its process still runs, and a null `exit_code` otherwise.
+            - Live output and exits wait while a replay is read; a running terminal replays what its tailer has sent, and the rest follows the replay.
+        - `session/delete` removes the session's log directory with its file; a subagent's logs go with the subagent directory.
+    - ACP surface on v2 (`src/turn/v2Mappers.ts`, `src/server/V2ClientSink.ts`)
+        - A shell call announces its terminal with `terminal_update { terminalId, command, cwd }` ahead of the tool call, which keeps its `terminal` content.
+        - Deltas become `terminal_output_chunk`, and a snapshot becomes `terminal_update.output`, both base64 of the text's UTF-8 bytes.
+        - A backgrounded call's terminal gets `capabilities.cancel`.
+        - An exit sends `terminal_update` with `exitStatus` and `capabilities: null`.
+        - A session's state lists its running background terminals in `background`, beside its subagents, from its first background terminal or subagent on.
+            - A change to the terminals re-sends the session's state right after the update that made it.
+            - A subagent's terminals are listed on the subagent's own state.
+            - A resume's replay rebuilds the list.
+        - `terminal/cancel` on a running background terminal sends the extension's hidden `pi-acp-bash-kill` command, on the main session's id or on a subagent's.
+            - It answers once Pi acks the command `handled`.
+            - The exit update follows from the exit entry.
+        - `terminal/cancel` on any other terminal, or on one whose process already ended, is refused with `-32602`.
+    - Accepted limits
+        - A Pi that is killed outright leaves its background processes running.
+            - The adapter ends their terminals with a null `exit_code` all the same.
+            - Every orderly shutdown stops them.
+        - Pi's bash tool also writes a foreground call's full output to its own temp file once it passes Pi's output limit, so a large output is written twice.
+        - A terminal's output and `terminal_exit` can arrive after its tool call is `completed`, which a client must accept.
+        - Output bytes that are not UTF-8 reach the client as U+FFFD.
+        - A `session/prompt` sent between Pi starting a run on its own and the adapter seeing its `agent_start` fails with Pi's refusal (`Agent is already processing`).
+            - The run itself is served to its end.
+        - A run Pi starts while a built-in command runs streams nothing to the client, and its gated tools are denied; `session/load` shows its messages.
+        - A fork's replay reads its parent's logs, and replays result text once the parent session is deleted.
+        - `PI_ACP_TERMINAL_REPLAY=full` holds a session's logs in memory while the replay is sent.
+        - A `shellPath` setting starting with `~` is expanded as Pi expands it.
+            - A `file://` URL or a Windows path form, which Pi's own getter also rewrites, is passed as written.
+        - An extension command that replaces the session inside Pi stops the background processes with no exit entry.
+            - Their terminals stay open until the session closes.
+            - The session stays out of idle teardown until then.
+        - When another extension also registers `bash`, which one serves calls is Pi's choice.
+            - A call the other one serves names no log, so it renders through the snapshot path.
+    - Verified live against Pi 1.10.0 (2026-12-14)
+        - The e2e tier's four background bash cases pass: a backgrounded terminal streaming across turns until `bash_kill`, a 5000-line foreground call with its replay from the log, a background exit starting a turn on an idle session, and v2 `terminal/cancel`.
+        - Asked to run `sleep 30`, the model backgrounds it unless the prompt says foreground.
+        - With the background bash extension and a second extension that registers `bash` in its factory, loaded with `-e` in either order, Pi starts in RPC mode and answers `get_state`. Which `bash` then serves calls was not exercised.
+        - A plain `.js` extension loaded with `-e` imports `typebox` and `@earendil-works/pi-coding-agent` as values, and registers a tool named `bash` at `session_start`.
+        - Pi's bash tool definition, run by the extension with its `ctx`, sets the `PI_*` session variables.
+        - A non-zero exit returns an error result with `structuredContent.exit_code`; an abort throws a message ending in `Command aborted`.
+        - `pi.appendEntry` from a timer on an idle session emits `entry_appended` at once.
+        - A turn started by `pi.sendMessage` on a new session emits `agent_start`, a `system` message, the `custom` message, the reply and `agent_settled`.
+    - Read in Pi 1.10.0 source
+        - `ctx.sessionManager.getSessionFile()` is set when the session is created; the file is written at the first message.
+        - Pi tracks every shell its local bash operations spawn and stops them on SIGTERM.
+        - A tool's partial results reach RPC as `tool_execution_update.partialResult`, `details` included.
+        - Pi's bash output accumulator writes the full output to its temp file once it passes the line or byte limit.
 - [x] Launch env (`_acpStack/launch_env`, `src/server/PiAcpServer.ts`)
     - `initialize` advertises `agentCapabilities._meta.acpStack.launchEnv`, an empty object. A parent process sends `env`, `unset` and `hideProviders`, all required; each request replaces the whole state and is answered `{}`.
     - Every later Pi launch (new, open, fork, wake, warm spare, catalog refresh) starts from the adapter's own env with each `unset` name removed and each `env` variable set. `hideProviders` replaces the `PI_ACP_HIDE_PROVIDERS` list for every later model option, and `PI_ACP_PROVIDER_MODELS` set in `env` or named in `unset` replaces the probed ids for every model option built after it; a malformed value refuses the whole request.
@@ -660,4 +708,4 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
     - A v2 `usage_update` patches: an omitted `used`, `size` or `cost` keeps the last value. The adapter sends `used` and `size` every time.
         - `_meta` patches by top-level key too, so a v2 client that stores it keeps the last `acpStack.turnCost` through an update that carries none.
     - Alongside: `@modelcontextprotocol/server` 2.4.0 → 2.5.0, `@types/node` 26.6.12, pnpm 12.29.0.
-- [x] docs/caveats.md holds the gaps that stay open by design (MCP startup status, Pi's own `mcp.json` servers, MCP OAuth, the MCP server environment, unforwarded extension notifications, advertised built-in commands, project trust, session-replacing commands, nested tool calls, warm spare sessions starting early, idle sessions stopping their subprocess), each with the reason.
+- [x] docs/caveats.md holds the gaps that stay open by design (MCP startup status, Pi's own `mcp.json` servers, MCP OAuth, the MCP server environment, unforwarded extension notifications, advertised built-in commands, project trust, session-replacing commands, nested tool calls, background exit messages cleared from Pi's queue, warm spare sessions starting early, idle sessions stopping their subprocess), each with the reason.

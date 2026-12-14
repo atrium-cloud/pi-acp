@@ -50,7 +50,7 @@ const RECALL_PROMPT = 'What marker did I ask you to reply with? Reply with just 
  * chunk loses. The marker is for the fork case: it appears in the prompt text,
  * so the fork's replayed user messages either carry it or they do not. */
 const SLEEP_MARKER = 'pi-e2e-sleeping'
-const SLEEP_PROMPT = `Use your bash tool to run \`sleep 30 && echo ${SLEEP_MARKER}\` and tell me the output.`
+const SLEEP_PROMPT = `Use your bash tool to run \`sleep 30 && echo ${SLEEP_MARKER}\` in the foreground (leave \`background\` unset) and tell me the output.`
 
 /** `acp.RequestError.resourceNotFound`; the SDK exports no code constant. */
 const JSONRPC_RESOURCE_NOT_FOUND = -32_002

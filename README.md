@@ -31,11 +31,23 @@ The adapter refreshes Pi's model catalog in a Pi subprocess of its own, 60 s aft
 
 A session's agent can delegate work to subagents with four tools the adapter adds: `start_subagent`, `message_subagent`, `list_subagents` and `wait_subagent`. Each subagent is a Pi session of its own with the same tools, MCP servers and permission prompts, running in the background on the session's model and thinking level unless the agent is told otherwise; its result comes back to the agent as a message, and its cost counts in the session's total. A client that advertises the ACP `subagents` capability sees each subagent as a session of its own; any other client sees the four tool calls and their results.
 
-A parent process can change provider credentials without restarting the adapter: the `_acpStack/launch_env` request, advertised as `agentCapabilities._meta.acpStack.launchEnv`, sets the env and hidden providers of every later Pi launch. Each session's Pi is stopped once no request is in flight, and the session's next prompt, config change or load relaunches it on the new env.
+A parent process can change provider credentials without restarting the adapter: the `_acpStack/launch_env` request, advertised as `agentCapabilities._meta.acpStack.launchEnv`, sets the env and hidden providers of every later Pi launch. Each session's Pi is stopped once no request is in flight and no background shell process runs, and the session's next prompt, config change or load relaunches it on the new env.
 
 Audio prompts, session modes, and Pi interactions that need its own terminal UI are not exposed. See [docs/caveats.md](docs/caveats.md) for the gaps that stay open by design and [docs/todos.md](docs/todos.md) for the roadmap.
 
 This project will be deprecated when Pi ships a complete and current ACP implementation as part of its package. Until then, this project tracks the latest stable ACP v1 schema and the latest Pi release.
+
+## Background shell commands
+
+Every session's and subagent's `bash` tool can run a command in the background: the agent asks for it, or a command still running after the threshold moves there on its own. The agent keeps working and manages the process with `bash_output`, `bash_wait`, `bash_kill` and `bash_list`. When the process exits, the agent is told, and an idle session starts a turn for it.
+
+Each shell call's terminal streams its complete output, also after the call completes, until its process exits. A session with a running background process keeps its Pi subprocess up through `PI_ACP_IDLE_TIMEOUT_MS`.
+
+- `PI_ACP_BASH_AUTO_BACKGROUND_SECONDS`: seconds a command runs before it moves to the background; default 120, `0` turns this off.
+- `PI_ACP_TERMINAL_REPLAY`: how much of each shell call's output `session/load` replays, `tail` (the default) or `full`.
+- `PI_ACP_TERMINAL_REPLAY_LINES`: the lines `tail` replays from the end of each output; default 2000.
+
+Output logs live beside the session file, in `<session file without .jsonl>.bash/sh-<n>.log`, at most 64 MiB per command; a subagent's sit beside its own session file. Past 512 MiB per session the oldest logs of ended commands are deleted, and `session/delete` removes them all. A session without a file logs under the system temp directory.
 
 ## Contributing
 

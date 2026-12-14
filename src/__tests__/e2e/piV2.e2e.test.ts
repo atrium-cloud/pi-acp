@@ -14,6 +14,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 
 import {
   CONFIG_ID_MODEL,
+  ENV_BASH_AUTO_BACKGROUND_SECONDS,
   ENV_PROTOCOL,
   MODEL_VALUE_SEPARATOR,
   PERMISSION_OPTION_ALLOW_ONCE,
@@ -36,9 +37,13 @@ const E2E_CLIENT_INFO = { name: 'pi-acp-e2e-v2-client', version: '1.0.0' }
 const ECHO_MARKER = 'pi-e2e-ok'
 const ECHO_PROMPT = `Reply with exactly ${ECHO_MARKER} and nothing else.`
 /** A turn that stays inside a running tool for as long as the cancel needs to land. */
-const SLEEP_PROMPT = 'Use your bash tool to run `sleep 30` and tell me when it finishes.'
+const SLEEP_PROMPT = 'Use your bash tool to run `sleep 30` in the foreground (leave `background` unset) and tell me when it finishes.'
 /** A turn whose tool runs long enough for a second prompt to arrive, then ends on its own. */
-const SHORT_SLEEP_PROMPT = 'Use your bash tool to run `sleep 5` and tell me when it finishes.'
+const SHORT_SLEEP_PROMPT = 'Use your bash tool to run `sleep 5` in the foreground (leave `background` unset) and tell me when it finishes.'
+const TICKER_COMMAND = 'node -e "let i=0;setInterval(()=>console.log(i++),100)"'
+const BACKGROUND_PROMPT = `Call your bash tool exactly once, with \`background\` set to true and this exact command: ${TICKER_COMMAND}\nDo not call any other tool. Once it returns, reply with the single word STARTED.`
+/** A model that leaves out `background: true` still gets the never-ending ticker backgrounded within the turn budget. */
+const AUTO_BACKGROUND_ENV = { [ENV_BASH_AUTO_BACKGROUND_SECONDS]: '5' }
 const STEERED_PROMPT = 'Also tell me the current year.'
 const STEERED_IMAGE_PROMPT = 'Also tell me the color of the attached image.'
 /** A 1x1 PNG; Pi may append image hints to a queued message's text as it lands. */
@@ -76,11 +81,12 @@ type ScratchPaths = ReturnType<typeof createScratchPaths>
 
 /** Spawns the built adapter on ACP v2 and initializes it. Every permission
  * request is allowed once, so a gated tool runs. A `shared` scratch is the
- * caller's to remove, so a second process can open the same session store. */
-async function spawnRawV2Agent(shared?: ScratchPaths): Promise<RawV2Agent> {
+ * caller's to remove, so a second process can open the same session store.
+ * `env` adds adapter variables for this one process. */
+async function spawnRawV2Agent(shared?: ScratchPaths, env: Readonly<Record<string, string>> = {}): Promise<RawV2Agent> {
   const scratch = shared ?? createScratchPaths()
   const subprocess: ChildProcessWithoutNullStreams = spawnAgentProcess(scratch.sessionDir, scratch.workspace, {
-    env: { [ENV_PROTOCOL]: 'v2' },
+    env: { ...env, [ENV_PROTOCOL]: 'v2' },
   })
   const logLines: string[] = []
   subprocess.stderr.setEncoding('utf8')
@@ -270,6 +276,51 @@ describeE2E('pi live turns over ACP v2', () => {
       expect((idle['params'] as { update: unknown }).update).toMatchObject({ state: 'idle', stopReason: 'cancelled' })
     },
     E2E_BOOT_AND_TURN_TIMEOUT_MS,
+  )
+
+  it(
+    'lists a backgrounded terminal in the background work until terminal/cancel stops it and its exit is reported',
+    async () => {
+      agent = await spawnRawV2Agent(undefined, AUTO_BACKGROUND_ENV)
+      const sessionId = await openPinnedV2Session(agent)
+      const start = agent.frames.length
+      const updatesSince = (): Record<string, unknown>[] => agent?.updates(sessionId, start) ?? []
+      const waitForIndex = (matches: (update: Record<string, unknown>, index: number) => boolean): Promise<number> =>
+        vi.waitFor(
+          () => {
+            const index = updatesSince().findIndex(matches)
+            if (index === -1) throw new Error('e2e v2: no update has matched yet')
+            return index
+          },
+          { timeout: E2E_TURN_TIMEOUT_MS, interval: POLL_INTERVAL_MS },
+        )
+
+      await agent.request(acpV2.methods.agent.session.prompt, { sessionId, prompt: [{ type: 'text', text: BACKGROUND_PROMPT }] }, E2E_TURN_TIMEOUT_MS)
+      const cancellable = await waitForIndex(
+        (update) => update['sessionUpdate'] === 'terminal_update' && (update['capabilities'] as { cancel?: unknown } | null | undefined)?.cancel != null,
+      )
+      const terminalId = updatesSince()[cancellable]?.['terminalId']
+      expect(typeof terminalId).toBe('string')
+      const listed = (update: Record<string, unknown>): boolean =>
+        update['sessionUpdate'] === 'state_update' &&
+        Array.isArray(update['background']) &&
+        (update['background'] as unknown[]).some((work) => (work as { terminalId?: unknown }).terminalId === terminalId)
+      await waitForIndex(listed)
+      await waitForIndex((update) => update['sessionUpdate'] === 'terminal_output_chunk' && update['terminalId'] === terminalId)
+
+      const cancelled = await agent.request(acpV2.methods.agent.terminal.cancel, { sessionId, terminalId }, E2E_TURN_TIMEOUT_MS)
+      expect(cancelled).toHaveProperty('result')
+      const exited = await waitForIndex(
+        (update) => update['sessionUpdate'] === 'terminal_update' && update['terminalId'] === terminalId && update['exitStatus'] != null,
+      )
+      // A session that has had a background terminal keeps listing its background, now empty.
+      const emptied = await waitForIndex(
+        (update, index) => index > exited && update['sessionUpdate'] === 'state_update' && Array.isArray(update['background']) && (update['background'] as unknown[]).length === 0,
+      )
+      expect(emptied).toBeGreaterThan(exited)
+      expect(updatesSince().slice(emptied).some(listed)).toBe(false)
+    },
+    E2E_BOOT_AND_TURN_TIMEOUT_MS + E2E_TURN_TIMEOUT_MS,
   )
 
   it(

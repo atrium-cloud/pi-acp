@@ -46,6 +46,15 @@ On ACP v2 a prompt sent during a turn goes to Pi's `steer`, and its response car
 
 One window stays open. An entry that joins the queue while an ACP steer is unacked is taken as that steer's; where two join in that window, the one whose text equals the prompt wins. A prompt whose text Pi expands (a skill or prompt template) loses that tiebreak, so an extension message queued in the same instant can be taken for it. The adapter carries this until Pi's `steer` returns an id that the landed message repeats.
 
+## Background exit messages can be cleared from Pi's queue
+
+When a background shell process ends during a run, the message that tells the agent is steered into Pi's queue. On ACP v2 the adapter sends Pi's `clear_queue` when a cancel or the end of a run takes back steered prompts, and that drops the exit message too.
+
+- The agent is not told that the process ended.
+- The client still gets the exit as a `terminal_update` with `exitStatus`, from the session entry the extension wrote first.
+- `bash_list` shows the process's final state.
+- Pi's queue holds no ids, so the adapter cannot clear only its own prompts.
+
 ## Warm spare sessions start early
 
 With `PI_ACP_WARM_SPARE_MAX_AGE_MS` set, a `session/new` that matches the spare's cwd and MCP servers gets a Pi subprocess started up to that long before. Until it is taken or reaches that age, the spare is one more Pi subprocess (about 135 MB resident) with its MCP servers connected. Its session header timestamp is the spare's start, and Pi's settings, `AGENTS.md`, skills and prompt templates are as Pi read them then; only the models and thinking levels are re-read at the take. There is one spare, refilled after a prompt with that session's cwd and MCP servers, so a host that alternates between cwds mostly misses it. A spare that is never taken leaves no session file, since Pi writes the file on the first prompt.
@@ -53,13 +62,13 @@ With `PI_ACP_WARM_SPARE_MAX_AGE_MS` set, a `session/new` that matches the spare'
 
 ## Idle sessions stop their Pi subprocess
 
-With `PI_ACP_IDLE_TIMEOUT_MS` set, a session with no request in flight for that long has its Pi subprocess stopped, and its next prompt, config change or `session/load` relaunches one on the same session; a `session/resume` answers from what the adapter kept and relaunches nothing. The first such request pays a cold start. While the subprocess is stopped, extension background work stops and the session's MCP servers are disconnected; the woken subprocess connects them again, and a server that fails to connect is reported again on each wake. Pi's prompt cache warming between runs (`cacheWarming: "idle"`, the default since Pi 1.5.1) stops with the subprocess. A woken Pi re-reads its settings, `AGENTS.md`, skills, prompt templates and models, so commands or options that changed meanwhile reach the client as `available_commands_update` or `config_option_update`. Where the woken Pi's model, thinking level or session name differs from the session's, the adapter re-applies it, and `allow_always` grants live in the adapter, so they are kept. A session woken before its first prompt is filed under the wake's timestamp, not its creation's.
+With `PI_ACP_IDLE_TIMEOUT_MS` set, a session with no request in flight for that long has its Pi subprocess stopped, and its next prompt, config change or `session/load` relaunches one on the same session; a `session/resume` answers from what the adapter kept and relaunches nothing. The first such request pays a cold start. While the subprocess is stopped, extension background work stops and the session's MCP servers are disconnected; the woken subprocess connects them again, and a server that fails to connect is reported again on each wake. Pi's prompt cache warming between runs (`cacheWarming: "idle"`, the default since Pi 1.5.1) stops with the subprocess. A woken Pi re-reads its settings, `AGENTS.md`, skills, prompt templates and models, so commands or options that changed meanwhile reach the client as `available_commands_update` or `config_option_update`. Where the woken Pi's model, thinking level or session name differs from the session's, the adapter re-applies it, and `allow_always` grants live in the adapter, so they are kept. A session woken before its first prompt is filed under the wake's timestamp, not its creation's. A session with a running background shell process is never stopped, since stopping its Pi would stop the process.
 
-A launch env request stops every session's Pi subprocess the same way, each once no request is in flight, whether or not `PI_ACP_IDLE_TIMEOUT_MS` is set.
+A launch env request stops every session's Pi subprocess the same way, each once no request is in flight and no background shell process runs, whether or not `PI_ACP_IDLE_TIMEOUT_MS` is set.
 
 ## Subagents run as Pi subprocesses of their own
 
-Each subagent is one more Pi subprocess (about 135 MB resident) that stays up, idle, after its turn so the agent can message it again; `PI_ACP_IDLE_TIMEOUT_MS` stops an idle one like any session, and closing the session stops them all. `PI_ACP_SUBAGENT_LIMIT` bounds how many run at once per session, and the number a session starts over its life is unbounded.
+Each subagent is one more Pi subprocess (about 135 MB resident) that stays up, idle, after its turn so the agent can message it again; `PI_ACP_IDLE_TIMEOUT_MS` stops an idle one like any session, unless a background shell process of its own still runs, and closing the session stops them all. `PI_ACP_SUBAGENT_LIMIT` bounds how many run at once per session, and the number a session starts over its life is unbounded.
 
 A subagent has the session's tools, MCP servers and permission prompts and no subagent tools of its own, so delegation is one level deep. A Pi extension installed in the user's agent directory loads in a subagent as in any Pi, including one that adds its own delegation tool.
 

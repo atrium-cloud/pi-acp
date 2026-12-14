@@ -32,7 +32,7 @@ const ECHO_PROMPT = `Reply with exactly ${ECHO_MARKER} and nothing else.`
  * long streamed reply would not do: the provider can deliver it in one burst
  * with the settle right behind it, which is when a cancel sent on the first
  * chunk loses. */
-const SLEEP_PROMPT = 'Use your bash tool to run `sleep 30` and tell me when it finishes.'
+const SLEEP_PROMPT = 'Use your bash tool to run `sleep 30` in the foreground (leave `background` unset) and tell me when it finishes.'
 const ALLOW_ONCE: PermissionAnswer = () => ({ outcome: { outcome: 'selected', optionId: PERMISSION_OPTION_ALLOW_ONCE } })
 
 /** Drives the gate: `bash` is one of the mutating built-ins it intercepts. */
