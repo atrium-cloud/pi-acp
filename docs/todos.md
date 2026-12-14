@@ -103,6 +103,60 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - A steered message acks `queued` and lands as its own user message at a turn boundary, in the order sent.
         - `abort` alone still inserts a queued steer; `clear_queue` before `abort` drops it.
         - RPC mode reports a user message through `message_end`, with no entry id; `get_entries` supplies it.
+- [ ] Subagents: a main session delegates work to subagents, each its own Pi subprocess, exposed as ACP subagent sessions.
+    - Tools
+        - A pi-acp-owned Pi extension registers four tools on a main session.
+        - `start_subagent` starts a subagent on a task and returns its id at once.
+            - `model` and `thinking_level` are optional; a null one takes the main session's value at that moment.
+            - A given model outside the main session's model option, or a level its model lacks, returns an error naming the valid values and starts nothing.
+        - `message_subagent` sends a follow-up to a subagent by id; its context carries over.
+        - `list_subagents` returns each subagent's id, title and state.
+        - `wait_subagent` blocks until a subagent finishes and returns its result.
+            - With `interval`, it returns a snapshot of the running subagents after that many seconds, and the agent calls it again to keep waiting.
+            - An `interval` below the floor is raised to it.
+        - The tool guidance tells the agent to delegate through these tools, and to leave `model` and `thinking_level` null unless the user named them.
+    - Runtime
+        - The adapter starts each subagent through the session path a main session uses, so the permission gate, MCP servers and launch env apply to it.
+        - A tool's `execute` reaches the adapter through a sentinel `ctx.ui` request, the gate's channel.
+        - Depth is one: a subagent's Pi launches without the subagent extension.
+        - A subagent runs in the background: the main agent keeps working, and a subagent's turn ending wakes it.
+        - Results reach the main session through an event channel, one extension dialog the adapter answers per event.
+            - The extension records the subagent's usage with `pi.appendUsage`, so the main session's totals include it.
+            - It hands the result to the agent with `pi.sendMessage` and `triggerTurn`, which starts a turn on an idle session.
+        - `session/cancel` on a main session stops every running subagent of that session.
+    - Settings
+        - `PI_ACP_SUBAGENTS`: `0` leaves the tools out of every session; unset or `1` loads them.
+        - `PI_ACP_SUBAGENT_LIMIT`: the subagents one main session runs at once; default 5, `0` lifts the limit.
+            - A `start_subagent` over the limit returns an error with the running count.
+            - An idle subagent stays outside the count.
+        - Both apply to sessions started after they are set, `_acpStack/launch_env` included.
+    - ACP surface
+        - `subagent_update` on the main session announces a subagent before any of its traffic.
+        - A subagent's updates and permission requests carry its own `sessionId`, which is its Pi session id.
+        - The task and the result are `session_message` updates; `start_subagent` itself is left out of the transcript once its subagent is announced.
+        - `message_subagent` and `wait_subagent` stay visible as tool calls with `session` content naming the subagent.
+        - A finished subagent reports `idle` with its stop reason, and stays addressable.
+        - A client request naming a subagent is refused with `-32602`, except `session/cancel` while the subagent advertises it.
+        - `session/list` returns main sessions only.
+        - A v1 client without `clientCapabilities.subagents` gets the four tools as ordinary tool calls, and a subagent's permission requests on the main session.
+    - Phases
+        - [ ] Turns Pi starts on its own: the adapter serves a turn that begins with no `session/prompt` pending, on v1 and v2.
+        - [ ] Runtime: the extension with `start_subagent` and the event channel, subagent launch with model and level, both settings, usage roll-up, cancel.
+        - [ ] ACP surface for a client that advertises `subagents`, and the tool-call form for one that does not.
+        - [ ] `message_subagent`, `list_subagents`, `wait_subagent`.
+        - [ ] Persistence: subagent session files in their own directory, replay on `session/load`, announcement on `session/resume`.
+        - [ ] v2: `state_update` on each subagent, the `background` list, `replay_complete` per subagent.
+        - [ ] Live tier, user docs and the changelog.
+    - Verified live against Pi 1.10.0 (2026-12-14), with no model call
+        - A dialog an extension opens at `session_start` stays pending while the session is idle and serves other commands.
+        - Answering it lets the extension call `pi.appendUsage`, and `get_session_stats` then counts that usage.
+        - `pi.sendMessage` with `triggerTurn` on an idle session emits `agent_start`, the `custom` message and `agent_settled` with no `prompt` command.
+        - The extension reopens the dialog as soon as one is answered.
+    - Read in Pi 1.10.0 source
+        - Tool calls from one assistant message run concurrently unless a tool sets `executionMode: "sequential"`.
+        - Several dialogs can be pending at once, each under its own id, with no timeout unless one is passed.
+        - A dialog ends on abort only when it is given the tool's `signal`, and `abort` waits for every `execute` to return.
+        - Two extensions registering one tool name stop Pi at startup in RPC mode.
 
 ## Delivered
 
