@@ -11,6 +11,7 @@ import {
   BUILTIN_COMMANDS,
   CONFIG_ID_MODEL,
   CONFIG_ID_THOUGHT_LEVEL,
+  DEFAULT_SUBAGENT_LIMIT,
   ENV_MCP_SERVERS,
   extensionNotifyLogLine,
   JSONRPC_INVALID_PARAMS,
@@ -192,6 +193,8 @@ describe('establishSession', () => {
       hiddenProviders: new Set(['openrouter']),
       providerModels: undefined,
       manualSessionTitles: false,
+      subagents: true,
+      subagentLimit: DEFAULT_SUBAGENT_LIMIT,
     }
     const established = await establishSession(
       { cwd: ABS_CWD, mcpServers: [] },

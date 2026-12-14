@@ -34,8 +34,11 @@ import {
   AGENT_VERSION,
   CATALOG_REFRESH_INTERVAL_MS,
   CATALOG_REFRESH_STARTUP_DELAY_MS,
+  DEFAULT_SUBAGENT_LIMIT,
   ENV_MANUAL_SESSION_TITLES,
   ENV_PROVIDER_MODELS,
+  ENV_SUBAGENT_LIMIT,
+  ENV_SUBAGENTS,
   FORK_INSTRUCTIONS_MAX_BYTES,
   JSONRPC_INTERNAL_ERROR,
   JSONRPC_INVALID_PARAMS,
@@ -48,6 +51,8 @@ import {
   META_KEY_PROMPT_CURSOR_ID,
   parseManualSessionTitles,
   parseProviderModels,
+  parseSubagentLimit,
+  parseSubagents,
   PROTOCOL_VERSION,
   type ProviderModels,
   SESSION_ENTRY_TYPE_HEADER,
@@ -90,6 +95,7 @@ import {
 } from '../session/sessionSetup.js'
 import { deriveTitle } from '../session/title.js'
 import { WarmSpare } from '../session/warmSpare.js'
+import { SubagentRuntime } from '../subagents/SubagentRuntime.js'
 import { entryIdOfCursor } from '../turn/cursors.js'
 import { type FlattenedPrompt, flattenPromptContent } from '../turn/promptContent.js'
 import { type ClientSink, v1ClientSink } from './clientSink.js'
@@ -133,6 +139,14 @@ export interface PiAcpServerOptions {
   readonly catalogRefreshStartupDelayMs?: number | undefined
   /** Injectable for tests; CATALOG_REFRESH_INTERVAL_MS when unset. */
   readonly catalogRefreshIntervalMs?: number | undefined
+  /** The subagent extension (`-e`) and Pi's agent dir, under which subagent
+   * sessions are filed; absent leaves subagents off. */
+  readonly subagentRuntime?: { readonly extensionPath: string; readonly agentDir: string } | undefined
+  /** The start-time `PI_ACP_SUBAGENTS`, kept until a launch env request sets or
+   * unsets it; absent leaves subagents on. */
+  readonly subagents?: boolean | undefined
+  /** The start-time `PI_ACP_SUBAGENT_LIMIT`, kept likewise; absent takes the default. */
+  readonly subagentLimit?: number | undefined
 }
 
 /** What the client takes: `notice` updates, `cursor_update`s and replay ids, and
@@ -155,6 +169,7 @@ export class PiAcpServer {
   private readonly sessions = new Map<string, LiveSession>()
   private readonly warmSpare: WarmSpare | undefined
   private readonly catalogRefresher: CatalogRefresher | undefined
+  private readonly subagents: SubagentRuntime | undefined
   private stopped = false
   private clientProfile: ClientProfile = { notices: false, cursors: false, chunkMessageIds: false }
   private selfStartedTurnHook: SelfStartedTurnHook | undefined
@@ -169,7 +184,20 @@ export class PiAcpServer {
       hiddenProviders: options.hiddenProviders,
       providerModels: options.providerModels,
       manualSessionTitles: options.manualSessionTitles === true,
+      subagents: options.subagents !== false,
+      subagentLimit: options.subagentLimit ?? DEFAULT_SUBAGENT_LIMIT,
     }
+    const subagentRuntime = options.subagentRuntime
+    this.subagents =
+      subagentRuntime === undefined
+        ? undefined
+        : new SubagentRuntime({
+            setupOf: (sessionId) => this.sessions.get(sessionId)?.setup,
+            setupDeps: (sink) => this.setupDeps(sink),
+            launchEnvironment: () => this.launchEnvironment,
+            agentDir: subagentRuntime.agentDir,
+            idleTimeoutMs: options.idleTimeoutMs,
+          })
     this.warmSpare = options.warmSpareMaxAgeMs === undefined ? undefined : new WarmSpare(options.warmSpareMaxAgeMs)
     const createPiClient = options.createPiClient ?? defaultCreatePiClient
     this.catalogRefresher =
@@ -242,16 +270,17 @@ export class PiAcpServer {
     return parseLaunchEnvRequest(params, this.options)
   }
 
-  /** Stops every session subprocess, the warm spare and the catalog refresher;
-   * called once the client connection closes. `stopped` closes the window where a
-   * `session/new` still in flight would register a subprocess into the
-   * just-cleared map and orphan it. */
+  /** Stops every session subprocess, every subagent's, the warm spare and the
+   * catalog refresher; called once the client connection closes. `stopped` closes
+   * the window where a `session/new` still in flight would register a subprocess
+   * into the just-cleared map and orphan it. */
   async stopAllSessions(): Promise<void> {
     this.stopped = true
     const sessions = [...this.sessions.values()]
     this.sessions.clear()
     await Promise.all([
       ...sessions.map((session) => session.connection.stop()),
+      this.subagents?.stopAll(),
       this.warmSpare?.stop(),
       this.catalogRefresher?.stop(),
     ])
@@ -296,6 +325,7 @@ export class PiAcpServer {
     this.launchEnvironment = environment
     this.warmSpare?.discard()
     for (const session of this.sessions.values()) session.connection.relaunchIfStale()
+    this.subagents?.relaunchIfStale()
     return {}
   }
 
@@ -489,8 +519,15 @@ export class PiAcpServer {
     return this.sessions.get(sessionId)?.connection
   }
 
+  /** Cancels the session's turn and every subagent it runs. */
   cancel(params: CancelNotification): void {
     this.sessions.get(params.sessionId)?.connection.cancel()
+    this.cancelSubagents(params.sessionId)
+  }
+
+  cancelSubagents(sessionId: string): void {
+    const connection = this.sessions.get(sessionId)?.connection
+    if (connection !== undefined) this.subagents?.cancel(connection)
   }
 
   /** No auth methods are advertised, so the client must never call this. It is
@@ -590,6 +627,8 @@ export class PiAcpServer {
       logStartupTiming: this.options.logStartupTiming,
       createPiClient: this.options.createPiClient,
       onSelfStartedTurn: this.selfStartedTurnHook,
+      subagentExtensionPath: this.options.subagentRuntime?.extensionPath,
+      subagentHost: this.subagents,
     }
   }
 
@@ -606,11 +645,12 @@ export class PiAcpServer {
 
 /** All three keys are required, and each replaces its whole part of the state.
  * The params carry key material, so a refusal names the key and never a value.
- * `PI_ACP_PROVIDER_MODELS` or `PI_ACP_MANUAL_SESSION_TITLES` in neither `env` nor
- * `unset` keeps the start-time value Pi inherits. */
+ * A setting the adapter reads (`PI_ACP_PROVIDER_MODELS`, `PI_ACP_MANUAL_SESSION_TITLES`,
+ * `PI_ACP_SUBAGENTS`, `PI_ACP_SUBAGENT_LIMIT`) in neither `env` nor `unset` keeps
+ * its start-time value; one in `unset` takes its default. */
 function parseLaunchEnvRequest(
   params: unknown,
-  inherited: Pick<PiAcpServerOptions, 'providerModels' | 'manualSessionTitles'>,
+  inherited: Pick<PiAcpServerOptions, 'providerModels' | 'manualSessionTitles' | 'subagents' | 'subagentLimit'>,
 ): LaunchEnvironment {
   const record: Record<string, unknown> = isRecord(params) ? params : {}
   const env = record['env']
@@ -630,7 +670,15 @@ function parseLaunchEnvRequest(
   const manualSessionTitles = Object.hasOwn(env, ENV_MANUAL_SESSION_TITLES)
     ? parseManualSessionTitles(env[ENV_MANUAL_SESSION_TITLES], refuse)
     : !unset.includes(ENV_MANUAL_SESSION_TITLES) && inherited.manualSessionTitles === true
-  return { env, unset, hiddenProviders: new Set(hideProviders), providerModels, manualSessionTitles }
+  const subagents = Object.hasOwn(env, ENV_SUBAGENTS)
+    ? parseSubagents(env[ENV_SUBAGENTS], refuse)
+    : unset.includes(ENV_SUBAGENTS) || inherited.subagents !== false
+  const subagentLimit = Object.hasOwn(env, ENV_SUBAGENT_LIMIT)
+    ? parseSubagentLimit(env[ENV_SUBAGENT_LIMIT], refuse)
+    : unset.includes(ENV_SUBAGENT_LIMIT)
+      ? DEFAULT_SUBAGENT_LIMIT
+      : (inherited.subagentLimit ?? DEFAULT_SUBAGENT_LIMIT)
+  return { env, unset, hiddenProviders: new Set(hideProviders), providerModels, manualSessionTitles, subagents, subagentLimit }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

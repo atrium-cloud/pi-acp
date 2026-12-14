@@ -36,6 +36,8 @@ import {
   type ProviderModels,
   SELF_STARTED_TURN_NOTICE_SEVERITY,
   selfStartedTurnFailedLogLine,
+  SUBAGENT_SENTINEL_PREFIX,
+  subagentLogLine,
 } from '../constants.js'
 import type { McpServerSpec } from '../mcp/servers.js'
 import { buildPermissionOptions, decodeSentinelTitle } from '../permissions/gate.js'
@@ -95,6 +97,23 @@ export interface LaunchEnvironment {
   readonly providerModels: ProviderModels | undefined
   /** `PI_ACP_MANUAL_SESSION_TITLES` as this env leaves it. */
   readonly manualSessionTitles: boolean
+  /** `PI_ACP_SUBAGENTS` as this env leaves it: whether a main session loads the subagent extension. */
+  readonly subagents: boolean
+  /** `PI_ACP_SUBAGENT_LIMIT` as this env leaves it. */
+  readonly subagentLimit: number
+}
+
+/** The `ctx.ui.input` dialog the subagent extension opens with a sentinel title. */
+export type SubagentDialogRequest = Extract<RpcExtensionUIRequest, { method: 'input' }>
+
+/** The subagent runtime's side of a session: it answers the subagent extension's
+ * sentinel dialogs and learns when the session's Pi goes away. */
+export interface SubagentHost {
+  /** Never rejects. */
+  answer(connection: SessionConnection, request: SubagentDialogRequest): Promise<RpcExtensionUIResponse>
+  /** `ended` when the session never runs Pi again (an exit, a close or a stop);
+   * otherwise an idle teardown, which a wake follows. */
+  piStopped(connection: SessionConnection, ended: boolean): void
 }
 
 /** A started Pi subprocess and what a session is built from. */
@@ -214,6 +233,7 @@ export class SessionConnection {
   /** The self-started turn until its end-of-turn work is done; `done` never rejects. */
   private selfStartedTurn: { readonly turn: TurnHandler; readonly done: Promise<void> } | null = null
   private readonly onSelfStartedTurn: SelfStartedTurnHook | undefined
+  private readonly subagentHost: SubagentHost | undefined
   /** Tool names the client allowed always. */
   private readonly grantedTools = new Set<string>()
   /** Set once the subprocess dies; a later request answers with this cause. */
@@ -266,6 +286,7 @@ export class SessionConnection {
     mcpServers: readonly McpServerSpec[]
     relaunch: Relaunch
     onSelfStartedTurn?: SelfStartedTurnHook | undefined
+    subagentHost?: SubagentHost | undefined
   }) {
     this.sink = init.sink
     this.cwd = init.cwd
@@ -276,6 +297,7 @@ export class SessionConnection {
     this.mcpServers = init.mcpServers
     this.relaunch = init.relaunch
     this.onSelfStartedTurn = init.onSelfStartedTurn
+    this.subagentHost = init.subagentHost
   }
 
   attach(launched: LaunchedPi): void {
@@ -308,6 +330,40 @@ export class SessionConnection {
 
   get dead(): Error | null {
     return this.exitError
+  }
+
+  /** Pi's id for the session; empty until the first launch attaches. */
+  get id(): string {
+    return this.sessionId
+  }
+
+  get clientSink(): ClientSink {
+    return this.sink
+  }
+
+  /** The current model, undefined until Pi resolves one. */
+  get currentModel(): { readonly provider: string; readonly id: string } | undefined {
+    return this.requireConfig().currentModel
+  }
+
+  /** A tool call the active turn announced and has not ended. */
+  announcedToolCall(toolCallId: string): AnnouncedToolCall | undefined {
+    return this.activeTurn?.announcedToolCall(toolCallId)
+  }
+
+  /** Keeps the session busy, so neither idle teardown nor a stale launch env
+   * stops its subprocess, until the returned release runs. */
+  holdBusy(): () => void {
+    this.clearIdleTimer()
+    this.busy++
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this.busy--
+      this.relaunchIfStale()
+      this.armIdleTimer()
+    }
   }
 
   /** True from a teardown until a wake: Pi's queues went with the stopped subprocess. */
@@ -946,6 +1002,11 @@ export class SessionConnection {
    * stdout handler. */
   async handleExtensionUiRequest(request: RpcExtensionUIRequest): Promise<RpcExtensionUIResponse> {
     const cancelled: RpcExtensionUIResponse = { type: 'extension_ui_response', id: request.id, cancelled: true }
+    if (request.method === 'input' && request.title.startsWith(SUBAGENT_SENTINEL_PREFIX)) {
+      if (this.subagentHost !== undefined) return await this.subagentHost.answer(this, request)
+      console.error(subagentLogLine(this.sessionId, 'a subagent sentinel reached a session that runs no subagent extension, cancelling it'))
+      return cancelled
+    }
     if (request.method !== 'select') return cancelled
     const decoded = decodeSentinelTitle(request.title)
     if (decoded === null) return cancelled
@@ -1077,6 +1138,7 @@ export class SessionConnection {
     if (this.exitError === null) this.exitError = error
     this.steerLedger.reset()
     this.activeTurn?.fail(error)
+    this.subagentHost?.piStopped(this, true)
   }
 
   /** Ends the session at the client's request (`session/close`). The abort goes
@@ -1085,6 +1147,7 @@ export class SessionConnection {
    * its pending `session/prompt` answers `cancelled` instead of erroring. */
   async close(): Promise<void> {
     this.closing = true
+    this.subagentHost?.piStopped(this, true)
     this.clearIdleTimer()
     this.cancel()
     this.activeTurn?.abandon()
@@ -1095,6 +1158,7 @@ export class SessionConnection {
 
   async stop(): Promise<void> {
     this.stopped = true
+    this.subagentHost?.piStopped(this, true)
     this.clearIdleTimer()
     // An intentional stop suppresses the client's onExit, so handleExit won't
     // fire; fail the active turn here or runPrompt hangs on a promise nobody
@@ -1163,6 +1227,7 @@ export class SessionConnection {
     this.dormant = true
     this.piClient = null
     this.steerLedger.reset()
+    this.subagentHost?.piStopped(this, false)
     this.teardown = client.stop().catch((error: unknown) => {
       console.error(idleTeardownLogLine(this.sessionId, `failed to stop the idle Pi subprocess: ${asMessage(error)}`))
     })

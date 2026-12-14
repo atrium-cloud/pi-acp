@@ -2,15 +2,20 @@ import { describe, expect, it } from 'vitest'
 
 import {
   DEFAULT_RPC_TIMEOUT_MS,
+  DEFAULT_SUBAGENT_LIMIT,
   ENV_HIDE_COMMANDS,
   ENV_IDLE_TIMEOUT_MS,
   ENV_PI_TIMING,
   ENV_RPC_TIMEOUT_MS,
+  ENV_SUBAGENT_LIMIT,
+  ENV_SUBAGENTS,
   ENV_WARM_SPARE_MAX_AGE_MS,
   resolveHiddenCommands,
   resolveIdleTimeoutMs,
   resolveRpcTimeoutMs,
   resolveStartupTiming,
+  resolveSubagentLimit,
+  resolveSubagents,
   resolveWarmSpareMaxAgeMs,
 } from '../constants.js'
 
@@ -89,6 +94,36 @@ describe('resolveStartupTiming', () => {
     expect(resolveStartupTiming({ [ENV_PI_TIMING]: '1' })).toBe(true)
     for (const value of [undefined, '', '0', 'true', ' 1', '1 ']) {
       expect(resolveStartupTiming(value === undefined ? {} : { [ENV_PI_TIMING]: value })).toBe(false)
+    }
+  })
+})
+
+describe('resolveSubagents', () => {
+  it('is on when unset, empty or 1, and off at 0', () => {
+    expect(resolveSubagents({})).toBe(true)
+    expect(resolveSubagents({ [ENV_SUBAGENTS]: '' })).toBe(true)
+    expect(resolveSubagents({ [ENV_SUBAGENTS]: '1' })).toBe(true)
+    expect(resolveSubagents({ [ENV_SUBAGENTS]: '0' })).toBe(false)
+  })
+
+  it('refuses any other value', () => {
+    for (const value of ['true', 'off', ' 1']) {
+      expect(() => resolveSubagents({ [ENV_SUBAGENTS]: value })).toThrow(`${ENV_SUBAGENTS} must be 0, 1 or unset`)
+    }
+  })
+})
+
+describe('resolveSubagentLimit', () => {
+  it('takes the default when unset or empty, and a whole number, 0 for no limit', () => {
+    expect(resolveSubagentLimit({})).toBe(DEFAULT_SUBAGENT_LIMIT)
+    expect(resolveSubagentLimit({ [ENV_SUBAGENT_LIMIT]: '' })).toBe(DEFAULT_SUBAGENT_LIMIT)
+    expect(resolveSubagentLimit({ [ENV_SUBAGENT_LIMIT]: '12' })).toBe(12)
+    expect(resolveSubagentLimit({ [ENV_SUBAGENT_LIMIT]: '0' })).toBe(0)
+  })
+
+  it('refuses anything but a non-negative whole number, without quoting it', () => {
+    for (const value of ['-1', '2.5', 'many', '99999999999999999999']) {
+      expect(() => resolveSubagentLimit({ [ENV_SUBAGENT_LIMIT]: value })).toThrow(`${ENV_SUBAGENT_LIMIT} must be a whole number, 0 for no limit`)
     }
   })
 })

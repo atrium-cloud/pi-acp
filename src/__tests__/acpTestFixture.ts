@@ -18,7 +18,7 @@ import * as acp from '@agentclientprotocol/sdk/unstable'
 import type { RequestPermissionResponse } from '@agentclientprotocol/sdk/unstable'
 
 import { AGENT_NAME } from '../constants.js'
-import { PiAcpServer } from '../server/PiAcpServer.js'
+import { PiAcpServer, type PiAcpServerOptions } from '../server/PiAcpServer.js'
 import type { CreatePiClient } from '../session/SessionConnection.js'
 import type { SessionDirs } from '../session/sessionDirectory.js'
 import {
@@ -126,6 +126,7 @@ export interface AcpTestFixtureOptions {
   readonly warmSpareMaxAgeMs?: number
   readonly idleTimeoutMs?: number
   readonly logStartupTiming?: boolean
+  readonly subagents?: Pick<PiAcpServerOptions, 'subagentRuntime' | 'subagents' | 'subagentLimit'>
 }
 
 export function createAcpTestFixture(spec: Partial<FakePiSpec> = {}, options: AcpTestFixtureOptions = {}): AcpTestFixture {
@@ -142,6 +143,7 @@ export function createAcpTestFixture(spec: Partial<FakePiSpec> = {}, options: Ac
     createPiClient: options.createPiClient ?? fake.createPiClient,
     warmSpareMaxAgeMs: options.warmSpareMaxAgeMs,
     idleTimeoutMs: options.idleTimeoutMs,
+    ...options.subagents,
   })
 
   const records: AcpRecord[] = []

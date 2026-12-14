@@ -17,6 +17,8 @@ import {
   resolveProviderModels,
   resolveRpcTimeoutMs,
   resolveStartupTiming,
+  resolveSubagentLimit,
+  resolveSubagents,
   resolveWarmSpareMaxAgeMs,
 } from './constants.js'
 import { materializeMcpExtension } from './mcp/extension.js'
@@ -26,7 +28,8 @@ import { PiAcpServer } from './server/PiAcpServer.js'
 import { PiAcpV2Agent } from './server/PiAcpV2Agent.js'
 import { materializeCatalogRefreshExtension } from './session/catalogRefresh.js'
 import { materializePromptKeyExtension } from './session/promptKeyExtension.js'
-import { resolveSessionDirs } from './session/sessionDirectory.js'
+import { resolveAgentDir, resolveSessionDirs } from './session/sessionDirectory.js'
+import { materializeSubagentExtension } from './subagents/extension.js'
 
 // The SDK resolves `connection.closed` for both a clean stdin EOF and a
 // transport failure, distinguishing them only by the abort reason: a clean
@@ -87,6 +90,8 @@ async function main(): Promise<void> {
     idleTimeoutMs: resolveIdleTimeoutMs(process.env),
     providerModels: resolveProviderModels(process.env),
     manualSessionTitles: resolveManualSessionTitles(process.env),
+    subagents: resolveSubagents(process.env),
+    subagentLimit: resolveSubagentLimit(process.env),
     // The subprocess inherits this environment, so both sides resolve the same
     // store; a later env change does not move it under a running adapter.
     sessionDirs: resolveSessionDirs(process.env),
@@ -98,6 +103,8 @@ async function main(): Promise<void> {
     mcpExtensionPath: materializeMcpExtension(),
     // Loaded only by the catalog refresher's own Pi, never by a session.
     catalogRefreshExtensionPath: materializeCatalogRefreshExtension(),
+    // Written even while subagents are off, since a launch env request can turn them on.
+    subagentRuntime: { extensionPath: materializeSubagentExtension(), agentDir: resolveAgentDir(process.env) },
     hiddenCommands: resolveHiddenCommands(process.env),
     hiddenProviders: resolveHiddenProviders(process.env),
     logStartupTiming,

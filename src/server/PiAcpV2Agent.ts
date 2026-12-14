@@ -667,7 +667,8 @@ export class PiAcpV2Agent {
     return this.server.connectionOf(sessionId) === run.connection && run.connection.dead === null
   }
 
-  /** Answers every prompt not inserted yet -32800 and stops the run. Pi's queue
+  /** Answers every prompt not inserted yet -32800 and stops the run and the
+   * session's subagents, whether or not a run is in flight. Pi's queue
    * is cleared just ahead of the abort, so each steered prompt either lands
    * first or comes back. */
   private cancel(sessionId: string): void {
@@ -687,6 +688,7 @@ export class PiAcpV2Agent {
       return
     }
     for (const steered of session.steered) steered.covered = true
+    this.server.cancelSubagents(sessionId)
     const cleared = run.connection.cancelClearingQueue().then(
       (removed) => reclaim(session, removed),
       (error: unknown) => {

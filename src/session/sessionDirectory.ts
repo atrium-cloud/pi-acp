@@ -140,7 +140,8 @@ export function resolveSessionDirs(env: NodeJS.ProcessEnv, homedir: string = osH
   return { mode: 'perCwd', root: join(agentDir, PI_SESSIONS_DIR_NAME) }
 }
 
-function resolveAgentDir(env: NodeJS.ProcessEnv, homedir: string): string {
+/** Pi's agent dir: `PI_CODING_AGENT_DIR` when set, else `~/.pi/agent`. */
+export function resolveAgentDir(env: NodeJS.ProcessEnv, homedir: string = osHomedir()): string {
   const envAgentDir = env[ENV_PI_AGENT_DIR]
   if (envAgentDir) return resolveUserPath(envAgentDir, homedir)
   return join(homedir, ...DEFAULT_PI_AGENT_DIR_SEGMENTS)

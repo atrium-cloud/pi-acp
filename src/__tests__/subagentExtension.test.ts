@@ -1,0 +1,207 @@
+import { existsSync, readFileSync, rmSync } from 'node:fs'
+import { basename } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+import { describe, expect, it } from 'vitest'
+
+import {
+  SUBAGENT_EXTENSION_FILENAME,
+  SUBAGENT_RESULT_MESSAGE_TYPE,
+  SUBAGENT_SENTINEL_PREFIX,
+  SUBAGENT_TOOL_START,
+  SUBAGENT_USAGE_KIND,
+} from '../constants.js'
+import {
+  decodeSubagentTitle,
+  encodeSubagentTitle,
+  materializeSubagentExtension,
+  SUBAGENT_EXTENSION_SOURCE,
+} from '../subagents/extension.js'
+
+// ── Loading the real source against a fake `pi` ───────────────────────────────
+
+interface ToolResult {
+  content: { type: string; text: string }[]
+  details: unknown
+  isError?: boolean
+}
+
+interface RegisteredTool {
+  name: string
+  parameters: { required: string[]; properties: Record<string, unknown> }
+  promptGuidelines: string[]
+  execute: (toolCallId: string, params: unknown, signal: AbortSignal | undefined, onUpdate: undefined, ctx: FakeCtx) => Promise<ToolResult>
+}
+
+interface FakeCtx {
+  hasUI: boolean
+  ui: {
+    input: (title: string, placeholder?: string, options?: { signal?: AbortSignal }) => Promise<string | undefined>
+    notify: (message: string, type: string) => void
+  }
+}
+
+interface FakePi {
+  tool: RegisteredTool | undefined
+  sessionStart: ((event: unknown, ctx: FakeCtx) => void) | undefined
+  usage: unknown[]
+  messages: unknown[][]
+  failAppendUsage: boolean
+}
+
+function loadExtension(): FakePi {
+  const body = SUBAGENT_EXTENSION_SOURCE.replace('export default function', 'return function')
+  const factory = (new Function(body) as () => (pi: unknown) => void)()
+  const fake: FakePi = { tool: undefined, sessionStart: undefined, usage: [], messages: [], failAppendUsage: false }
+  factory({
+    registerTool: (tool: RegisteredTool) => {
+      fake.tool = tool
+    },
+    on: (event: string, handler: FakePi['sessionStart']) => {
+      if (event === 'session_start') fake.sessionStart = handler
+    },
+    appendUsage: (record: unknown) => {
+      if (fake.failAppendUsage) throw new Error('bad usage')
+      fake.usage.push(record)
+    },
+    sendMessage: (...args: unknown[]) => {
+      fake.messages.push(args)
+    },
+  })
+  return fake
+}
+
+/** A ctx whose `input` dialogs answer from `answers` in turn, recording each title and options. */
+function ctxAnswering(answers: (string | undefined)[]): FakeCtx & { titles: string[]; signals: unknown[]; notes: string[] } {
+  const titles: string[] = []
+  const signals: unknown[] = []
+  const notes: string[] = []
+  return {
+    hasUI: true,
+    titles,
+    signals,
+    notes,
+    ui: {
+      input: async (title, _placeholder, options) => {
+        titles.push(title)
+        signals.push(options?.signal)
+        return answers.shift()
+      },
+      notify: (message) => {
+        notes.push(message)
+      },
+    },
+  }
+}
+
+const PARAMS = { task: 'Find the call sites', title: 'Call sites' }
+const FINISH = {
+  subagentId: 'sub-1',
+  title: 'Call sites',
+  outcome: 'end_turn',
+  text: 'Found two',
+  provider: 'anthropic',
+  model: 'claude-sonnet-5',
+  usage: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 3, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.5 } },
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+describe('subagent sentinel', () => {
+  it('round-trips a start, reading a null optional parameter as unset', () => {
+    const start = { operation: 'start' as const, toolCallId: 'tc-1', params: { ...PARAMS, model: 'openai/gpt-6', thinkingLevel: 'high' } }
+    expect(decodeSubagentTitle(encodeSubagentTitle(start))).toEqual(start)
+    expect(decodeSubagentTitle(`${SUBAGENT_SENTINEL_PREFIX}${JSON.stringify({ operation: 'start', toolCallId: 'tc-1', params: { ...PARAMS, model: null } })}`)).toEqual({
+      operation: 'start',
+      toolCallId: 'tc-1',
+      params: { ...PARAMS, model: undefined, thinkingLevel: undefined },
+    })
+  })
+
+  it('refuses a malformed payload rather than guessing', () => {
+    for (const payload of ['not json', '{"operation":"stop"}', '{"operation":"start","toolCallId":"tc-1"}', '{"operation":"start","toolCallId":"tc-1","params":{"task":1,"title":"t"}}']) {
+      expect(decodeSubagentTitle(`${SUBAGENT_SENTINEL_PREFIX}${payload}`)).toBeNull()
+    }
+    expect(decodeSubagentTitle('{"operation":"events"}')).toBeNull()
+  })
+})
+
+describe('start_subagent tool', () => {
+  it('registers its schema with task and title required', () => {
+    const tool = loadExtension().tool
+    expect(tool?.name).toBe(SUBAGENT_TOOL_START)
+    expect(tool?.parameters.required).toEqual(['task', 'title'])
+    expect(Object.keys(tool?.parameters.properties ?? {})).toEqual(['task', 'title', 'model', 'thinking_level'])
+    expect(tool?.promptGuidelines.join(' ')).toContain('Leave model and thinking_level unset unless the user named them.')
+  })
+
+  it("asks the adapter with the call's sentinel and signal, and returns the started subagent", async () => {
+    const tool = loadExtension().tool
+    const ctx = ctxAnswering([JSON.stringify({ subagentId: 'sub-1', title: 'Call sites' })])
+    const signal = new AbortController().signal
+
+    const result = await tool?.execute('tc-1', PARAMS, signal, undefined, ctx)
+
+    expect(decodeSubagentTitle(ctx.titles[0] ?? '')).toEqual({ operation: 'start', toolCallId: 'tc-1', params: { ...PARAMS, model: undefined, thinkingLevel: undefined } })
+    expect(ctx.signals).toEqual([signal])
+    expect(result?.isError).toBeUndefined()
+    expect(result?.content[0]?.text).toBe('Started subagent "Call sites" (id sub-1). Its result arrives as a message when it finishes.')
+  })
+
+  it('returns an error result on a refusal, a cancelled dialog, and a session without dialogs', async () => {
+    const tool = loadExtension().tool
+    const refused = await tool?.execute('tc-1', PARAMS, undefined, undefined, ctxAnswering([JSON.stringify({ error: 'start_subagent: no model "x"' })]))
+    expect(refused).toMatchObject({ isError: true, content: [{ type: 'text', text: 'start_subagent: no model "x"' }] })
+    await expect(tool?.execute('tc-1', PARAMS, undefined, undefined, ctxAnswering([undefined]))).resolves.toMatchObject({ isError: true })
+    await expect(tool?.execute('tc-1', PARAMS, undefined, undefined, { ...ctxAnswering([]), hasUI: false })).resolves.toMatchObject({ isError: true })
+  })
+})
+
+describe('subagent event channel', () => {
+  it('records each finished subagent as usage and hands it to the agent as a turn-starting message, until a cancel', async () => {
+    const pi = loadExtension()
+    const failed = { ...FINISH, subagentId: 'sub-2', outcome: 'error', error: 'provider overloaded', text: '', usage: null }
+    const ctx = ctxAnswering([JSON.stringify(FINISH), JSON.stringify(failed), undefined])
+
+    pi.sessionStart?.({}, ctx)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(ctx.titles).toEqual([0, 1, 2].map(() => encodeSubagentTitle({ operation: 'events' })))
+    expect(pi.usage).toEqual([{ kind: SUBAGENT_USAGE_KIND, provider: 'anthropic', model: 'claude-sonnet-5', usage: FINISH.usage, note: 'sub-1' }])
+    expect(pi.messages).toEqual([
+      [
+        { customType: SUBAGENT_RESULT_MESSAGE_TYPE, content: 'Subagent "Call sites" (id sub-1) ended with end_turn.\n\nFound two', display: true, details: FINISH },
+        { triggerTurn: true, deliverAs: 'followUp' },
+      ],
+      [
+        { customType: SUBAGENT_RESULT_MESSAGE_TYPE, content: 'Subagent "Call sites" (id sub-2) ended with error: provider overloaded.', display: true, details: failed },
+        { triggerTurn: true, deliverAs: 'followUp' },
+      ],
+    ])
+  })
+
+  it('notifies a failed delivery and keeps serving', async () => {
+    const pi = loadExtension()
+    pi.failAppendUsage = true
+    const ctx = ctxAnswering([JSON.stringify(FINISH), undefined])
+
+    pi.sessionStart?.({}, ctx)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(ctx.notes).toEqual(['subagent events: delivering a finished subagent failed: bad usage'])
+    expect(ctx.titles).toHaveLength(2)
+  })
+})
+
+describe('materializeSubagentExtension', () => {
+  it('writes an .mjs module matching the source that imports as native ESM', async () => {
+    const path = materializeSubagentExtension()
+    expect(basename(path)).toBe(SUBAGENT_EXTENSION_FILENAME)
+    expect(existsSync(path)).toBe(true)
+    expect(readFileSync(path, 'utf8')).toBe(SUBAGENT_EXTENSION_SOURCE)
+    expect(SUBAGENT_EXTENSION_SOURCE).not.toContain('pi-coding-agent')
+    const extension = (await import(/* @vite-ignore */ pathToFileURL(path).href)) as { default: unknown }
+    expect(typeof extension.default).toBe('function')
+    rmSync(path, { force: true })
+  })
+})

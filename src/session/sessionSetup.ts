@@ -11,6 +11,7 @@ import {
   BUILTIN_COMMANDS,
   CARRIAGE_RETURN_LINE_BREAK,
   COMMAND_SOURCE_PROMPT,
+  DEFAULT_SUBAGENT_LIMIT,
   ENV_MCP_SERVERS,
   FRONTMATTER_DELIMITER,
   FRONTMATTER_KEY_ARGUMENT_HINT,
@@ -19,6 +20,7 @@ import {
   JSONRPC_INVALID_PARAMS,
   LINE_FEED,
   PI_SESSION_ARG,
+  PI_SESSION_DIR_ARG,
   PI_SESSION_ID_ARG,
   PROMPT_KEY_COMMAND,
 } from '../constants.js'
@@ -37,6 +39,7 @@ import {
   type RelaunchTarget,
   type SelfStartedTurnHook,
   SessionConnection,
+  type SubagentHost,
 } from './SessionConnection.js'
 import { stripBom } from './sessionDirectory.js'
 
@@ -47,6 +50,8 @@ const INHERITED_LAUNCH_ENVIRONMENT: LaunchEnvironment = {
   hiddenProviders: undefined,
   providerModels: undefined,
   manualSessionTitles: false,
+  subagents: true,
+  subagentLimit: DEFAULT_SUBAGENT_LIMIT,
 }
 
 export const defaultCreatePiClient: CreatePiClient = (options) => new PiRpcClient(options)
@@ -98,6 +103,14 @@ export interface SessionSetupDeps {
   readonly createPiClient?: CreatePiClient | undefined
   /** Told of each turn Pi starts with no prompt, in any session these deps set up. */
   readonly onSelfStartedTurn?: SelfStartedTurnHook | undefined
+  /** Absolute path to the materialized subagent extension, loaded with `-e` by a
+   * main session while its launch env turns subagents on. */
+  readonly subagentExtensionPath?: string | undefined
+  /** Answers the subagent extension's dialogs; absent cancels them. */
+  readonly subagentHost?: SubagentHost | undefined
+  /** Set for a subagent: every launch files its session in this directory and
+   * loads no subagent extension, so depth stays one. */
+  readonly subagentSessionDir?: string | undefined
 }
 
 export interface EstablishedSession {
@@ -150,6 +163,7 @@ export async function establishSession(
     mcpServers,
     relaunch: (target, servers) => launchPi(connection, plan, { target, mcpServers: servers }, 'wake'),
     onSelfStartedTurn: deps.onSelfStartedTurn,
+    subagentHost: deps.subagentHost,
   })
   const target: LaunchTarget =
     mode.kind === 'open'
@@ -180,9 +194,14 @@ async function launchPi(
   const createPiClient = deps.createPiClient ?? defaultCreatePiClient
   const environment = deps.launchEnvironment?.() ?? INHERITED_LAUNCH_ENVIRONMENT
   const args = piExtensionArgs(deps)
+  const subagentSessionDir = deps.subagentSessionDir
+  if (subagentSessionDir === undefined && environment.subagents && deps.subagentExtensionPath !== undefined) {
+    args.push('-e', deps.subagentExtensionPath)
+  }
   // Only a session that asked for servers loads the MCP extension; it reads the
   // list from the environment and deletes it before anything can inherit it.
   if (mcpServers.length > 0) args.push('-e', deps.mcpExtensionPath)
+  if (subagentSessionDir !== undefined) args.push(PI_SESSION_DIR_ARG, subagentSessionDir)
   if (target.kind === 'file') args.push(PI_SESSION_ARG, target.sessionFile)
   if (target.kind === 'id') args.push(PI_SESSION_ID_ARG, target.sessionId)
   const options: PiRpcClientOptions = {

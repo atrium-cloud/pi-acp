@@ -315,6 +315,36 @@ export const SELF_STARTED_TURN_NOTICE_SEVERITY: NoticeSeverity = 'error'
 export const selfStartedTurnFailedLogLine = (sessionId: string, message: string): string =>
   `[${AGENT_NAME}] [${sessionId}] self-started Pi turn failed: ${message}`
 
+// ── Subagents (pi-acp-owned Pi extension loaded with `-e`) ────────────────────
+//
+// The extension's tools reach the adapter through a sentinel `ctx.ui.input` whose
+// title carries a JSON payload naming its operation. Its `events` dialog stays
+// open, and each answer is one finished subagent turn.
+
+export const SUBAGENT_SENTINEL_PREFIX = 'pi-acp-subagent:'
+export const SUBAGENT_OPERATION_START = 'start'
+export const SUBAGENT_OPERATION_EVENTS = 'events'
+export const SUBAGENT_TOOL_START = 'start_subagent'
+export const SUBAGENT_EXTENSION_FILENAME = 'subagents.mjs'
+/** The `customType` of the message that hands a subagent's result to its main agent. */
+export const SUBAGENT_RESULT_MESSAGE_TYPE = 'pi-acp-subagent-result'
+/** The `kind` of the usage record a subagent's turn adds to its main session. */
+export const SUBAGENT_USAGE_KIND = 'subagent'
+/** How a subagent turn that failed ended, beside ACP's stop reasons. */
+export const SUBAGENT_OUTCOME_ERROR = 'error'
+/** Under the agent dir, then the main session's id: outside Pi's session store,
+ * so no listing shows a subagent. */
+export const SUBAGENT_SESSION_DIR_SEGMENTS: readonly string[] = ['pi-acp', 'subagents']
+export const ENV_SUBAGENTS = 'PI_ACP_SUBAGENTS'
+export const SUBAGENTS_ON = '1'
+export const SUBAGENTS_OFF = '0'
+/** How many subagents one main session runs at once. */
+export const ENV_SUBAGENT_LIMIT = 'PI_ACP_SUBAGENT_LIMIT'
+export const DEFAULT_SUBAGENT_LIMIT = 5
+export const SUBAGENT_LIMIT_NONE = 0
+export const subagentLogLine = (sessionId: string, message: string): string =>
+  `[${AGENT_NAME}] [${sessionId}] subagents: ${message}`
+
 // ── Startup timing ────────────────────────────────────────────────────────────
 //
 // `PI_TIMING` is Pi's own startup-profiling switch. The subprocess inherits it
@@ -383,6 +413,8 @@ export const PI_SESSION_ARG = '--session'
 /** Opens the project session with this exact id, creating it when Pi never
  * filed one; how a woken session that was never prompted gets its id back. */
 export const PI_SESSION_ID_ARG = '--session-id'
+/** Where Pi files and looks up the session, in place of its session store. */
+export const PI_SESSION_DIR_ARG = '--session-dir'
 export const SESSION_LIST_PAGE_SIZE = 50
 /** `session/list` cursors are a decimal offset into the freshly sorted list. */
 export const SESSION_LIST_CURSOR_PATTERN = /^\d+$/
@@ -440,13 +472,14 @@ export const JSONRPC_RESOURCE_NOT_FOUND = -32_002
 // Above this, Node's setTimeout overflows its 32-bit delay and fires after ~1ms,
 // turning a "very patient" timeout into "instant".
 const MAX_TIMER_MS = 2_147_483_647
+const WHOLE_NUMBER_PATTERN = /^\d+$/
 /** Separates the names in a hide list (`PI_ACP_HIDE_COMMANDS`, `PI_ACP_HIDE_PROVIDERS`). */
 export const HIDE_LIST_SEPARATOR = ','
 
 function readTimerMs(env: NodeJS.ProcessEnv, name: string): number | undefined {
   const raw = env[name]?.trim()
   if (raw === undefined || raw === '') return undefined
-  if (!/^\d+$/.test(raw)) throw new Error(`${name}="${raw}" must be a whole number of milliseconds`)
+  if (!WHOLE_NUMBER_PATTERN.test(raw)) throw new Error(`${name}="${raw}" must be a whole number of milliseconds`)
   const ms = Number(raw)
   if (ms <= 0) throw new Error(`${name}="${raw}" must be greater than zero`)
   if (ms > MAX_TIMER_MS) throw new Error(`${name}="${raw}" exceeds the maximum ${MAX_TIMER_MS}`)
@@ -505,6 +538,32 @@ export function parseManualSessionTitles(raw: string | undefined, fail: (message
   if (raw === undefined || raw === '') return false
   if (raw === MANUAL_SESSION_TITLES_ON) return true
   throw fail(`${ENV_MANUAL_SESSION_TITLES} must be ${MANUAL_SESSION_TITLES_ON} or unset`)
+}
+
+export function resolveSubagents(env: NodeJS.ProcessEnv): boolean {
+  return parseSubagents(env[ENV_SUBAGENTS], (message) => new Error(message))
+}
+
+/** On when unset, empty or `1`, off at `0`; any other value is refused through `fail`. */
+export function parseSubagents(raw: string | undefined, fail: (message: string) => Error): boolean {
+  if (raw === undefined || raw === '' || raw === SUBAGENTS_ON) return true
+  if (raw === SUBAGENTS_OFF) return false
+  throw fail(`${ENV_SUBAGENTS} must be ${SUBAGENTS_OFF}, ${SUBAGENTS_ON} or unset`)
+}
+
+export function resolveSubagentLimit(env: NodeJS.ProcessEnv): number {
+  return parseSubagentLimit(env[ENV_SUBAGENT_LIMIT], (message) => new Error(message))
+}
+
+/** DEFAULT_SUBAGENT_LIMIT when unset or empty; anything but a whole number is
+ * refused through `fail`, whose message never quotes the value. */
+export function parseSubagentLimit(raw: string | undefined, fail: (message: string) => Error): number {
+  if (raw === undefined || raw === '') return DEFAULT_SUBAGENT_LIMIT
+  const limit = Number(raw)
+  if (!WHOLE_NUMBER_PATTERN.test(raw) || !Number.isSafeInteger(limit)) {
+    throw fail(`${ENV_SUBAGENT_LIMIT} must be a whole number, ${SUBAGENT_LIMIT_NONE} for no limit`)
+  }
+  return limit
 }
 
 export type ProviderModels = ReadonlyMap<string, ReadonlySet<string>>
