@@ -15,6 +15,7 @@ import {
 import type { SessionDirs, SessionFileEntry } from '../session/sessionDirectory.js'
 import {
   branchEntriesBefore,
+  branchEntriesThroughTurn,
   branchMessages,
   branchUserEntryIds,
   branchUserEntryMatcher,
@@ -570,6 +571,22 @@ describe('branchEntriesBefore', () => {
 
     expect(() => branchEntriesBefore(entries, 'absent')).toThrow(/"absent" is not in the session file/)
     expect(() => branchEntriesBefore(entries, 'u2')).toThrow(/names parent "gone"/)
+  })
+})
+
+describe('branchEntriesThroughTurn', () => {
+  it('throws for an entry off the branch rather than cutting at the first prompt', () => {
+    const entries = [
+      header('branched', PARENT_CWD) as SessionFileEntry,
+      node('u1', null, 'user', 'first'),
+      node('a1', 'u1', 'assistant', 'answer one'),
+      node('u2', 'a1', 'user', 'abandoned'),
+      node('u3', 'a1', 'user', 'retry'),
+      node('a3', 'u3', 'assistant', 'answer three'),
+    ]
+
+    expect(branchEntriesThroughTurn(entries, 'a3', 'u1').map((entry) => entry.id)).toEqual(['u1', 'a1'])
+    expect(() => branchEntriesThroughTurn(entries, 'a3', 'u2')).toThrow(/"u2" is not on the branch ending at "a3"/)
   })
 })
 

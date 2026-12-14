@@ -584,6 +584,16 @@ export const FORK_TRIM_ARGUMENT_MARKER = '\n[Cut to save context.]'
 /** The `kind` of the Pi `usage` entries that carry the kept assistant messages' usage. */
 export const FORK_TRIM_USAGE_KIND = 'pi-acp-fork-trim'
 
+// ── Fork through a cursor (`session/fork` extension field) ────────────────────
+//
+// `_meta.acpStack.forkThroughCursorId` names the cursor before the last prompt the
+// client holds, and a head fork keeps that prompt's whole turn and nothing after,
+// so the client and the adapter cut at the same turn. Advertised as
+// `agentCapabilities._meta.acpStack.forkThroughCursor`.
+
+export const META_KEY_FORK_THROUGH_CURSOR_ID = 'forkThroughCursorId'
+export const META_KEY_FORK_THROUGH_CURSOR = 'forkThroughCursor'
+
 // ── ACP / JSON-RPC ────────────────────────────────────────────────────────────
 //
 // The SDK's RequestError statics bury the message as literal "Internal error",

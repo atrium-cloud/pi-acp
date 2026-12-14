@@ -544,6 +544,23 @@ function branchEntries(entries: readonly SessionFileEntry[], leafId: string | nu
   return [...branchEntriesBefore(entries, leafId), leaf]
 }
 
+/** The cut for a fork through a cursor: the branch that ends at `leafId` up to the
+ * next user entry after `entryId`, exclusive, so the turn `entryId` opened is kept
+ * whole; the whole branch when no user entry follows it. Throws when `entryId` is
+ * not on that branch (a programming error: the caller checks it first, as for
+ * `branchEntriesBefore`). */
+export function branchEntriesThroughTurn(
+  entries: readonly SessionFileEntry[],
+  leafId: string,
+  entryId: string,
+): readonly SessionFileEntry[] {
+  const branch = branchEntries(entries, leafId)
+  const start = branch.findIndex((entry) => entry.id === entryId)
+  if (start === -1) throw new Error(`Session entry "${entryId}" is not on the branch ending at "${leafId}"`)
+  const next = branch.findIndex((entry, index) => index > start && isUserMessageEntry(entry))
+  return next === -1 ? branch : branch.slice(0, next)
+}
+
 /** The cut for a fork at a cursor: the ancestors of `entryId` (its parent up to
  * the root) as the non-header entries in file order filtered to that set. The
  * last element is the named entry's parent, which Pi adopts as the leaf. Empty

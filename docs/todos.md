@@ -503,6 +503,15 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - A replay of the fork shows the stub as each tool call's output.
         - A non-boolean is `invalid_params`; `false` or absent writes the same bytes as an untrimmed fork.
         - The entries themselves are rewritten, rather than followed by Pi's `context_edit` entries: an edit replaces content only, so it leaves a tool result's `toolCallId` as it was, and `get_messages` answers the edited message, which then matches no stored user entry and costs that prompt its cursor in a replay.
+    - Fork through a cursor: `_meta.acpStack.forkThroughCursorId` on `session/fork`, advertised as `agentCapabilities._meta.acpStack.forkThroughCursor` on v1.
+        - It names the cursor before the last prompt the client holds, so a head fork cuts at the turn the client copied rather than at the adapter's own reading of the parent's turn state.
+        - The fork keeps the parent's current branch through that prompt's whole turn: up to the next user entry on the branch, exclusive, or the whole branch when none follows.
+        - The cut is taken from the parent's settled entries, as a head fork's is, so a turn still in flight after the prompt stays out whole, prompted or started by Pi on its own.
+        - A prompted turn that settled since, or a prompt Pi appended after it, stays out; abandoned branches are dropped as in a cursor fork.
+        - A settled turn Pi started on its own after the prompt, such as the answer to a subagent's result, opens with no user entry and is kept.
+        - The cursor is checked as a `cursorId` is: one naming no user entry on the current branch is `invalid_params`.
+        - Sent with a `cursorId` it is `invalid_params`; a non-string is too, and `null` is none.
+        - It composes with trim and instructions, which follow the cut.
 - [x] MCP through Pi's built-in support (Pi 0.99.0; the adapter's own bundled MCP client, shipped 2026-08-29, was dropped on 2026-09-30)
     - A pi-acp-owned Pi extension of a few lines, built from a source string like the gate and loaded with a second `-e` by a session whose request carries servers, calls `pi.registerMcpServer(name, config)` for each server; Pi's built-in `builtin:mcp` extension connects them on `session_start` and registers their tools as `mcp__<server>__<tool>`, every call running through Pi's tool pipeline.
     - The translated server list is handed over in `PI_ACP_MCP_SERVERS`, which the extension parses and deletes as its first action: Pi spawns every stdio server with the whole `process.env`, so an undeleted payload would hand each server every other server's headers and env.

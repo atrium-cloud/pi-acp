@@ -17,6 +17,7 @@
     - `session/fork` (unstable): the whole session by default, or cut at a `cursorId` from a `cursor_update` (unstable, `clientCapabilities.session.cursors`) or from the `_meta.acpStack.promptCursorId` extension field of a `session/prompt` response (docs/todos.md, the Fork entry under Delivered)
         - `_meta.acpStack.forkInstructions` on the request, advertised as `agentCapabilities._meta.acpStack.forkInstructions`, is stored as a hidden Pi `custom_message` entry ending the fork (same entry)
         - `_meta.acpStack.forkTrim` on the request, advertised as `agentCapabilities._meta.acpStack.forkTrim`, writes the fork with tool output, reasoning and images removed (same entry)
+        - `_meta.acpStack.forkThroughCursorId` on the request, advertised as `agentCapabilities._meta.acpStack.forkThroughCursor`, keeps a head fork through the turn of the prompt that cursor lies before (same entry)
     - `_acpStack/launch_env`: an extension request, registered with the SDK's custom-method `onRequest` and advertised as `agentCapabilities._meta.acpStack.launchEnv` (docs/todos.md, the Launch env entry under Delivered)
     - `usage_update`: the cost spent since the previous update rides the `_meta.acpStack.turnCost` extension field as an amount and currency (docs/todos.md, the Usage entry under Delivered)
     - `SessionConfigOptionCategory` includes `thought_level` (docs/todos.md, the Config options entry under Delivered)

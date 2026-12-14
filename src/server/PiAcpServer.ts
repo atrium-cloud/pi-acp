@@ -52,6 +52,8 @@ import {
   LAUNCH_ENV_VALUE_PATTERN,
   META_KEY_ACP_STACK_NAMESPACE,
   META_KEY_FORK_INSTRUCTIONS,
+  META_KEY_FORK_THROUGH_CURSOR,
+  META_KEY_FORK_THROUGH_CURSOR_ID,
   META_KEY_FORK_TRIM,
   META_KEY_LAUNCH_ENV,
   META_KEY_PROMPT_CURSOR_ID,
@@ -71,6 +73,7 @@ import type { PiLaunch } from '../pi/errors.js'
 import { startupTimingLogLine } from '../pi/startupTimings.js'
 import {
   branchEntriesBefore,
+  branchEntriesThroughTurn,
   branchUserEntryIds,
   type AppendedEntry,
   findSessionFile,
@@ -346,7 +349,12 @@ export class PiAcpServer {
           delete: {},
         },
         _meta: {
-          [META_KEY_ACP_STACK_NAMESPACE]: { [META_KEY_LAUNCH_ENV]: {}, [META_KEY_FORK_INSTRUCTIONS]: {}, [META_KEY_FORK_TRIM]: {} },
+          [META_KEY_ACP_STACK_NAMESPACE]: {
+            [META_KEY_LAUNCH_ENV]: {},
+            [META_KEY_FORK_INSTRUCTIONS]: {},
+            [META_KEY_FORK_TRIM]: {},
+            [META_KEY_FORK_THROUGH_CURSOR]: {},
+          },
         },
       },
     }
@@ -461,6 +469,11 @@ export class PiAcpServer {
     validateSessionRequest(request)
     const instructions = forkInstructions(request._meta)
     const trim = forkTrim(request._meta)
+    const cursorId = request.cursorId ?? undefined
+    const throughCursorId = forkThroughCursorId(request._meta)
+    if (cursorId !== undefined && throughCursorId !== undefined) {
+      throw invalidParams(`cursorId and _meta.${META_KEY_ACP_STACK_NAMESPACE}.${META_KEY_FORK_THROUGH_CURSOR_ID} are mutually exclusive`)
+    }
 
     // Same lookup as an open; no header-cwd equality, since forking a session
     // into another project directory is the point of the method.
@@ -471,16 +484,19 @@ export class PiAcpServer {
     // not exist — the same reading `session/resume` takes.
     if (parentPath === null) throw acp.RequestError.resourceNotFound(request.sessionId)
 
-    const cursorId = request.cursorId ?? undefined
     // Read before the file: Pi appends the user entry before reporting it, so a
     // true flag means the snapshot holds that entry. A false one at worst copies
     // a prompt Pi has just appended, unanswered.
     const parentUnsettledTurn = this.sessions.get(request.sessionId)?.connection.unsettledTurnInStore
     const parentEntries = await readSessionEntries(parentPath)
+    // A through cut is taken from the settled entries, so a turn in flight after
+    // the named prompt, prompted or self-started, stays out whole.
     const kept =
-      cursorId === undefined
-        ? settledEntries(parentEntries, parentUnsettledTurn)
-        : cursorCut(parentEntries, cursorId, request.sessionId)
+      cursorId !== undefined
+        ? cursorCut(parentEntries, cursorId, request.sessionId)
+        : throughCursorId !== undefined
+          ? throughCursorCut(settledEntries(parentEntries, parentUnsettledTurn), throughCursorId, request.sessionId)
+          : settledEntries(parentEntries, parentUnsettledTurn)
     const trimmed = trim ? trimForkEntries(kept) : { entries: kept, appended: [], removed: false }
     const appended: AppendedEntry[] = [
       ...trimmed.appended,
@@ -887,12 +903,33 @@ function cursorCut(
   cursorId: string,
   sessionId: string,
 ): readonly SessionFileEntry[] {
+  return branchEntriesBefore(entries, announcedCursor(entries, cursorId, sessionId).entryId)
+}
+
+/** The parent entries a fork through `cursorId` keeps: the current branch through
+ * the whole turn of the prompt the cursor lies before. */
+function throughCursorCut(
+  entries: readonly SessionFileEntry[],
+  cursorId: string,
+  sessionId: string,
+): readonly SessionFileEntry[] {
+  const { entryId, leafId } = announcedCursor(entries, cursorId, sessionId)
+  return branchEntriesThroughTurn(entries, leafId, entryId)
+}
+
+/** The user entry a cursor lies before, which must be on the branch that ends at
+ * the file's last entry, with that entry's id as the leaf. */
+function announcedCursor(
+  entries: readonly SessionFileEntry[],
+  cursorId: string,
+  sessionId: string,
+): { entryId: string; leafId: string } {
   const entryId = entryIdOfCursor(cursorId)
   const leafId = entries.filter((entry) => entry.type !== SESSION_ENTRY_TYPE_HEADER).at(-1)?.id
   if (entryId === undefined || typeof leafId !== 'string' || !branchUserEntryIds(entries, leafId).includes(entryId)) {
     throw invalidParams(`cursor "${cursorId}" is not one session "${sessionId}" announced`)
   }
-  return branchEntriesBefore(entries, entryId)
+  return { entryId, leafId }
 }
 
 /** `_meta.acpStack.forkInstructions`, `null` and an empty string being none. The
@@ -915,6 +952,17 @@ function forkTrim(meta: unknown): boolean {
   const value = isRecord(namespace) ? namespace[META_KEY_FORK_TRIM] : undefined
   if (value === undefined) return false
   if (typeof value !== 'boolean') throw invalidParams(`_meta.${META_KEY_ACP_STACK_NAMESPACE}.${META_KEY_FORK_TRIM} must be a boolean`)
+  return value
+}
+
+/** `_meta.acpStack.forkThroughCursorId`, `null` being none, as for `cursorId`. */
+function forkThroughCursorId(meta: unknown): string | undefined {
+  const namespace = isRecord(meta) ? meta[META_KEY_ACP_STACK_NAMESPACE] : undefined
+  const value = isRecord(namespace) ? namespace[META_KEY_FORK_THROUGH_CURSOR_ID] : undefined
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'string') {
+    throw invalidParams(`_meta.${META_KEY_ACP_STACK_NAMESPACE}.${META_KEY_FORK_THROUGH_CURSOR_ID} must be a string`)
+  }
   return value
 }
 

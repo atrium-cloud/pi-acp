@@ -1428,6 +1428,80 @@ describe('session/fork', () => {
     expect(readdirSync(sessionDirForCwd(root, CWD))).toEqual([basename(parentPath)])
     expect(fake.spawns).toEqual([])
   })
+
+  // ── Fork through a cursor ───────────────────────────────────────────────────
+
+  const RETRY_TURN = [treeMessage('u3', 'a1', 'user', 'retry'), treeMessage('a3', 'u3', 'assistant', 'answer three')]
+  const FOURTH_TURN = [treeMessage('u4', 'a3', 'user', 'fourth'), treeMessage('a4', 'u4', 'assistant', 'answer four')]
+  // Appended by a turn still running when the client read its newest settled prompt.
+  const DANGLING_PROMPT = treeMessage('u5', 'a4', 'user', 'in flight')
+
+  it.each([
+    ['a later turn that settled since', `${CURSOR_ID_PREFIX}u3`, [...PARENT_TREE, ...FOURTH_TURN], [FIRST_PROMPT, FIRST_ANSWER, ...RETRY_TURN]],
+    ['a prompt appended after it', `${CURSOR_ID_PREFIX}u4`, [...PARENT_TREE, ...FOURTH_TURN, DANGLING_PROMPT], [FIRST_PROMPT, FIRST_ANSWER, ...RETRY_TURN, ...FOURTH_TURN]],
+    ['nothing after it', `${CURSOR_ID_PREFIX}u4`, [...PARENT_TREE, ...FOURTH_TURN], [FIRST_PROMPT, FIRST_ANSWER, ...RETRY_TURN, ...FOURTH_TURN]],
+  ])('keeps the current branch through the turn of the named prompt, with %s left out', async (_case, forkThroughCursorId, parent, kept) => {
+    writeSession(CWD, SESSION_ID, parent)
+    const { fake, server, sink } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
+
+    await forkWithMeta(server, sink, { forkThroughCursorId, forkTrim: true, forkInstructions: INSTRUCTIONS })
+
+    expect(readEntries(forkSpawn(fake, 0).path).slice(1)).toEqual([
+      ...kept,
+      expect.objectContaining({ customType: FORK_INSTRUCTIONS_ENTRY_TYPE, parentId: (kept.at(-1) as { id: string }).id }),
+    ])
+  })
+
+  // A subagent's result message on the idle parent, and the turn Pi started on its own to answer it.
+  const RESULT_TURN = [
+    { type: 'custom_message', id: 'r1', parentId: 'a3', timestamp: HEADER_TIME, customType: SUBAGENT_RESULT_MESSAGE_TYPE, content: 'Subagent "Docs" (id sub-1) ended with end_turn.', display: true },
+    treeMessage('a5', 'r1', 'assistant', 'The docs subagent is done.'),
+  ]
+
+  it.each([
+    ['still running, which stays out', 'self_started' as const, [FIRST_PROMPT, FIRST_ANSWER, ...RETRY_TURN]],
+    ['settled, which is kept like the client holds it', undefined, [FIRST_PROMPT, FIRST_ANSWER, ...RETRY_TURN, ...RESULT_TURN]],
+  ])('cuts a live parent through the named prompt with a turn Pi started on its own after it %s', async (_case, unsettledTurn, kept) => {
+    const { fake, server, sink } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
+    await startSession(server, sink)
+    writeSession(CWD, SESSION_ID, [...PARENT_TREE, ...RESULT_TURN])
+    const turnState = vi.spyOn(SessionConnection.prototype, 'unsettledTurnInStore', 'get').mockReturnValue(unsettledTurn)
+
+    await forkWithMeta(server, sink, { forkThroughCursorId: `${CURSOR_ID_PREFIX}u3` })
+    turnState.mockRestore()
+
+    expect(readEntries(forkSpawn(fake, 1).path).slice(1)).toEqual(kept)
+  })
+
+  it.each([
+    ['names no entry', { forkThroughCursorId: `${CURSOR_ID_PREFIX}absent` }, `${CURSOR_ID_PREFIX}absent`],
+    ['names a prompt on an abandoned branch', { forkThroughCursorId: `${CURSOR_ID_PREFIX}u2` }, `${CURSOR_ID_PREFIX}u2`],
+    ['is not a string', { forkThroughCursorId: 3 }, 'forkThroughCursorId'],
+  ])('rejects a through cursor that %s, writing no fork file and spawning nothing', async (_case, acpStack, named) => {
+    const parentPath = writeSession(CWD, SESSION_ID, PARENT_TREE)
+    const { fake, server, sink } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
+
+    await expect(forkWithMeta(server, sink, acpStack)).rejects.toMatchObject({
+      code: JSONRPC_INVALID_PARAMS,
+      message: expect.stringContaining(named),
+    })
+    expect(readdirSync(sessionDirForCwd(root, CWD))).toEqual([basename(parentPath)])
+    expect(fake.spawns).toEqual([])
+  })
+
+  it('rejects a through cursor sent with a cursorId', async () => {
+    const parentPath = writeSession(CWD, SESSION_ID, PARENT_TREE)
+    const { fake, server, sink } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
+
+    const both = server.forkSession({
+      params: { sessionId: SESSION_ID, cwd: CWD, cursorId: `${CURSOR_ID_PREFIX}u3`, _meta: { acpStack: { forkThroughCursorId: `${CURSOR_ID_PREFIX}u3` } } },
+      sink,
+    })
+
+    await expect(both).rejects.toMatchObject({ code: JSONRPC_INVALID_PARAMS, message: expect.stringContaining('mutually exclusive') })
+    expect(readdirSync(sessionDirForCwd(root, CWD))).toEqual([basename(parentPath)])
+    expect(fake.spawns).toEqual([])
+  })
 })
 
 // ── session/close ─────────────────────────────────────────────────────────────
