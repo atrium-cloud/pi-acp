@@ -445,14 +445,27 @@ function instructionsEntry(content: string, leaf: SessionFileEntry | undefined, 
  * Pi writes just before that user entry stays, as in Pi's own fork. */
 export function settledEntries(
   entries: readonly SessionFileEntry[],
-  parentHasUnsettledTurnInStore: boolean,
+  parentUnsettledTurn: UnsettledTurn | undefined,
 ): readonly SessionFileEntry[] {
-  if (!parentHasUnsettledTurnInStore) return entries
+  if (parentUnsettledTurn === undefined) return entries
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index]
-    if (entry !== undefined && isUserMessageEntry(entry)) return entries.slice(0, index)
+    if (entry !== undefined && startsTurn(entry, parentUnsettledTurn)) return entries.slice(0, index)
   }
   return entries
+}
+
+/** A turn Pi is still appending to the store, by how it began. A self-started
+ * one begins at the user or extension message that triggered it. */
+export type UnsettledTurn = 'prompted' | 'self_started'
+
+function startsTurn(entry: SessionFileEntry, turn: UnsettledTurn): boolean {
+  switch (turn) {
+    case 'prompted':
+      return isUserMessageEntry(entry)
+    case 'self_started':
+      return isUserMessageEntry(entry) || entry.type === SESSION_ENTRY_TYPE_CUSTOM_MESSAGE
+  }
 }
 
 /** True for `{ type: 'message', message: { role: 'user', content } }`. */

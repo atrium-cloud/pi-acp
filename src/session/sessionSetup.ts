@@ -35,6 +35,7 @@ import {
   type LaunchedPi,
   type LaunchEnvironment,
   type RelaunchTarget,
+  type SelfStartedTurnHook,
   SessionConnection,
 } from './SessionConnection.js'
 import { stripBom } from './sessionDirectory.js'
@@ -95,6 +96,8 @@ export interface SessionSetupDeps {
   readonly logStartupTiming: boolean
   /** Injectable for tests; defaults to spawning a real Pi RPC subprocess. */
   readonly createPiClient?: CreatePiClient | undefined
+  /** Told of each turn Pi starts with no prompt, in any session these deps set up. */
+  readonly onSelfStartedTurn?: SelfStartedTurnHook | undefined
 }
 
 export interface EstablishedSession {
@@ -146,6 +149,7 @@ export async function establishSession(
     launchEnvironment: deps.launchEnvironment ?? (() => INHERITED_LAUNCH_ENVIRONMENT),
     mcpServers,
     relaunch: (target, servers) => launchPi(connection, plan, { target, mcpServers: servers }, 'wake'),
+    onSelfStartedTurn: deps.onSelfStartedTurn,
   })
   const target: LaunchTarget =
     mode.kind === 'open'

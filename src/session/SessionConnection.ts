@@ -34,6 +34,8 @@ import {
   PROMPT_KEY_COMMAND,
   PROMPT_KEY_ENTRY_TYPE,
   type ProviderModels,
+  SELF_STARTED_TURN_NOTICE_SEVERITY,
+  selfStartedTurnFailedLogLine,
 } from '../constants.js'
 import type { McpServerSpec } from '../mcp/servers.js'
 import { buildPermissionOptions, decodeSentinelTitle } from '../permissions/gate.js'
@@ -57,7 +59,7 @@ import { type CursorEntity, cursorEntityOf, cursorIdForEntry, forkCursorUpdate }
 import { type AnnouncedToolCall, type TurnEventSink, TurnHandler } from '../turn/TurnHandler.js'
 import { type BuiltinCommand, BuiltinCommandRun, formatSessionInfo, parseBuiltinCommand } from './builtinCommands.js'
 import { type ReplayIds, replayUpdates } from './replay.js'
-import { branchPromptKeys, branchUserEntryIds, branchUserEntryMatcher } from './sessionDirectory.js'
+import { branchPromptKeys, branchUserEntryIds, branchUserEntryMatcher, type UnsettledTurn } from './sessionDirectory.js'
 import { SteerLedger } from './steerLedger.js'
 import { deriveTitle } from './title.js'
 import { uuidv7 } from './uuidv7.js'
@@ -134,8 +136,9 @@ interface KeyRecord {
   stored: boolean
 }
 
-/** A prompt waiting on a wake: a cancel answers it `cancelled`, a stop fails it. */
-interface WakeWaiter {
+/** A prompt waiting on a wake or a self-started turn: a cancel answers it
+ * `cancelled`, a stop fails it. */
+interface PromptWaiter {
   readonly cancel: () => void
   readonly fail: (error: Error) => void
 }
@@ -161,6 +164,16 @@ export type SteerOwner = object
 /** Runs inline like `onUpdate`, so it must not throw. `steer` names the steer
  * whose queued message a stored user message is. */
 export type UserMessageHook = (insertion: PromptInsertion, steer: SteerOwner | undefined) => void
+
+/** A run Pi started with no `session/prompt`, as an extension can. `outcome`
+ * rejects with the turn's error. */
+export interface SelfStartedTurn {
+  readonly sessionId: string
+  readonly outcome: Promise<PromptOutcome>
+}
+
+/** Runs inline at the turn's `agent_start`, before any of its updates, so it must not throw. */
+export type SelfStartedTurnHook = (turn: SelfStartedTurn) => void
 
 /** Persistent per-session object, created at `session/new` and living until the
  * client closes it or the connection ends. It owns the single exhaustive router
@@ -196,6 +209,9 @@ export class SessionConnection {
    * mark, cached lists and re-read belong to it alone. */
   private lastConfigChange: Promise<unknown> = Promise.resolve()
   private activeTurn: TurnEventSink | null = null
+  /** The self-started turn until its end-of-turn work is done; `done` never rejects. */
+  private selfStartedTurn: { readonly turn: TurnHandler; readonly done: Promise<void> } | null = null
+  private readonly onSelfStartedTurn: SelfStartedTurnHook | undefined
   /** Tool names the client allowed always. */
   private readonly grantedTools = new Set<string>()
   /** Set once the subprocess dies; a later request answers with this cause. */
@@ -217,7 +233,7 @@ export class SessionConnection {
   private waking: Promise<PiClientLike> | null = null
   /** An exit the wake's own subprocess reported before the wake attached it. */
   private relaunchExit: Error | null = null
-  private readonly wakeWaiters = new Set<WakeWaiter>()
+  private readonly promptWaiters = new Set<PromptWaiter>()
   /** True until this session gets a name; the first prompt derives one. */
   private needsTitle = false
   /** Pi's own file for this session, undefined when Pi persists nothing. */
@@ -247,6 +263,7 @@ export class SessionConnection {
     launchEnvironment: () => LaunchEnvironment
     mcpServers: readonly McpServerSpec[]
     relaunch: Relaunch
+    onSelfStartedTurn?: SelfStartedTurnHook | undefined
   }) {
     this.sink = init.sink
     this.cwd = init.cwd
@@ -256,6 +273,7 @@ export class SessionConnection {
     this.launchEnvironment = init.launchEnvironment
     this.mcpServers = init.mcpServers
     this.relaunch = init.relaunch
+    this.onSelfStartedTurn = init.onSelfStartedTurn
   }
 
   attach(launched: LaunchedPi): void {
@@ -308,7 +326,16 @@ export class SessionConnection {
    * of the turn's user message until the turn settles. A built-in never counts,
    * since its writes each land whole. */
   get hasUnsettledTurnInStore(): boolean {
-    return this.activeTurn instanceof TurnHandler && this.activeTurn.reportedUserMessage && !this.activeTurn.isSettled
+    return this.unsettledTurnInStore !== undefined
+  }
+
+  /** How the turn Pi is still appending began, which is where a fork cuts it. Pi
+   * stores a self-started turn's triggering message before it reports it. */
+  get unsettledTurnInStore(): UnsettledTurn | undefined {
+    const turn = this.activeTurn
+    if (!(turn instanceof TurnHandler) || turn.isSettled) return undefined
+    if (turn !== this.selfStartedTurn?.turn) return turn.reportedUserMessage ? 'prompted' : undefined
+    return turn.reportedUserMessage || turn.reportedCustomMessage ? 'self_started' : undefined
   }
 
   /** Sends the command snapshot after `session/new` has returned. It is deferred
@@ -465,8 +492,11 @@ export class SessionConnection {
         if ('role' in event.message && event.message.role === 'user') this.steerLedger.userMessageStarted()
         this.activeTurn?.handleEvent(event)
         return
-      // Turn-scoped arms forwarded to the active turn (§2 batch C).
       case 'agent_start':
+        if (this.canServeSelfStartedTurn) this.serveSelfStartedTurn(event)
+        else this.activeTurn?.handleEvent(event)
+        return
+      // Turn-scoped arms forwarded to the active turn (§2 batch C).
       case 'agent_end':
       case 'agent_settled':
       case 'turn_start':
@@ -542,7 +572,7 @@ export class SessionConnection {
     onUserMessage?: UserMessageHook,
   ): Promise<PromptOutcome> {
     return await this.whileBusy(async () => {
-      if (this.dormant && (signal.aborted || !(await this.awaitWake(signal)))) return CANCELLED_OUTCOME
+      if (this.dormant && (signal.aborted || !(await this.awaitWaiter(signal, this.ensureAwake())))) return CANCELLED_OUTCOME
       return await this.runLivePrompt(prompt, signal, onUserMessage)
     })
   }
@@ -557,7 +587,13 @@ export class SessionConnection {
     signal: AbortSignal,
     onUserMessage: UserMessageHook | undefined,
   ): Promise<PromptOutcome> {
-    const client = this.liveClient()
+    let client = this.liveClient()
+    // A cancel, the prompt's abort signal or a close during the wait answers
+    // `cancelled` unsent; another self-started turn can start in one's usage read.
+    while (this.selfStartedTurn !== null) {
+      if (signal.aborted || !(await this.awaitWaiter(signal, this.selfStartedTurn.done))) return CANCELLED_OUTCOME
+      client = this.liveClient()
+    }
     if (this.activeTurn !== null) {
       throw new acp.RequestError(JSONRPC_INVALID_REQUEST, 'a turn is already in progress for this session')
     }
@@ -623,7 +659,8 @@ export class SessionConnection {
       return { stopReason: reason, usage, promptCursorId: cursorIdForEntry(entryId) }
     } finally {
       signal.removeEventListener('abort', onAbort)
-      this.activeTurn = null
+      // A self-started turn can have taken over once this one settled.
+      if (this.activeTurn === turn) this.activeTurn = null
       // A prompt Pi stored whose turn showed the client nothing now lies after
       // that entity, unseen, so the entity no longer marks where the next begins.
       if (turn.reportedUserMessage && this.lastEntity === entityBeforePrompt) this.lastEntity = undefined
@@ -650,7 +687,60 @@ export class SessionConnection {
       return { stopReason, usage: run.usage }
     } finally {
       signal.removeEventListener('abort', onAbort)
-      this.activeTurn = null
+      if (this.activeTurn === run) this.activeTurn = null
+    }
+  }
+
+  /** No turn is live, or only a prompted one that settled and awaits its title
+   * and usage reads; Pi starts a run then when an extension triggers one. */
+  private get canServeSelfStartedTurn(): boolean {
+    const turn = this.activeTurn
+    const idle = turn === null || (turn instanceof TurnHandler && turn.isSettled)
+    return idle && this.piClient !== null && !this.closing && !this.stopped && this.exitError === null
+  }
+
+  /** Serves a run Pi started with no prompt like a prompted turn, minus what
+   * needs prompt text: no title and no cursor. Called from the stdout handler,
+   * so nothing here may throw. */
+  private serveSelfStartedTurn(start: Extract<JsonAgentSessionEvent, { type: 'agent_start' }>): void {
+    const client = this.requireClient()
+    const turn = new TurnHandler({
+      sink: this.sink,
+      sessionId: this.sessionId,
+      cwd: this.cwd,
+      requestAbort: () => this.requestAbort(),
+      mintMessageId: this.chunkMessageIds ? uuidv7 : undefined,
+      onUpdate: (update) => this.track(update),
+      onUserMessage: (message) => {
+        this.lastReportedUserMessage = message
+        this.steerLedger.takeLanded()
+      },
+    })
+    this.activeTurn = turn
+    const before = this.readSessionTotals(client)
+    const outcome = this.whileBusy(async (): Promise<PromptOutcome> => {
+      try {
+        const stopReason = await turn.settled
+        if (this.closing) return { stopReason, usage: undefined }
+        return { stopReason, usage: await this.reportEndOfTurnUsage(client, await before) }
+      } finally {
+        if (this.activeTurn === turn) this.activeTurn = null
+        if (this.selfStartedTurn?.turn === turn) this.selfStartedTurn = null
+      }
+    })
+    outcome.catch((error: unknown) => this.reportSelfStartedTurnFailure(error))
+    this.selfStartedTurn = { turn, done: outcome.then(() => undefined, () => undefined) }
+    this.onSelfStartedTurn?.({ sessionId: this.sessionId, outcome })
+    // Marks the turn started, as it does a prompted one; no prompt ack arms a start timer.
+    turn.handleEvent(start)
+  }
+
+  private reportSelfStartedTurnFailure(error: unknown): void {
+    const message = asMessage(error)
+    console.error(selfStartedTurnFailedLogLine(this.sessionId, message))
+    // A stop means the client connection is gone.
+    if (this.clientSupportsNotices && !this.stopped) {
+      this.sendNotice({ sessionUpdate: 'notice', severity: SELF_STARTED_TURN_NOTICE_SEVERITY, title: message })
     }
   }
 
@@ -836,11 +926,10 @@ export class SessionConnection {
   handleNotify(request: RpcNotifyRequest): void {
     console.error(extensionNotifyLogLine(request.message))
     if (!this.clientSupportsNotices || request.message.trim() === '') return
-    const notice: SessionUpdate = {
-      sessionUpdate: 'notice',
-      severity: request.notifyType ?? NOTICE_SEVERITY_DEFAULT,
-      title: request.message,
-    }
+    this.sendNotice({ sessionUpdate: 'notice', severity: request.notifyType ?? NOTICE_SEVERITY_DEFAULT, title: request.message })
+  }
+
+  private sendNotice(notice: SessionUpdate): void {
     if (this.announced) this.emit(notice)
     else this.pendingNotices.push(notice)
   }
@@ -930,9 +1019,9 @@ export class SessionConnection {
   /** Sticky-cancels the active turn and asks Pi to abort. The abort is fire and
    * forget: Pi defers it until the run is idle, so its ack can lag `agent_settled`
    * or race teardown; the turn resolves off `agent_settled`/the sticky flag. A
-   * prompt still waiting on a wake answers `cancelled` at once. */
+   * prompt still waiting on a wake or a self-started turn answers `cancelled` at once. */
   cancel(): void {
-    for (const waiter of [...this.wakeWaiters]) waiter.cancel()
+    for (const waiter of [...this.promptWaiters]) waiter.cancel()
     if (this.activeTurn === null) return
     this.activeTurn.cancel()
     this.requestAbort()
@@ -1007,7 +1096,7 @@ export class SessionConnection {
     // resolves. This is connection-close teardown, not `session/close` — the
     // client is gone, so the turn ends as an error rather than a cancel.
     const error = new Error('the session was closed while a turn was in progress')
-    for (const waiter of [...this.wakeWaiters]) waiter.fail(error)
+    for (const waiter of [...this.promptWaiters]) waiter.fail(error)
     this.activeTurn?.fail(error)
     await this.settleIdleWork()
     await this.piClient?.stop()
@@ -1092,22 +1181,23 @@ export class SessionConnection {
     return this.requireClient()
   }
 
-  /** Resolves false when a cancel, the prompt's abort signal or a close lands
-   * before the wake does, so the prompt answers without waiting on the spawn. */
-  private awaitWake(signal: AbortSignal): Promise<boolean> {
+  /** Waits on a wake or a self-started turn for a prompt. Resolves false when a
+   * cancel, the prompt's abort signal or a close lands first, so the prompt
+   * answers without waiting on it. */
+  private awaitWaiter(signal: AbortSignal, work: Promise<unknown>): Promise<boolean> {
     return new Promise<boolean>((resolve, reject) => {
       const settle = (done: () => void): void => {
-        this.wakeWaiters.delete(waiter)
+        this.promptWaiters.delete(waiter)
         signal.removeEventListener('abort', waiter.cancel)
         done()
       }
-      const waiter: WakeWaiter = {
+      const waiter: PromptWaiter = {
         cancel: () => settle(() => resolve(false)),
         fail: (error) => settle(() => reject(error)),
       }
-      this.wakeWaiters.add(waiter)
+      this.promptWaiters.add(waiter)
       signal.addEventListener('abort', waiter.cancel, { once: true })
-      this.ensureAwake().then(
+      work.then(
         () => settle(() => resolve(true)),
         (error: unknown) => settle(() => reject(error)),
       )

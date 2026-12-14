@@ -1,0 +1,243 @@
+import * as acp from '@agentclientprotocol/sdk/unstable'
+import type { AgentContext } from '@agentclientprotocol/sdk/unstable'
+import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest'
+
+import {
+  BUILTIN_COMMANDS,
+  PROTOCOL_VERSION,
+  SELF_STARTED_TURN_NOTICE_SEVERITY,
+  selfStartedTurnFailedLogLine,
+  USAGE_COST_CURRENCY,
+} from '../constants.js'
+import { v1ClientSink } from '../server/clientSink.js'
+import type { SelfStartedTurn } from '../session/SessionConnection.js'
+import { establishSession } from '../session/sessionSetup.js'
+import { type AcpTestFixture, createAcpTestFixture, defaultFakePiSpec, TEST_SESSION_ID } from './acpTestFixture.js'
+import { type FakePiSpec, makeFakePiClient } from './fixtures/fakePiClient.js'
+
+// ── Constants ─────────────────────────────────────────────────────────────────
+
+const CWD = '/workspace/project'
+const LAUNCH = { command: 'pi', args: ['--mode', 'rpc'], source: 'test' }
+const MCP_EXTENSION_PATH = '/tmp/pi-acp-test-mcp-extension.mjs'
+const NOTICES_CAPABILITIES: acp.ClientCapabilities = { session: { notices: {} } }
+const HELLO_PROMPT = [{ type: 'text' as const, text: 'hi' }]
+
+const SYSTEM_MESSAGE = { role: 'system', content: 'You are Pi.', timestamp: 0 }
+const CUSTOM_MESSAGE = { role: 'custom', customType: 'subagent-result', content: 'The subagent finished', display: true }
+const REPORT_TEXT = 'The subagent found two call sites'
+const PROMPTED_TEXT = 'Hello'
+const READ_TOOL_CALL_ID = 'tc-read'
+const READ_PATH = '/workspace/project/readme.md'
+const READ_ARGS = { path: READ_PATH }
+const READ_RESULT = { content: [{ type: 'text', text: '# Readme' }] }
+const PROVIDER_ERROR = 'provider overloaded'
+
+const USAGE_UPDATE = { sessionUpdate: 'usage_update', used: 1234, size: 200_000, cost: { amount: 0.05, currency: USAGE_COST_CURRENCY } }
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+let fixture: AcpTestFixture | null = null
+let errorLog: MockInstance<typeof console.error>
+
+beforeEach(() => {
+  errorLog = vi.spyOn(console, 'error').mockImplementation(() => {})
+})
+
+afterEach(async () => {
+  await fixture?.close()
+  fixture = null
+  vi.restoreAllMocks()
+})
+
+async function startSession(spec: Partial<FakePiSpec> = {}, clientCapabilities: acp.ClientCapabilities = {}): Promise<AcpTestFixture> {
+  fixture = createAcpTestFixture(spec)
+  await fixture.client.request(acp.methods.agent.initialize, { protocolVersion: PROTOCOL_VERSION, clientCapabilities })
+  await fixture.client.request(acp.methods.agent.session.new, { cwd: CWD, mcpServers: [] })
+  await fixture.flushAnnouncements()
+  return fixture
+}
+
+function notification(update: unknown): { kind: string; method: string; params: unknown } {
+  return { kind: 'notification', method: acp.methods.client.session.update, params: { sessionId: TEST_SESSION_ID, update } }
+}
+
+function updates(scenario: AcpTestFixture): acp.SessionUpdate[] {
+  return scenario.transcript().map((entry) => (entry.params as acp.SessionNotification).update)
+}
+
+function commandTypes(scenario: AcpTestFixture): unknown[] {
+  return scenario.fake.calls.map((call) => call['type'])
+}
+
+function textDelta(delta: string): never {
+  return { type: 'message_update', usage: {}, assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta } } as never
+}
+
+/** The opening frames Pi sends for a run an extension triggers with a custom message. */
+function emitSelfStart(emit: (event: never) => void): void {
+  emit({ type: 'agent_start' } as never)
+  emit({ type: 'turn_start' } as never)
+  emit({ type: 'message_start', message: SYSTEM_MESSAGE } as never)
+  emit({ type: 'message_end', message: SYSTEM_MESSAGE } as never)
+  emit({ type: 'message_start', message: CUSTOM_MESSAGE } as never)
+  emit({ type: 'message_end', message: CUSTOM_MESSAGE } as never)
+}
+
+function emitSettle(emit: (event: never) => void, stopReason = 'stop', errorMessage?: string): void {
+  emit({ type: 'message_end', message: { role: 'assistant', stopReason, errorMessage } } as never)
+  emit({ type: 'turn_end' } as never)
+  emit({ type: 'agent_end' } as never)
+  emit({ type: 'agent_settled', aborted: false } as never)
+}
+
+const promptedTurn: FakePiSpec['onPrompt'] = (emit) => {
+  emit({ type: 'agent_start' } as never)
+  emit({ type: 'message_end', message: { role: 'user', content: 'hi' } } as never)
+  emit(textDelta(PROMPTED_TEXT))
+  emitSettle(emit)
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+describe('a turn Pi starts with no prompt', () => {
+  it('streams its text and tool calls and ends with a usage_update, untitled', async () => {
+    const scenario = await startSession()
+    const emit = scenario.fake.emit
+    emitSelfStart(emit)
+    emit({ type: 'message_start', message: { role: 'assistant' } } as never)
+    emit({ type: 'tool_execution_start', toolCallId: READ_TOOL_CALL_ID, toolName: 'read', args: READ_ARGS } as never)
+    emit({ type: 'tool_execution_end', toolCallId: READ_TOOL_CALL_ID, toolName: 'read', result: READ_RESULT, isError: false } as never)
+    emit({ type: 'message_start', message: { role: 'assistant' } } as never)
+    emit(textDelta(REPORT_TEXT))
+    emitSettle(emit)
+
+    await vi.waitFor(() => expect(updates(scenario).at(-1)).toEqual(USAGE_UPDATE))
+    expect(scenario.transcript()).toEqual([
+      notification({ sessionUpdate: 'available_commands_update', availableCommands: [...BUILTIN_COMMANDS, { name: 'review', description: 'Review code' }] }),
+      notification({
+        sessionUpdate: 'tool_call',
+        toolCallId: READ_TOOL_CALL_ID,
+        title: `read ${READ_PATH}`,
+        name: 'read',
+        kind: 'read',
+        status: 'in_progress',
+        rawInput: READ_ARGS,
+        locations: [{ path: READ_PATH }],
+      }),
+      notification({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: READ_TOOL_CALL_ID,
+        status: 'completed',
+        rawOutput: READ_RESULT,
+        content: [{ type: 'content', content: { type: 'text', text: '# Readme' } }],
+      }),
+      notification({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: REPORT_TEXT } }),
+      notification(USAGE_UPDATE),
+    ])
+    expect(commandTypes(scenario)).not.toContain('set_session_name')
+  })
+
+  it('hands the outcome to the hook before any of its updates go out', async () => {
+    const fake = makeFakePiClient(defaultFakePiSpec())
+    const notify = vi.fn(async () => {})
+    const seen: Array<{ turn: SelfStartedTurn; updatesBefore: number }> = []
+    const established = await establishSession({ cwd: CWD, mcpServers: [] }, {
+      launch: LAUNCH,
+      rpcTimeoutMs: 1_000,
+      sink: v1ClientSink({ notify } as unknown as AgentContext),
+      clientSupportsNotices: false,
+      clientSupportsCursors: false,
+      mcpExtensionPath: MCP_EXTENSION_PATH,
+      hiddenCommands: new Set(),
+      logStartupTiming: false,
+      createPiClient: fake.createPiClient,
+      onSelfStartedTurn: (turn) => seen.push({ turn, updatesBefore: notify.mock.calls.length }),
+    })
+    emitSelfStart(fake.emit)
+    fake.emit(textDelta(REPORT_TEXT))
+    emitSettle(fake.emit)
+
+    expect(seen).toEqual([{ turn: { sessionId: TEST_SESSION_ID, outcome: expect.any(Promise) }, updatesBefore: 0 }])
+    await expect(seen[0]?.turn.outcome).resolves.toMatchObject({ stopReason: 'end_turn' })
+    expect(notify).toHaveBeenCalledTimes(2)
+    await established.connection.stop()
+  })
+
+  it('logs a failed one and sends it as an error notice to a client that takes notices', async () => {
+    const scenario = await startSession({}, NOTICES_CAPABILITIES)
+    scenario.clearTranscript()
+    emitSelfStart(scenario.fake.emit)
+    emitSettle(scenario.fake.emit, 'error', PROVIDER_ERROR)
+
+    await vi.waitFor(() => expect(updates(scenario)).toHaveLength(1))
+    expect(updates(scenario)).toEqual([{ sessionUpdate: 'notice', severity: SELF_STARTED_TURN_NOTICE_SEVERITY, title: PROVIDER_ERROR }])
+    expect(errorLog).toHaveBeenCalledWith(selfStartedTurnFailedLogLine(TEST_SESSION_ID, PROVIDER_ERROR))
+  })
+
+  it('holds a v1 prompt until it ends, then runs the prompt', async () => {
+    const scenario = await startSession({ onPrompt: promptedTurn })
+    emitSelfStart(scenario.fake.emit)
+    const response = scenario.client.request(acp.methods.agent.session.prompt, { sessionId: TEST_SESSION_ID, prompt: HELLO_PROMPT })
+    await scenario.flushAnnouncements()
+    expect(commandTypes(scenario)).not.toContain('prompt')
+
+    scenario.fake.emit(textDelta(REPORT_TEXT))
+    emitSettle(scenario.fake.emit)
+
+    await expect(response).resolves.toMatchObject({ stopReason: 'end_turn' })
+    expect(updates(scenario).filter((update) => update.sessionUpdate !== 'available_commands_update')).toEqual([
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: REPORT_TEXT } },
+      USAGE_UPDATE,
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: PROMPTED_TEXT } },
+      USAGE_UPDATE,
+    ])
+  })
+
+  it('is aborted by session/cancel, which answers a prompt waiting on it cancelled unsent', async () => {
+    const scenario = await startSession({ onPrompt: promptedTurn })
+    emitSelfStart(scenario.fake.emit)
+    const response = scenario.client.request(acp.methods.agent.session.prompt, { sessionId: TEST_SESSION_ID, prompt: HELLO_PROMPT })
+    await scenario.flushAnnouncements()
+
+    await scenario.client.notify(acp.methods.agent.session.cancel, { sessionId: TEST_SESSION_ID })
+    await expect(response).resolves.toEqual({ stopReason: 'cancelled' })
+    await vi.waitFor(() => expect(commandTypes(scenario)).toContain('abort'))
+    scenario.fake.emit({ type: 'agent_settled', aborted: true } as never)
+
+    await vi.waitFor(() => expect(updates(scenario).at(-1)).toEqual(USAGE_UPDATE))
+    expect(commandTypes(scenario)).not.toContain('prompt')
+    expect(errorLog).not.toHaveBeenCalled()
+  })
+
+  it("is served when it starts while a settled prompt's usage read is still out", async () => {
+    let releaseUsageRead = (): void => {}
+    const usageRead = new Promise<void>((resolve) => {
+      releaseUsageRead = resolve
+    })
+    // Read 0 is the prompt's baseline, read 1 its end-of-turn read.
+    const scenario = await startSession({ onPrompt: promptedTurn, onSessionStats: (read) => (read === 1 ? usageRead : Promise.resolve()) })
+    const response = scenario.client.request(acp.methods.agent.session.prompt, { sessionId: TEST_SESSION_ID, prompt: HELLO_PROMPT })
+    await vi.waitFor(() => expect(commandTypes(scenario).filter((type) => type === 'get_session_stats')).toHaveLength(2))
+
+    emitSelfStart(scenario.fake.emit)
+    scenario.fake.emit(textDelta(REPORT_TEXT))
+    releaseUsageRead()
+    await expect(response).resolves.toMatchObject({ stopReason: 'end_turn' })
+    // Still served once the prompt that it overlapped has finished.
+    scenario.fake.emit({ type: 'tool_execution_start', toolCallId: READ_TOOL_CALL_ID, toolName: 'read', args: READ_ARGS } as never)
+    scenario.fake.emit({ type: 'tool_execution_end', toolCallId: READ_TOOL_CALL_ID, toolName: 'read', result: READ_RESULT, isError: false } as never)
+    emitSettle(scenario.fake.emit)
+
+    await vi.waitFor(() => expect(updates(scenario).filter((update) => update.sessionUpdate === 'usage_update')).toHaveLength(2))
+    expect(updates(scenario).map((update) => update.sessionUpdate)).toEqual([
+      'available_commands_update',
+      'agent_message_chunk',
+      'agent_message_chunk',
+      'usage_update',
+      'tool_call',
+      'tool_call_update',
+      'usage_update',
+    ])
+  })
+})

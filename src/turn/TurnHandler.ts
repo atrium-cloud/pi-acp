@@ -76,6 +76,7 @@ export class TurnHandler implements TurnEventSink {
   private done = false
   private startSeen = false
   private userMessageSeen = false
+  private customMessageSeen = false
   private startTimer: NodeJS.Timeout | null = null
   private cancelled = false
   private lastStopReason: string | null = null
@@ -166,6 +167,12 @@ export class TurnHandler implements TurnEventSink {
     return this.userMessageSeen
   }
 
+  /** False until Pi reports an extension's message in this turn, which it stores
+   * as its own entry. */
+  get reportedCustomMessage(): boolean {
+    return this.customMessageSeen
+  }
+
   /** True once `settled` has its outcome; from `agent_settled` on, Pi has
    * written the turn whole. */
   get isSettled(): boolean {
@@ -226,6 +233,7 @@ export class TurnHandler implements TurnEventSink {
           this.userMessageSeen = true
           this.onUserMessage?.(event.message)
         }
+        if ('role' in event.message && event.message.role === 'custom') this.customMessageSeen = true
         if ('role' in event.message && event.message.role === 'assistant') {
           this.captureStop(event.message.stopReason, event.message.errorMessage)
         }

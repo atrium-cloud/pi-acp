@@ -379,11 +379,11 @@ export class PiAcpServer {
     // Read before the file: Pi appends the user entry before reporting it, so a
     // true flag means the snapshot holds that entry. A false one at worst copies
     // a prompt Pi has just appended, unanswered.
-    const parentHasUnsettledTurn = this.sessions.get(request.sessionId)?.connection.hasUnsettledTurnInStore ?? false
+    const parentUnsettledTurn = this.sessions.get(request.sessionId)?.connection.unsettledTurnInStore
     const parentEntries = await readSessionEntries(parentPath)
     const entries =
       cursorId === undefined
-        ? settledEntries(parentEntries, parentHasUnsettledTurn)
+        ? settledEntries(parentEntries, parentUnsettledTurn)
         : cursorCut(parentEntries, cursorId, request.sessionId)
     const fork = writeForkFile({ dirs: this.options.sessionDirs, parentPath, entries, cwd: request.cwd, instructions })
 

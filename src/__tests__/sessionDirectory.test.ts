@@ -442,24 +442,32 @@ describe('settledEntries', () => {
   ] as SessionFileEntry[]
 
   it('drops the in-flight turn from its user message on', () => {
-    expect(settledEntries([...settled, ...inFlight], true)).toEqual(settled)
+    expect(settledEntries([...settled, ...inFlight], 'prompted')).toEqual(settled)
+  })
+
+  it('drops a self-started turn from the extension message that triggered it', () => {
+    const triggered = [
+      { type: 'custom_message', id: 'trigger', parentId: null, timestamp: HEADER_TIME, customType: 'result', content: 'done', display: true },
+      message('assistant', 'in flight'),
+    ] as SessionFileEntry[]
+    expect(settledEntries([...settled, ...triggered], 'self_started')).toEqual(settled)
   })
 
   it('keeps everything when the parent has no unsettled turn in the store', () => {
     const all = [...settled, ...inFlight]
-    expect(settledEntries(all, false)).toEqual(all)
+    expect(settledEntries(all, undefined)).toEqual(all)
   })
 
   // Pi flushes the file as the turn produces entries, so a first turn can be in
   // flight with its user message already on disk; the fork is then empty.
   it('leaves nothing but the header when the in-flight turn is the first one', () => {
     const first = [header('parent', PARENT_CWD), ...inFlight] as SessionFileEntry[]
-    expect(settledEntries(first, true)).toEqual([header('parent', PARENT_CWD)])
+    expect(settledEntries(first, 'prompted')).toEqual([header('parent', PARENT_CWD)])
   })
 
   it('keeps everything when no user message was ever written', () => {
     const noUser = [header('parent', PARENT_CWD), message('assistant', 'unprompted')] as SessionFileEntry[]
-    expect(settledEntries(noUser, true)).toEqual(noUser)
+    expect(settledEntries(noUser, 'prompted')).toEqual(noUser)
   })
 })
 

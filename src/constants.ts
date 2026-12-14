@@ -305,6 +305,16 @@ export const SESSION_ENTRY_TYPE_CUSTOM = 'custom'
 export const NOTICE_SEVERITY_DEFAULT: NoticeSeverity = 'info'
 export const extensionNotifyLogLine = (message: string): string => `[${AGENT_NAME}] Pi extension notify: ${message}`
 
+// ── Self-started turn ─────────────────────────────────────────────────────────
+//
+// A run Pi starts with no `prompt` command, as an extension can. A failed one has
+// no `session/prompt` to fail, so it becomes a stderr line and, for a client that
+// takes notices, an error `notice`.
+
+export const SELF_STARTED_TURN_NOTICE_SEVERITY: NoticeSeverity = 'error'
+export const selfStartedTurnFailedLogLine = (sessionId: string, message: string): string =>
+  `[${AGENT_NAME}] [${sessionId}] self-started Pi turn failed: ${message}`
+
 // ── Startup timing ────────────────────────────────────────────────────────────
 //
 // `PI_TIMING` is Pi's own startup-profiling switch. The subprocess inherits it
