@@ -36,9 +36,9 @@ export interface ToolEnd {
   readonly isError: boolean
   /** The input cached from `tool_execution_start`; `tool_execution_end` omits it. */
   readonly args: unknown
-  /** Whether a subagent tool's result names its subagents as `session` content,
-   * for a client that advertised `subagents`. */
-  readonly sessionReferences?: boolean
+  /** Which of the subagents a subagent tool's result names it may reference as
+   * `session` content: those its client was announced. Absent references none. */
+  readonly sessionReferences?: ((sessionId: string) => boolean) | undefined
 }
 
 /** The result of folding one shell partial into the streamed output so far. */
@@ -111,7 +111,8 @@ export function toolCallEnded(end: ToolEnd): SessionUpdate {
     end.toolName === TOOL_NAME_EDIT && !end.isError
       ? (editDiffContent(end.args) ?? resultContent(end.result))
       : resultContent(end.result)
-  const references = end.sessionReferences === true && !end.isError ? subagentReferences(end.toolName, fieldOf(end.result, 'details')) : []
+  const referable = end.sessionReferences
+  const references = referable === undefined || end.isError ? [] : subagentReferences(end.toolName, fieldOf(end.result, 'details'), referable)
   const content = references.length === 0 ? ended : [...(ended ?? []), ...references]
   return {
     sessionUpdate: 'tool_call_update',
@@ -218,10 +219,11 @@ function shellOutcome(text: string, isError: boolean): { data: string; exitCode:
   return { data, exitCode: isError ? SHELL_FAILURE_EXIT_CODE : SHELL_SUCCESS_EXIT_CODE }
 }
 
-/** The subagents a subagent tool's result `details` name: the one started,
- * messaged or finished, or every one listed. A wait's progress snapshot names none. */
-function subagentReferences(toolName: string, details: unknown): ToolCallContent[] {
-  const reference = (sessionId: unknown): ToolCallContent[] => (typeof sessionId === 'string' ? [{ type: 'session', sessionId }] : [])
+/** The referable subagents a subagent tool's result `details` name: the one
+ * started, messaged or finished, or every one listed. A wait's progress snapshot names none. */
+function subagentReferences(toolName: string, details: unknown, referable: (sessionId: string) => boolean): ToolCallContent[] {
+  const reference = (sessionId: unknown): ToolCallContent[] =>
+    typeof sessionId === 'string' && referable(sessionId) ? [{ type: 'session', sessionId }] : []
   switch (toolName) {
     case SUBAGENT_TOOL_START:
     case SUBAGENT_TOOL_MESSAGE:

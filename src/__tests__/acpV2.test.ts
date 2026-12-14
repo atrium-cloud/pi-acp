@@ -1967,9 +1967,9 @@ describe('ACP v2 agent', () => {
 
     /** The main session's run calls `start_subagent`, which Pi announces before its `execute` asks the adapter. */
     async function startSubagent(main: FakePiClient, toolCallId: string, title = TITLE): Promise<FakePiClient> {
-      main.emit(toolStart(toolCallId, SUBAGENT_TOOL_START, {}))
+      main.emit(toolStart(toolCallId, SUBAGENT_TOOL_START, { task: TASK, title }))
       const count = subagents.length
-      await dialog(main, encodeSubagentTitle({ operation: 'start', toolCallId, params: { task: TASK, title, model: undefined, thinkingLevel: undefined } }))
+      await dialog(main, encodeSubagentTitle({ operation: 'start', toolCallId }))
       const subagent = subagents[count]
       if (subagent === undefined) throw new Error('acp v2 test: no subagent was launched')
       await vi.waitFor(() => expect(subagent.calls.map((call) => call['type'])).toContain('prompt'))
@@ -2037,7 +2037,7 @@ describe('ACP v2 agent', () => {
       const task = [{ type: 'text', text: TASK }]
       expect(sessionTranscript(start)).toEqual([
         [sessionId, { sessionUpdate: 'state_update', state: 'running' }],
-        [sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', title: SUBAGENT_TOOL_START, name: SUBAGENT_TOOL_START, kind: 'other', status: 'in_progress', rawInput: {} }],
+        [sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', title: SUBAGENT_TOOL_START, name: SUBAGENT_TOOL_START, kind: 'other', status: 'in_progress', rawInput: { task: TASK, title: TITLE } }],
         [sessionId, { sessionUpdate: 'subagent_update', sessionId: 'sub-1', title: TITLE, state: RUNNING, capabilities: { cancel: {} } }],
         ['sub-1', { sessionUpdate: 'state_update', state: 'running' }],
         [sessionId, { sessionUpdate: 'state_update', state: 'running', background: background('sub-1') }],
@@ -2158,6 +2158,26 @@ describe('ACP v2 agent', () => {
         [sessionId, { sessionUpdate: 'state_update', state: 'idle', background: [] }],
       ])
       expect(callTypes(main)).not.toContain('abort')
+    })
+
+    it('refuses session/prompt, session/close and session/set_config_option naming a subagent with -32602', async () => {
+      const started = await startWithSubagents()
+      await started.newSession()
+      started.fake.emit({ type: 'agent_start' } as never)
+      const subagent = await startSubagent(started.fake, 'tc-1')
+      const sessionId = 'sub-1'
+
+      const responses = [
+        await started.request(METHOD.prompt, { sessionId, prompt: [{ type: 'text', text: 'Also check the tests' }] }),
+        await started.request(METHOD.close, { sessionId }),
+        await started.request(METHOD.setConfigOption, { sessionId, configId: 'thought_level', type: 'id', value: 'low' }),
+      ]
+
+      for (const response of responses) {
+        expect(response['error']).toMatchObject({ code: -32_602, message: `session "${sessionId}" is a subagent session run by its parent session; a client may only cancel it` })
+      }
+      expect(subagent.calls.filter((call) => call['type'] === 'prompt')).toHaveLength(1)
+      expect(subagent.wasStopped()).toBe(false)
     })
 
     it('replays a subagent on its own id with its own replay_complete on session/resume with replayFrom', async () => {

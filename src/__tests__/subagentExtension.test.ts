@@ -15,7 +15,10 @@ import {
   SUBAGENT_USAGE_KIND,
 } from '../constants.js'
 import {
+  decodeMessageArgs,
+  decodeStartArgs,
   decodeSubagentTitle,
+  decodeWaitArgs,
   encodeSubagentTitle,
   materializeSubagentExtension,
   SUBAGENT_EXTENSION_SOURCE,
@@ -111,39 +114,44 @@ const FINISH = {
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 describe('subagent sentinel', () => {
-  it('round-trips a start, reading a null optional parameter as unset', () => {
-    const start = { operation: 'start' as const, toolCallId: 'tc-1', params: { ...PARAMS, model: 'openai/gpt-6', thinkingLevel: 'high' } }
-    expect(decodeSubagentTitle(encodeSubagentTitle(start))).toEqual(start)
-    expect(decodeSubagentTitle(`${SUBAGENT_SENTINEL_PREFIX}${JSON.stringify({ operation: 'start', toolCallId: 'tc-1', params: { ...PARAMS, model: null } })}`)).toEqual({
+  it('round-trips each operation, carrying no parameters and ignoring any it is given', () => {
+    const sentinels = [
+      { operation: 'events' as const },
+      { operation: 'start' as const, toolCallId: 'tc-1' },
+      { operation: 'message' as const, toolCallId: 'tc-2' },
+      { operation: 'list' as const, toolCallId: 'tc-3' },
+      { operation: 'wait' as const, toolCallId: 'tc-4' },
+    ]
+    for (const sentinel of sentinels) expect(decodeSubagentTitle(encodeSubagentTitle(sentinel))).toEqual(sentinel)
+    expect(decodeSubagentTitle(`${SUBAGENT_SENTINEL_PREFIX}${JSON.stringify({ operation: 'start', toolCallId: 'tc-1', params: { task: 'forged' } })}`)).toEqual({
       operation: 'start',
       toolCallId: 'tc-1',
-      params: { ...PARAMS, model: undefined, thinkingLevel: undefined },
     })
   })
 
-  it('round-trips a message, a list and a wait, with and without an interval', () => {
-    const sentinels = [
-      { operation: 'message' as const, toolCallId: 'tc-1', params: { subagentId: 'sub-1', message: 'Also check the tests' } },
-      { operation: 'list' as const, toolCallId: 'tc-2' },
-      { operation: 'wait' as const, toolCallId: 'tc-3', params: { interval: 45 } },
-      { operation: 'wait' as const, toolCallId: 'tc-4', params: { interval: undefined } },
-    ]
-    for (const sentinel of sentinels) expect(decodeSubagentTitle(encodeSubagentTitle(sentinel))).toEqual(sentinel)
-  })
-
   it('refuses a malformed payload rather than guessing', () => {
-    for (const payload of [
-      'not json',
-      '{"operation":"stop"}',
-      '{"operation":"start","toolCallId":"tc-1"}',
-      '{"operation":"start","toolCallId":"tc-1","params":{"task":1,"title":"t"}}',
-      '{"operation":"message","toolCallId":"tc-1","params":{"subagent_id":"sub-1"}}',
-      '{"operation":"list"}',
-      '{"operation":"wait","toolCallId":"tc-1","params":{"interval":"soon"}}',
-    ]) {
+    for (const payload of ['not json', '[]', '{"operation":"stop","toolCallId":"tc-1"}', '{"operation":"start"}', '{"operation":"list","toolCallId":7}']) {
       expect(decodeSubagentTitle(`${SUBAGENT_SENTINEL_PREFIX}${payload}`)).toBeNull()
     }
     expect(decodeSubagentTitle('{"operation":"events"}')).toBeNull()
+  })
+})
+
+describe('announced subagent tool arguments', () => {
+  it('read a null optional as unset and ignore an extra field, as Pi runs them', () => {
+    expect(decodeStartArgs({ ...PARAMS, model: 'openai/gpt-6', thinking_level: 'high' })).toEqual({ ...PARAMS, model: 'openai/gpt-6', thinkingLevel: 'high' })
+    expect(decodeStartArgs({ ...PARAMS, model: null, interval: null })).toEqual({ ...PARAMS, model: undefined, thinkingLevel: undefined })
+    expect(decodeMessageArgs({ subagent_id: 'sub-1', message: 'Also check the tests' })).toEqual({ subagentId: 'sub-1', message: 'Also check the tests' })
+    expect(decodeWaitArgs({ interval: 45 })).toEqual({ interval: 45 })
+    expect(decodeWaitArgs({ interval: null })).toEqual({ interval: undefined })
+  })
+
+  it('refuse arguments Pi would not have run', () => {
+    expect(decodeStartArgs({ task: 1, title: 't' })).toBeNull()
+    expect(decodeStartArgs({ ...PARAMS, model: 7 })).toBeNull()
+    expect(decodeMessageArgs({ subagent_id: 'sub-1' })).toBeNull()
+    expect(decodeWaitArgs({ interval: 'soon' })).toBeNull()
+    expect(decodeWaitArgs(undefined)).toBeNull()
   })
 })
 
@@ -162,7 +170,7 @@ describe('start_subagent tool', () => {
 
     const result = await tool?.execute('tc-1', PARAMS, signal, undefined, ctx)
 
-    expect(decodeSubagentTitle(ctx.titles[0] ?? '')).toEqual({ operation: 'start', toolCallId: 'tc-1', params: { ...PARAMS, model: undefined, thinkingLevel: undefined } })
+    expect(ctx.titles).toEqual([encodeSubagentTitle({ operation: 'start', toolCallId: 'tc-1' })])
     expect(ctx.signals).toEqual([signal])
     expect(result?.isError).toBeUndefined()
     expect(result?.content[0]?.text).toBe('Started subagent "Call sites" (id sub-1). Its result arrives as a message when it finishes.')
@@ -196,7 +204,7 @@ describe('message_subagent, list_subagents and wait_subagent tools', () => {
     const list = await tools.get(SUBAGENT_TOOL_LIST)?.execute('tc-2', {}, undefined, undefined, ctx)
 
     expect(ctx.titles.map(decodeSubagentTitle)).toEqual([
-      { operation: 'message', toolCallId: 'tc-1', params: { subagentId: 'sub-1', message: 'More' } },
+      { operation: 'message', toolCallId: 'tc-1' },
       { operation: 'list', toolCallId: 'tc-2' },
     ])
     expect(message).toEqual({ content: [{ type: 'text', text: 'Delivered.' }], details })
@@ -213,7 +221,7 @@ describe('message_subagent, list_subagents and wait_subagent tools', () => {
     const progress = await wait?.execute('tc-2', { interval: 60 }, undefined, undefined, ctx)
     const refused = await wait?.execute('tc-3', {}, undefined, undefined, ctx)
 
-    expect(decodeSubagentTitle(ctx.titles[1] ?? '')).toEqual({ operation: 'wait', toolCallId: 'tc-2', params: { interval: 60 } })
+    expect(decodeSubagentTitle(ctx.titles[1] ?? '')).toEqual({ operation: 'wait', toolCallId: 'tc-2' })
     expect(finished).toEqual({ content: [{ type: 'text', text: 'Subagent "Call sites" (id sub-1) ended with end_turn.\n\nFound two' }], details: FINISH })
     expect(pi.usage).toEqual([{ kind: SUBAGENT_USAGE_KIND, provider: 'anthropic', model: 'claude-sonnet-5', usage: FINISH.usage, note: 'sub-1' }])
     expect(pi.messages).toEqual([])
@@ -223,10 +231,11 @@ describe('message_subagent, list_subagents and wait_subagent tools', () => {
 })
 
 describe('subagent event channel', () => {
-  it('records each finished subagent as usage and hands it to the agent as a turn-starting message, until a cancel', async () => {
+  it('records each finished subagent as usage and hands it to the agent, starting a turn as the event says, until a cancel', async () => {
     const pi = loadExtension()
     const failed = { ...FINISH, subagentId: 'sub-2', outcome: 'error', error: 'provider overloaded', text: '', usage: null }
-    const ctx = ctxAnswering([JSON.stringify(FINISH), JSON.stringify(failed), undefined])
+    // The quiet one still records its usage.
+    const ctx = ctxAnswering([JSON.stringify({ ...FINISH, triggerTurn: false }), JSON.stringify({ ...failed, triggerTurn: true }), undefined])
 
     pi.sessionStart?.({}, ctx)
     await new Promise((resolve) => setTimeout(resolve, 0))
@@ -236,7 +245,7 @@ describe('subagent event channel', () => {
     expect(pi.messages).toEqual([
       [
         { customType: SUBAGENT_RESULT_MESSAGE_TYPE, content: 'Subagent "Call sites" (id sub-1) ended with end_turn.\n\nFound two', display: true, details: FINISH },
-        { triggerTurn: true, deliverAs: 'followUp' },
+        { triggerTurn: false, deliverAs: 'followUp' },
       ],
       [
         { customType: SUBAGENT_RESULT_MESSAGE_TYPE, content: 'Subagent "Call sites" (id sub-2) ended with error: provider overloaded.', display: true, details: failed },

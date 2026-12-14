@@ -122,14 +122,19 @@ describe('tool call mappers', () => {
 })
 
 describe('subagent tool session references', () => {
-  const ended = (toolName: string, details: unknown, options: { isError?: boolean; sessionReferences?: boolean } = {}): unknown =>
+  const everyone = (): boolean => true
+  const ended = (
+    toolName: string,
+    details: unknown,
+    options: { isError?: boolean; sessionReferences?: ((sessionId: string) => boolean) | undefined } = { sessionReferences: everyone },
+  ): unknown =>
     (toolCallEnded({
       toolCallId: 'ts',
       toolName,
       result: { content: [{ type: 'text', text: 'reply' }], details },
       isError: options.isError ?? false,
       args: {},
-      sessionReferences: options.sessionReferences ?? true,
+      sessionReferences: options.sessionReferences,
     }) as { content?: unknown }).content
   const text = { type: 'content', content: { type: 'text', text: 'reply' } }
   const finish = { subagentId: 'sub-1', title: 'Call sites', outcome: 'end_turn', text: 'done' }
@@ -145,9 +150,11 @@ describe('subagent tool session references', () => {
     expect(ended(toolName, details)).toEqual([text, ...sessionIds.map((sessionId) => ({ type: 'session', sessionId }))])
   })
 
-  it('names none for a failed call or a client that takes no subagent sessions', () => {
-    expect(ended('start_subagent', { subagentId: 'sub-1' }, { isError: true })).toEqual([text])
-    expect(ended('start_subagent', { subagentId: 'sub-1' }, { sessionReferences: false })).toEqual([text])
+  it('names none for a failed call or a client that takes no subagent sessions, and only the referable ones of a list', () => {
+    expect(ended('start_subagent', { subagentId: 'sub-1' }, { isError: true, sessionReferences: everyone })).toEqual([text])
+    expect(ended('start_subagent', { subagentId: 'sub-1' }, { sessionReferences: undefined })).toEqual([text])
+    const listed = { subagents: [{ subagentId: 'sub-1' }, { subagentId: 'sub-stored' }] }
+    expect(ended('list_subagents', listed, { sessionReferences: (sessionId) => sessionId === 'sub-1' })).toEqual([text, { type: 'session', sessionId: 'sub-1' }])
   })
 })
 

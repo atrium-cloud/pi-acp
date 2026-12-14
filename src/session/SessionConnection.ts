@@ -119,6 +119,10 @@ export interface SubagentHost {
   turnCancelled(connection: SessionConnection): void
   /** Pi reported a subagent result message, the one a delivered finish turns into. */
   resultReported(connection: SessionConnection): void
+  /** A prompt or a self-started turn of the session ended; a finish held behind it may go now. */
+  turnEnded(connection: SessionConnection): void
+  /** Whether the session's client was sent a `subagent_update` for `sessionId`. */
+  isAnnounced(connection: SessionConnection, sessionId: string): boolean
 }
 
 /** A started Pi subprocess and what a session is built from. */
@@ -243,6 +247,8 @@ export class SessionConnection {
   private readonly selfStartedTurnListeners = new Set<(outcome: Promise<PromptOutcome>) => void>()
   private readonly onSelfStartedTurn: SelfStartedTurnHook | undefined
   private readonly subagentHost: SubagentHost | undefined
+  /** The subagents a tool call's end may name as `session` content: those the client was announced. */
+  private readonly referableSubagents: ((sessionId: string) => boolean) | undefined
   private readonly adapterTitled: boolean
   /** Tool names the client allowed always. */
   private readonly grantedTools = new Set<string>()
@@ -257,6 +263,8 @@ export class SessionConnection {
   private idleTimer: NodeJS.Timeout | null = null
   /** Prompts, config changes and replays in flight; idle teardown waits for none. */
   private busy = 0
+  /** Prompts from their request to their answer, a wait for a wake or a turn included. */
+  private prompts = 0
   /** From an idle teardown until a wake attaches a new subprocess. */
   private dormant = false
   /** The idle teardown's stop. A wake awaits it, since two Pi processes on one
@@ -312,7 +320,10 @@ export class SessionConnection {
     this.mcpServers = init.mcpServers
     this.relaunch = init.relaunch
     this.onSelfStartedTurn = init.onSelfStartedTurn
-    this.subagentHost = init.subagentHost
+    const subagentHost = init.subagentHost
+    this.subagentHost = subagentHost
+    this.referableSubagents =
+      init.clientSupportsSubagents && subagentHost !== undefined ? (sessionId) => subagentHost.isAnnounced(this, sessionId) : undefined
     this.adapterTitled = init.adapterTitled === true
   }
 
@@ -365,6 +376,12 @@ export class SessionConnection {
   /** The current model, undefined until Pi resolves one. */
   get currentModel(): { readonly provider: string; readonly id: string } | undefined {
     return this.requireConfig().currentModel
+  }
+
+  /** A prompt, a built-in command or a self-started turn is live: Pi would queue
+   * a message an extension sends now behind it. */
+  get turnInFlight(): boolean {
+    return this.activeTurn !== null || this.prompts > 0
   }
 
   /** A tool call the active turn announced and has not ended. */
@@ -667,10 +684,16 @@ export class SessionConnection {
     signal: AbortSignal,
     onUserMessage?: UserMessageHook,
   ): Promise<PromptOutcome> {
-    return await this.whileBusy(async () => {
-      if (this.dormant && (signal.aborted || !(await this.awaitWaiter(signal, this.ensureAwake())))) return CANCELLED_OUTCOME
-      return await this.runLivePrompt(prompt, signal, onUserMessage)
-    })
+    this.prompts++
+    try {
+      return await this.whileBusy(async () => {
+        if (this.dormant && (signal.aborted || !(await this.awaitWaiter(signal, this.ensureAwake())))) return CANCELLED_OUTCOME
+        return await this.runLivePrompt(prompt, signal, onUserMessage)
+      })
+    } finally {
+      this.prompts--
+      this.subagentHost?.turnEnded(this)
+    }
   }
 
   /** Runs one turn: register the turn BEFORE sending the prompt, because the ack
@@ -708,7 +731,7 @@ export class SessionConnection {
       cwd: this.cwd,
       requestAbort: () => this.requestAbort(),
       mintMessageId: this.chunkMessageIds ? uuidv7 : undefined,
-      sessionReferences: this.exposesSubagents,
+      sessionReferences: this.referableSubagents,
       onUpdate: (update) => this.track(update),
       onUserMessage: (message) => {
         this.lastReportedUserMessage = message
@@ -808,7 +831,7 @@ export class SessionConnection {
       cwd: this.cwd,
       requestAbort: () => this.requestAbort(),
       mintMessageId: this.chunkMessageIds ? uuidv7 : undefined,
-      sessionReferences: this.exposesSubagents,
+      sessionReferences: this.referableSubagents,
       onUpdate: (update) => this.track(update),
       onUserMessage: (message) => {
         this.lastReportedUserMessage = message
@@ -825,6 +848,7 @@ export class SessionConnection {
       } finally {
         if (this.activeTurn === turn) this.activeTurn = null
         if (this.selfStartedTurn?.turn === turn) this.selfStartedTurn = null
+        this.subagentHost?.turnEnded(this)
       }
     })
     outcome.catch((error: unknown) => this.reportSelfStartedTurnFailure(error))
@@ -1325,6 +1349,8 @@ export class SessionConnection {
       })
       this.waking.catch((error: unknown) => {
         console.error(idleTeardownLogLine(this.sessionId, `wake failed: ${asMessage(error)}`))
+        // The failed Pi may have opened dialogs before it went.
+        this.subagentHost?.piStopped(this, false)
       })
     }
     return this.waking

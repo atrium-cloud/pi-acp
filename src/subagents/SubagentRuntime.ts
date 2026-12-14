@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 
@@ -48,7 +49,10 @@ import {
   type StartAnswer,
   type StartParams,
   type WaitParams,
+  decodeMessageArgs,
+  decodeStartArgs,
   decodeSubagentTitle,
+  decodeWaitArgs,
 } from './extension.js'
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -95,6 +99,17 @@ export interface SubagentFinish {
   readonly model: string | null
   /** Null when the turn's usage is unknown, as for a failed turn. */
   readonly usage: PiUsage | null
+}
+
+/** A finish as the `events` channel answers it: false `triggerTurn` adds the
+ * result to the agent's context without starting a turn. */
+export type ChannelEvent = SubagentFinish & { readonly triggerTurn: boolean }
+
+/** A finish no wait or channel has taken yet. */
+interface Undelivered {
+  readonly finish: SubagentFinish
+  /** False once the user stopped the work it reports. */
+  triggerTurn: boolean
 }
 
 /** A subagent as `list_subagents` reports it. A stored one this adapter has not
@@ -166,7 +181,7 @@ interface MainSession {
   /** The open `events` dialog of the session's current Pi. */
   channel: Channel | undefined
   /** Finished turns waiting for a wait or a channel, oldest first. */
-  readonly undelivered: SubagentFinish[]
+  readonly undelivered: Undelivered[]
   /** An event was answered and the extension has not reopened the channel since,
    * which is when its answer is known to have reached Pi. */
   awaitingReopen: boolean
@@ -174,8 +189,12 @@ interface MainSession {
   wait: Wait | undefined
   readonly subagents: Set<Subagent>
   readonly starts: Set<Start>
-  /** Every tool call a sentinel named, so one call runs once. */
+  /** Every tool call a sentinel named while its turn lives, so one call runs once. */
   readonly toolCalls: Set<string>
+  /** Each subagent id the client was sent a `subagent_update` for, live or replayed. */
+  readonly announced: Set<string>
+  /** Subagents whose Pi exited, on their way into `stored`. */
+  readonly retired: Map<string, StoredSubagent>
   /** Releases the busy hold the session keeps while it has subagent work. */
   release: (() => void) | undefined
   ended: boolean
@@ -195,12 +214,16 @@ interface MainSession {
   readonly relaunching: Map<string, Promise<MessageAnswer>>
 }
 
-/** A subagent session file in a main session's directory, idle, its last outcome unknown. */
+/** An idle subagent with no Pi: a session file in a main session's directory, or
+ * a subagent whose Pi exited. */
 interface StoredSubagent {
   readonly id: string
   /** Pi's name for the session, undefined when it has none. */
   readonly name: string | undefined
-  readonly path: string
+  /** Undefined for an exited subagent whose Pi never wrote its file. */
+  readonly path: string | undefined
+  /** How its last turn ended; null when this adapter did not see it end. */
+  readonly outcome: SubagentFinish['outcome'] | null
 }
 
 interface Subagent {
@@ -216,6 +239,8 @@ interface Subagent {
   /** Permission requests the client has not answered. */
   pendingPermissions: number
   running: boolean
+  /** A `session/cancel` of its main session stopped its current turn. */
+  stoppedByCancel: boolean
   /** How its last turn ended; undefined until one has. */
   lastOutcome: SubagentFinish['outcome'] | undefined
   /** The idle state its last turn ended in, as the client was told. */
@@ -316,23 +341,29 @@ export class SubagentRuntime implements SubagentHost {
     switch (sentinel.operation) {
       case SUBAGENT_OPERATION_EVENTS:
         return this.openChannel(main, request.id)
-      case SUBAGENT_OPERATION_START:
-        if (!this.accepts(main, sentinel.toolCallId, SUBAGENT_TOOL_START)) return cancelled(request.id)
+      case SUBAGENT_OPERATION_START: {
+        const params = this.accepted(main, sentinel.toolCallId, SUBAGENT_TOOL_START, decodeStartArgs)
+        if (params === undefined) return cancelled(request.id)
         try {
-          return await this.start(main, request.id, sentinel.toolCallId, sentinel.params)
+          return await this.start(main, request.id, sentinel.toolCallId, params)
         } catch (error) {
           console.error(subagentLogLine(connection.id, `starting a subagent failed: ${asMessage(error)}`))
           return answered(request.id, refusal(SUBAGENT_TOOL_START, `starting the subagent failed: ${asMessage(error)}`))
         }
-      case SUBAGENT_OPERATION_MESSAGE:
-        if (!this.accepts(main, sentinel.toolCallId, SUBAGENT_TOOL_MESSAGE)) return cancelled(request.id)
-        return answered(request.id, await this.message(main, sentinel.toolCallId, sentinel.params))
+      }
+      case SUBAGENT_OPERATION_MESSAGE: {
+        const params = this.accepted(main, sentinel.toolCallId, SUBAGENT_TOOL_MESSAGE, decodeMessageArgs)
+        if (params === undefined) return cancelled(request.id)
+        return answered(request.id, await this.message(main, sentinel.toolCallId, params))
+      }
       case SUBAGENT_OPERATION_LIST:
-        if (!this.accepts(main, sentinel.toolCallId, SUBAGENT_TOOL_LIST)) return cancelled(request.id)
+        if (this.accepted(main, sentinel.toolCallId, SUBAGENT_TOOL_LIST, takesAnyArgs) === undefined) return cancelled(request.id)
         return answered(request.id, list(main, await this.storedSubagents(main)))
-      case SUBAGENT_OPERATION_WAIT:
-        if (!this.accepts(main, sentinel.toolCallId, SUBAGENT_TOOL_WAIT)) return cancelled(request.id)
-        return await this.wait(main, request.id, sentinel.toolCallId, sentinel.params)
+      case SUBAGENT_OPERATION_WAIT: {
+        const params = this.accepted(main, sentinel.toolCallId, SUBAGENT_TOOL_WAIT, decodeWaitArgs)
+        if (params === undefined) return cancelled(request.id)
+        return await this.wait(main, request.id, sentinel.toolCallId, params)
+      }
     }
   }
 
@@ -368,17 +399,36 @@ export class SubagentRuntime implements SubagentHost {
     if (main === undefined || main.unreported === 0) return
     main.unreported--
     if (main.unreported === 0) clearTimeout(main.unreportedTimer)
+    this.deliver(main)
     this.updateHold(main)
   }
 
-  /** `session/cancel` on a main session: every running or starting subagent stops. */
+  turnEnded(connection: SessionConnection): void {
+    const main = this.mains.get(connection)
+    if (main === undefined || connection.turnInFlight) return
+    // With no turn live, no tool call a sentinel names can be live either.
+    main.toolCalls.clear()
+    this.deliver(main)
+    this.updateHold(main)
+  }
+
+  isAnnounced(connection: SessionConnection, sessionId: string): boolean {
+    return this.mains.get(connection)?.announced.has(sessionId) === true
+  }
+
+  /** `session/cancel` on a main session: every running or starting subagent stops.
+   * The user stopped that work, so its results and those still undelivered join
+   * the agent's context without starting a turn. */
   cancel(connection: SessionConnection): void {
     const main = this.mains.get(connection)
     if (main === undefined) return
     takeWait(main)?.cancel()
+    for (const pending of main.undelivered) pending.triggerTurn = false
     for (const start of main.starts) start.cancelled = true
     for (const subagent of main.subagents) {
-      if (subagent.running) stopTurn(subagent)
+      if (!subagent.running) continue
+      subagent.stoppedByCancel = true
+      stopTurn(subagent)
     }
   }
 
@@ -438,6 +488,8 @@ export class SubagentRuntime implements SubagentHost {
       const source = live === undefined ? stored.get(subagentId) : { name: live.shownTitle, path: live.connection.sessionFilePath }
       if (source !== undefined) owned.set(subagentId, { title: source.name, messages: await storedHistory(subagentId, source.path) })
     }
+    // The replay announces each one it owns.
+    for (const subagentId of owned.keys()) main.announced.add(subagentId)
     return { sessionId: connection.id, owned, mintMessageId: uuidv7, chunkMessageIds: connection.chunkMessageIds }
   }
 
@@ -471,14 +523,22 @@ export class SubagentRuntime implements SubagentHost {
     await rm(this.subagentDir(sessionId, this.options.launchEnvironment()), { recursive: true, force: true })
   }
 
-  /** Read once per main session, off `start_subagent`'s path. A failed read logs
-   * and leaves the session with no stored subagents. */
-  private storedSubagents(main: MainSession): Promise<Map<string, StoredSubagent>> {
+  /** Read from the directory once per main session, off `start_subagent`'s path,
+   * and joined by each subagent whose Pi has exited since. A failed read logs and
+   * leaves the session with no stored subagents from its directory. */
+  private async storedSubagents(main: MainSession): Promise<Map<string, StoredSubagent>> {
     main.stored ??= this.readStored(main).catch((error: unknown) => {
       console.error(subagentLogLine(main.connection.id, `reading the stored subagent sessions failed: ${asMessage(error)}`))
       return new Map<string, StoredSubagent>()
     })
-    return main.stored
+    const stored = await main.stored
+    // A Pi can exit while its subagent is idle, which no finish reports.
+    for (const subagent of [...main.subagents]) {
+      if (!subagent.running && subagent.connection.dead !== null) this.retire(subagent)
+    }
+    for (const [subagentId, retired] of main.retired) stored.set(subagentId, retired)
+    main.retired.clear()
+    return stored
   }
 
   private async readStored(main: MainSession): Promise<Map<string, StoredSubagent>> {
@@ -488,7 +548,7 @@ export class SubagentRuntime implements SubagentHost {
     const stored = new Map<string, StoredSubagent>()
     // Listed by last activity, newest first; kept least recent first.
     for (const info of sessions.reverse()) {
-      if (!live.has(info.id)) stored.set(info.id, { id: info.id, name: info.name, path: info.path })
+      if (!live.has(info.id)) stored.set(info.id, { id: info.id, name: info.name, path: info.path, outcome: null })
     }
     return stored
   }
@@ -514,6 +574,8 @@ export class SubagentRuntime implements SubagentHost {
         subagents: new Set(),
         starts: new Set(),
         toolCalls: new Set(),
+        announced: new Set(),
+        retired: new Map(),
         release: undefined,
         ended: false,
         exposed: connection.exposesSubagents,
@@ -528,23 +590,34 @@ export class SubagentRuntime implements SubagentHost {
     return main
   }
 
-  /** The gate's check: Pi announces every call of a message before any `execute`,
-   * and the announced name is Pi's, never the sentinel's claim. */
-  private accepts(main: MainSession, toolCallId: string, toolName: string): boolean {
-    if (main.connection.announcedToolCall(toolCallId)?.toolName !== toolName || main.toolCalls.has(toolCallId)) {
+  /** The gate's check, and the call's parameters: Pi announces every call of a
+   * message before any `execute`, and the announced name and arguments are Pi's,
+   * never the sentinel's claim. */
+  private accepted<Params>(main: MainSession, toolCallId: string, toolName: string, decode: (args: unknown) => Params | null): Params | undefined {
+    const announced = main.connection.announcedToolCall(toolCallId)
+    if (announced?.toolName !== toolName || main.toolCalls.has(toolCallId)) {
       console.error(subagentLogLine(main.connection.id, `cancelling a sentinel for tool call ${toolCallId}, which is no live ${toolName} call`))
-      return false
+      return undefined
+    }
+    const params = decode(announced.args)
+    if (params === null) {
+      console.error(subagentLogLine(main.connection.id, `cancelling a sentinel for tool call ${toolCallId}, whose announced arguments ${toolName} does not take`))
+      return undefined
     }
     main.toolCalls.add(toolCallId)
-    return true
+    return params
   }
 
   // ── Delivery ────────────────────────────────────────────────────────────────
 
   /** Pi's `session_start` opens it, so it can arrive before the session is
-   * registered. A newer one supersedes the last: a wake's Pi, or a repeated start. */
+   * registered. Pi opens one per launch and the extension reopens it only after
+   * an answer, so a second while one is open is another extension's. */
   private openChannel(main: MainSession, requestId: string): Promise<RpcExtensionUIResponse> {
-    main.channel?.cancel()
+    if (main.channel !== undefined) {
+      console.error(subagentLogLine(main.connection.id, 'cancelling a second events dialog while one is open'))
+      return Promise.resolve(cancelled(requestId))
+    }
     main.awaitingReopen = false
     if (main.unreported > 0) this.armUnreportedTimer(main)
     return new Promise<RpcExtensionUIResponse>((resolve) => {
@@ -557,21 +630,24 @@ export class SubagentRuntime implements SubagentHost {
     })
   }
 
-  /** Hands the oldest finish to exactly one place: the live wait, else the open
-   * channel, which the extension reopens after each answer. */
+  /** Hands the oldest finish to the live wait, else to the open channel, but only with no turn
+   * in flight and the last result reported: Pi queues a message sent during a run behind it,
+   * where an abort strands it and `clear_queue` drops it. */
   private deliver(main: MainSession): void {
     const wait = this.liveWait(main)
-    const channel = main.channel
+    const channel = main.unreported === 0 && !main.connection.turnInFlight ? main.channel : undefined
     if (wait === undefined && channel === undefined) return
-    const event = main.undelivered.shift()
-    if (event === undefined) return
+    const next = main.undelivered.shift()
+    if (next === undefined) return
     if (wait !== undefined) {
       takeWait(main)
-      wait.answer({ finish: event })
+      wait.answer({ finish: next.finish })
     } else if (channel !== undefined) {
       main.channel = undefined
       main.awaitingReopen = true
       main.unreported++
+      this.armUnreportedTimer(main)
+      const event: ChannelEvent = { ...next.finish, triggerTurn: next.triggerTurn }
       channel.answer(JSON.stringify(event))
     }
   }
@@ -603,13 +679,16 @@ export class SubagentRuntime implements SubagentHost {
   }
 
   /** Pi drops a result whose run fails to start, or whose `sendMessage` throws,
-   * with no event the adapter sees. */
+   * with no event the adapter sees; an extension that took one may also never
+   * reopen the channel. */
   private armUnreportedTimer(main: MainSession): void {
     clearTimeout(main.unreportedTimer)
     main.unreportedTimer = setTimeout(() => {
       main.unreportedTimer = undefined
       console.error(subagentLogLine(main.connection.id, `Pi reported no result message for ${main.unreported} delivered finishes; taking them as dropped`))
       main.unreported = 0
+      main.awaitingReopen = false
+      this.deliver(main)
       this.updateHold(main)
     }, SUBAGENT_RESULT_REPORT_TIMEOUT_MS)
     main.unreportedTimer.unref()
@@ -729,6 +808,7 @@ export class SubagentRuntime implements SubagentHost {
       announced: false,
       pendingPermissions: 0,
       running: false,
+      stoppedByCancel: false,
       lastOutcome: undefined,
       lastIdleState: undefined,
       lastSteer: Promise.resolve(),
@@ -759,9 +839,13 @@ export class SubagentRuntime implements SubagentHost {
         const known = listOf([...subagents.map((candidate) => candidate.id), ...stored.keys()])
         return refusal(SUBAGENT_TOOL_MESSAGE, `no subagent "${params.subagentId}" in this session; known subagents: ${known}`)
       }
+      const path = storedSubagent.path
+      if (path === undefined) {
+        return refusal(SUBAGENT_TOOL_MESSAGE, `subagent "${params.subagentId}" ended before it stored anything, so it cannot take a message`)
+      }
       const working = limitReached(main, this.options.launchEnvironment())
       if (working !== undefined) return refusal(SUBAGENT_TOOL_MESSAGE, limitReason(working, 'message this one'))
-      const relaunch = this.relaunch(main, stored, storedSubagent, toolCallId, params.message)
+      const relaunch = this.relaunch(main, stored, { ...storedSubagent, path }, toolCallId, params.message)
       main.relaunching.set(params.subagentId, relaunch)
       try {
         return await relaunch
@@ -795,7 +879,7 @@ export class SubagentRuntime implements SubagentHost {
   private async relaunch(
     main: MainSession,
     stored: Map<string, StoredSubagent>,
-    storedSubagent: StoredSubagent,
+    storedSubagent: StoredSubagent & { readonly path: string },
     toolCallId: string,
     message: string,
   ): Promise<MessageAnswer> {
@@ -903,11 +987,16 @@ export class SubagentRuntime implements SubagentHost {
    * if an idle teardown stopped it; the title names the subagent's Pi session,
    * as a prompt's first line names a nameless one. */
   private run(subagent: Subagent, prompt: string): void {
+    const main = subagent.main
     subagent.running = true
+    subagent.stoppedByCancel = false
     subagent.recorder.reset()
-    this.updateHold(subagent.main)
+    this.updateHold(main)
     // The first report announces the subagent; it precedes every frame bearing its id.
-    this.report(subagent, { ...(subagent.announced ? {} : { title: subagent.title }), state: { state: 'running' }, capabilities: { cancel: {} } })
+    // A relaunch of one the client was shown keeps its id, so it is only patched.
+    const shown = main.announced.has(subagent.id)
+    this.report(subagent, { ...(shown ? {} : { title: subagent.title }), state: { state: 'running' }, capabilities: { cancel: {} } })
+    main.announced.add(subagent.id)
     subagent.announced = true
     this.reportTask(subagent, prompt)
     subagent.connection
@@ -940,8 +1029,9 @@ export class SubagentRuntime implements SubagentHost {
           content: [{ type: 'text', text: event.text }],
         }, subagent)
       }
-      main.undelivered.push(event)
+      main.undelivered.push({ finish: event, triggerTurn: !subagent.stoppedByCancel })
       this.deliver(main)
+      if (subagent.connection.dead !== null) this.retire(subagent)
     }
     this.updateHold(main)
   }
@@ -1068,6 +1158,20 @@ export class SubagentRuntime implements SubagentHost {
     void this.closeConnection(subagent.connection)
   }
 
+  /** A subagent whose Pi exited becomes a stored one with its last outcome, which
+   * the next message relaunches from its file. */
+  private retire(subagent: Subagent): void {
+    this.close(subagent)
+    const path = subagent.connection.sessionFilePath
+    subagent.main.retired.set(subagent.id, {
+      id: subagent.id,
+      name: subagent.title,
+      // Pi files a session only once its tree holds a message.
+      path: path !== undefined && existsSync(path) ? path : undefined,
+      outcome: subagent.lastOutcome ?? null,
+    })
+  }
+
   /** Never rejects; tracked so `stopAll` waits for it. */
   private closeConnection(connection: SessionConnection): Promise<void> {
     const closed = connection.close().catch((error: unknown) => {
@@ -1159,7 +1263,12 @@ function list(main: MainSession, stored: ReadonlyMap<string, StoredSubagent>): L
     if (subagent.running || subagent.lastOutcome === undefined) return { ...base, state: 'running' }
     return { ...base, state: 'idle', outcome: subagent.lastOutcome }
   })
-  const unrun = [...stored.values()].map((subagent): SubagentListing => ({ subagentId: subagent.id, title: subagent.name ?? subagent.id, state: 'idle', outcome: null }))
+  const unrun = [...stored.values()].map((subagent): SubagentListing => ({
+    subagentId: subagent.id,
+    title: subagent.name ?? subagent.id,
+    state: 'idle',
+    outcome: subagent.outcome,
+  }))
   const subagents = [...live, ...unrun]
   const lines = subagents.map((listing) => {
     const state =
@@ -1262,6 +1371,11 @@ function refusal(toolName: string, reason: string): Refusal {
 
 function answered(requestId: string, answer: ToolAnswer): RpcExtensionUIResponse {
   return { type: 'extension_ui_response', id: requestId, value: JSON.stringify(answer) }
+}
+
+/** `list_subagents` declares no parameters and runs with whatever the model sent. */
+function takesAnyArgs(): Record<string, never> {
+  return {}
 }
 
 function cancelled(requestId: string): RpcExtensionUIResponse {

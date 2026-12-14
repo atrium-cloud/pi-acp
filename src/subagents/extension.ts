@@ -80,7 +80,7 @@ const UNANSWERED_TEXT = 'The adapter did not answer this call.'
 
 // ── Sentinel ──────────────────────────────────────────────────────────────────
 
-/** What `start_subagent` passes through, as Pi validated it against the schema. */
+/** What a `start_subagent` call asks for, read off the arguments Pi announced. */
 export interface StartParams {
   readonly task: string
   readonly title: string
@@ -98,43 +98,29 @@ export interface WaitParams {
   readonly interval: number | undefined
 }
 
+/** A sentinel names its tool call only: the adapter reads the call's arguments
+ * from Pi's announce of it, never from a dialog another extension could open. */
 export type SubagentSentinel =
   | { readonly operation: typeof SUBAGENT_OPERATION_EVENTS }
-  | { readonly operation: typeof SUBAGENT_OPERATION_START; readonly toolCallId: string; readonly params: StartParams }
-  | { readonly operation: typeof SUBAGENT_OPERATION_MESSAGE; readonly toolCallId: string; readonly params: MessageParams }
-  | { readonly operation: typeof SUBAGENT_OPERATION_LIST; readonly toolCallId: string }
-  | { readonly operation: typeof SUBAGENT_OPERATION_WAIT; readonly toolCallId: string; readonly params: WaitParams }
+  | {
+      readonly operation:
+        | typeof SUBAGENT_OPERATION_START
+        | typeof SUBAGENT_OPERATION_MESSAGE
+        | typeof SUBAGENT_OPERATION_LIST
+        | typeof SUBAGENT_OPERATION_WAIT
+      readonly toolCallId: string
+    }
 
 /** The adapter's answer to a start: the subagent it started, or why it refused. */
 export type StartAnswer = { readonly subagentId: string; readonly title: string } | { readonly error: string }
 
 export function encodeSubagentTitle(sentinel: SubagentSentinel): string {
-  return `${SUBAGENT_SENTINEL_PREFIX}${JSON.stringify(wirePayload(sentinel))}`
-}
-
-/** The payload as the extension sends it: each tool's params as Pi gave them. */
-function wirePayload(sentinel: SubagentSentinel): Record<string, unknown> {
-  switch (sentinel.operation) {
-    case SUBAGENT_OPERATION_EVENTS:
-    case SUBAGENT_OPERATION_LIST:
-      return { ...sentinel }
-    case SUBAGENT_OPERATION_START: {
-      const { model, thinkingLevel, ...required } = sentinel.params
-      const params = { ...required, ...(model === undefined ? {} : { model }), ...(thinkingLevel === undefined ? {} : { thinking_level: thinkingLevel }) }
-      return { operation: sentinel.operation, toolCallId: sentinel.toolCallId, params }
-    }
-    case SUBAGENT_OPERATION_MESSAGE:
-      return { operation: sentinel.operation, toolCallId: sentinel.toolCallId, params: { subagent_id: sentinel.params.subagentId, message: sentinel.params.message } }
-    case SUBAGENT_OPERATION_WAIT: {
-      const { interval } = sentinel.params
-      return { operation: sentinel.operation, toolCallId: sentinel.toolCallId, params: interval === undefined ? {} : { interval } }
-    }
-  }
+  return `${SUBAGENT_SENTINEL_PREFIX}${JSON.stringify(sentinel)}`
 }
 
 /** Null for anything but a well-formed sentinel; any extension in the same Pi can
- * open one, so the caller still checks that the tool call is live. A null optional
- * parameter counts as unset, as Pi's own argument coercion reads it. */
+ * open one, so the caller still checks that the tool call is live. Fields beyond
+ * the operation and the tool call id are ignored. */
 export function decodeSubagentTitle(title: string): SubagentSentinel | null {
   if (!title.startsWith(SUBAGENT_SENTINEL_PREFIX)) return null
   let parsed: unknown
@@ -148,30 +134,41 @@ export function decodeSubagentTitle(title: string): SubagentSentinel | null {
   if (operation === SUBAGENT_OPERATION_EVENTS) return { operation }
   const toolCallId = parsed['toolCallId']
   if (typeof toolCallId !== 'string') return null
-  if (operation === SUBAGENT_OPERATION_LIST) return { operation, toolCallId }
-  const params = parsed['params']
-  if (!isRecord(params)) return null
-  if (operation === SUBAGENT_OPERATION_START) {
-    const { task, title: subagentTitle, model, thinking_level: thinkingLevel } = params
-    if (typeof task !== 'string' || typeof subagentTitle !== 'string') return null
-    if (!isOptionalString(model) || !isOptionalString(thinkingLevel)) return null
-    return {
-      operation,
-      toolCallId,
-      params: { task, title: subagentTitle, model: model ?? undefined, thinkingLevel: thinkingLevel ?? undefined },
-    }
+  switch (operation) {
+    case SUBAGENT_OPERATION_START:
+    case SUBAGENT_OPERATION_MESSAGE:
+    case SUBAGENT_OPERATION_LIST:
+    case SUBAGENT_OPERATION_WAIT:
+      return { operation, toolCallId }
+    default:
+      return null
   }
-  if (operation === SUBAGENT_OPERATION_MESSAGE) {
-    const { subagent_id: subagentId, message } = params
-    if (typeof subagentId !== 'string' || typeof message !== 'string') return null
-    return { operation, toolCallId, params: { subagentId, message } }
-  }
-  if (operation === SUBAGENT_OPERATION_WAIT) {
-    const interval = params['interval']
-    if (interval !== undefined && interval !== null && !(typeof interval === 'number' && Number.isFinite(interval))) return null
-    return { operation, toolCallId, params: { interval: interval ?? undefined } }
-  }
-  return null
+}
+
+// Announced arguments are what the model sent, ahead of Pi's validation: a null
+// optional counts as unset, as Pi's own argument coercion reads it, and an extra
+// field is ignored. Each returns null for arguments Pi would not have run.
+
+export function decodeStartArgs(args: unknown): StartParams | null {
+  if (!isRecord(args)) return null
+  const { task, title, model, thinking_level: thinkingLevel } = args
+  if (typeof task !== 'string' || typeof title !== 'string') return null
+  if (!isOptionalString(model) || !isOptionalString(thinkingLevel)) return null
+  return { task, title, model: model ?? undefined, thinkingLevel: thinkingLevel ?? undefined }
+}
+
+export function decodeMessageArgs(args: unknown): MessageParams | null {
+  if (!isRecord(args)) return null
+  const { subagent_id: subagentId, message } = args
+  if (typeof subagentId !== 'string' || typeof message !== 'string') return null
+  return { subagentId, message }
+}
+
+export function decodeWaitArgs(args: unknown): WaitParams | null {
+  if (!isRecord(args)) return null
+  const interval = args['interval']
+  if (interval !== undefined && interval !== null && !(typeof interval === 'number' && Number.isFinite(interval))) return null
+  return { interval: interval ?? undefined }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -217,9 +214,9 @@ const WAIT_TOOL = {
   parameters: WAIT_TOOL_PARAMETERS,
 }
 
-// Plain untyped JS like the gate. A finish comes as a `wait_subagent` result or
-// an `events` answer, and `takeFinish` serves both. A failed channel delivery is
-// notified and the loop goes on: a throw there would be an unhandled rejection in Pi.
+// Plain untyped JS like the gate. `takeFinish` serves a `wait_subagent` result and an `events` answer,
+// whose `triggerTurn` says whether its result starts a turn. A failed channel delivery is notified
+// and the loop goes on: a throw there would be an unhandled rejection in Pi.
 export const SUBAGENT_EXTENSION_SOURCE = [
   `const PREFIX = ${JSON.stringify(SUBAGENT_SENTINEL_PREFIX)}`,
   `const START = ${JSON.stringify(SUBAGENT_OPERATION_START)}`,
@@ -258,16 +255,16 @@ export const SUBAGENT_EXTENSION_SOURCE = [
   '  }',
   '  pi.registerTool({',
   '    ...START_TOOL,',
-  '    async execute(toolCallId, params, signal, _onUpdate, ctx) {',
-  '      const { failed, reply } = await ask(ctx, signal, { operation: START, toolCallId, params })',
+  '    async execute(toolCallId, _params, signal, _onUpdate, ctx) {',
+  '      const { failed, reply } = await ask(ctx, signal, { operation: START, toolCallId })',
   '      if (failed) return failed',
   '      return replied(`Started subagent "${reply.title}" (id ${reply.subagentId}). Its result arrives as a message when it finishes.`, reply)',
   '    },',
   '  })',
   '  pi.registerTool({',
   '    ...MESSAGE_TOOL,',
-  '    async execute(toolCallId, params, signal, _onUpdate, ctx) {',
-  '      const { failed, reply } = await ask(ctx, signal, { operation: MESSAGE, toolCallId, params })',
+  '    async execute(toolCallId, _params, signal, _onUpdate, ctx) {',
+  '      const { failed, reply } = await ask(ctx, signal, { operation: MESSAGE, toolCallId })',
   '      return failed ?? replied(reply.text, reply.details)',
   '    },',
   '  })',
@@ -280,8 +277,8 @@ export const SUBAGENT_EXTENSION_SOURCE = [
   '  })',
   '  pi.registerTool({',
   '    ...WAIT_TOOL,',
-  '    async execute(toolCallId, params, signal, _onUpdate, ctx) {',
-  '      const { failed, reply } = await ask(ctx, signal, { operation: WAIT, toolCallId, params })',
+  '    async execute(toolCallId, _params, signal, _onUpdate, ctx) {',
+  '      const { failed, reply } = await ask(ctx, signal, { operation: WAIT, toolCallId })',
   '      if (failed) return failed',
   '      return reply.finish === undefined ? replied(reply.text, reply.details) : replied(takeFinish(reply.finish), reply.finish)',
   '    },',
@@ -291,10 +288,10 @@ export const SUBAGENT_EXTENSION_SOURCE = [
   '      const answer = await ctx.ui.input(sentinel({ operation: EVENTS }))',
   '      if (answer === undefined) return',
   '      try {',
-  '        const event = JSON.parse(answer)',
+  '        const { triggerTurn, ...event } = JSON.parse(answer)',
   '        pi.sendMessage(',
   '          { customType: RESULT_MESSAGE_TYPE, content: takeFinish(event), display: true, details: event },',
-  '          { triggerTurn: true, deliverAs: "followUp" },',
+  '          { triggerTurn, deliverAs: "followUp" },',
   '        )',
   '      } catch (error) {',
   '        ctx.ui.notify(`subagent events: delivering a finished subagent failed: ${describe(error)}`, "error")',

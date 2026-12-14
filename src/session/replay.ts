@@ -91,7 +91,7 @@ export function replayFrames(
         announced.add(subagentId)
         frames.push(...subagentFrames(subagentId, owned, end, cwd, subagents))
       }
-      frames.push({ sessionId: mainId, update: withReferencesTo(announced, toolCallEnded({ ...end, sessionReferences: true })) })
+      frames.push({ sessionId: mainId, update: toolCallEnded({ ...end, sessionReferences: (sessionId) => announced.has(sessionId) }) })
     },
     customMessage: (message) => {
       if (message.customType !== SUBAGENT_RESULT_MESSAGE_TYPE) return
@@ -240,13 +240,6 @@ function subagentFrames(subagentId: string, owned: OwnedSubagent, start: ToolEnd
     },
   })
   return frames
-}
-
-/** A tool call's ending update with only the session references in `known`. */
-function withReferencesTo(known: ReadonlySet<string>, update: SessionUpdate): SessionUpdate {
-  if (update.sessionUpdate !== 'tool_call_update' || !Array.isArray(update.content)) return update
-  const content = update.content.filter((item) => item.type !== 'session' || known.has(item.sessionId))
-  return content.length === update.content.length ? update : { ...update, content }
 }
 
 function agentChunk(
