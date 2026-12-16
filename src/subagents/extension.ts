@@ -1,5 +1,8 @@
 import {
+  ENV_PLAN_TOOL,
   ENV_SUBAGENT_MODEL_REQUIRED,
+  PLAN_TOOL,
+  PLAN_TOOL_ON,
   SUBAGENT_EXTENSION_FILENAME,
   SUBAGENT_MODEL_REQUIRED_ON,
   SUBAGENT_OPERATION_EVENTS,
@@ -59,6 +62,12 @@ const START_TOOL_PARAMETERS_MODEL_REQUIRED = {
   },
   required: ['task', 'title', 'model', 'thinking_level'],
 }
+const START_TOOL_STEPS_PROPERTY = {
+  type: 'array',
+  items: { type: 'string', minLength: 1 },
+  description: `The task's steps in order, when known; they open the subagent's plan, which it keeps current with ${PLAN_TOOL}`,
+}
+const START_TOOL_STEPS_GUIDELINE = "When a task's steps are known, pass them as steps: they open the subagent's plan."
 const MESSAGE_TOOL_LABEL = 'Message subagent'
 const MESSAGE_TOOL_DESCRIPTION =
   'Send a message to a subagent by id. The subagent keeps its context: an idle one takes the message as its next prompt and its reply arrives as a message, and a running one receives it during its current turn.'
@@ -109,6 +118,8 @@ export interface StartParams {
   readonly title: string
   readonly model: string | undefined
   readonly thinkingLevel: string | undefined
+  /** Empty when the call names none. */
+  readonly steps: readonly string[]
 }
 
 export interface MessageParams {
@@ -134,8 +145,11 @@ export type SubagentSentinel =
       readonly toolCallId: string
     }
 
-/** The adapter's answer to a start: the subagent it started, or why it refused. */
-export type StartAnswer = { readonly subagentId: string; readonly title: string } | { readonly error: string }
+/** The adapter's answer to a start: the subagent it started, with the steps it opened
+ * on when they seeded its plan, or why it refused. The tool's result details carry it. */
+export type StartAnswer =
+  | { readonly subagentId: string; readonly title: string; readonly steps?: readonly string[] }
+  | { readonly error: string }
 
 export function encodeSubagentTitle(sentinel: SubagentSentinel): string {
   return `${SUBAGENT_SENTINEL_PREFIX}${JSON.stringify(sentinel)}`
@@ -174,10 +188,18 @@ export function decodeSubagentTitle(title: string): SubagentSentinel | null {
 
 export function decodeStartArgs(args: unknown): StartParams | null {
   if (!isRecord(args)) return null
-  const { task, title, model, thinking_level: thinkingLevel } = args
+  const { task, title, model, thinking_level: thinkingLevel, steps } = args
   if (typeof task !== 'string' || typeof title !== 'string') return null
   if (!isOptionalString(model) || !isOptionalString(thinkingLevel)) return null
-  return { task, title, model: model ?? undefined, thinkingLevel: thinkingLevel ?? undefined }
+  // Pi validates `steps` while the plan tool offers them; otherwise they are an extra field.
+  return { task, title, model: model ?? undefined, thinkingLevel: thinkingLevel ?? undefined, steps: isStringList(steps) ? steps : [] }
+}
+
+/** The steps a start's result details record as seeding its subagent's plan; none when absent. */
+export function decodeSeededSteps(result: unknown): readonly string[] {
+  const details = isRecord(result) ? result['details'] : undefined
+  const steps = isRecord(details) ? details['steps'] : undefined
+  return isStringList(steps) ? steps : []
 }
 
 export function decodeMessageArgs(args: unknown): MessageParams | null {
@@ -202,6 +224,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isOptionalString(value: unknown): value is string | null | undefined {
   return value === undefined || value === null || typeof value === 'string'
+}
+
+function isStringList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string')
 }
 
 // ── Extension source ──────────────────────────────────────────────────────────
@@ -247,7 +273,7 @@ const WAIT_TOOL = {
 // Plain untyped JS like the gate. `takeFinish` serves a `wait_subagent` result and an `events` answer,
 // whose `triggerTurn` says whether its result starts a turn. A failed channel delivery is notified
 // and the loop goes on: a throw there would be an unhandled rejection in Pi. The start tool's
-// variant follows the env each Pi launch inherits, so a relaunch on a new launch env takes the new one.
+// variant and its `steps` follow the env each Pi launch inherits, so a relaunch on a new launch env takes the new one.
 export const SUBAGENT_EXTENSION_SOURCE = [
   `const PREFIX = ${JSON.stringify(SUBAGENT_SENTINEL_PREFIX)}`,
   `const START = ${JSON.stringify(SUBAGENT_OPERATION_START)}`,
@@ -261,6 +287,10 @@ export const SUBAGENT_EXTENSION_SOURCE = [
   `const START_TOOL_MODEL_REQUIRED = ${JSON.stringify(START_TOOL_MODEL_REQUIRED)}`,
   `const MODEL_REQUIRED_ENV = ${JSON.stringify(ENV_SUBAGENT_MODEL_REQUIRED)}`,
   `const MODEL_REQUIRED_ON = ${JSON.stringify(SUBAGENT_MODEL_REQUIRED_ON)}`,
+  `const STEPS_PROPERTY = ${JSON.stringify(START_TOOL_STEPS_PROPERTY)}`,
+  `const STEPS_GUIDELINE = ${JSON.stringify(START_TOOL_STEPS_GUIDELINE)}`,
+  `const PLAN_TOOL_ENV = ${JSON.stringify(ENV_PLAN_TOOL)}`,
+  `const PLAN_TOOL_ON = ${JSON.stringify(PLAN_TOOL_ON)}`,
   `const MESSAGE_TOOL = ${JSON.stringify(MESSAGE_TOOL)}`,
   `const LIST_TOOL = ${JSON.stringify(LIST_TOOL)}`,
   `const WAIT_TOOL = ${JSON.stringify(WAIT_TOOL)}`,
@@ -273,6 +303,15 @@ export const SUBAGENT_EXTENSION_SOURCE = [
   'const replied = (text, details) => ({ content: [{ type: "text", text }], details })',
   'const failure = (text) => ({ content: [{ type: "text", text }], details: {}, isError: true })',
   'const describe = (error) => (error instanceof Error ? error.message : String(error))',
+  'const withSteps = (tool) => ({',
+  '  ...tool,',
+  '  promptGuidelines: [...tool.promptGuidelines, STEPS_GUIDELINE],',
+  '  parameters: { ...tool.parameters, properties: { ...tool.parameters.properties, steps: STEPS_PROPERTY } },',
+  '})',
+  'const startTool = () => {',
+  '  const tool = process.env[MODEL_REQUIRED_ENV] === MODEL_REQUIRED_ON ? START_TOOL_MODEL_REQUIRED : START_TOOL',
+  '  return process.env[PLAN_TOOL_ENV] === PLAN_TOOL_ON ? withSteps(tool) : tool',
+  '}',
   'const resultText = (event) => {',
   '  const name = `Subagent "${event.title}" (id ${event.subagentId})`',
   '  if (event.outcome === USER_STOPPED) {',
@@ -295,7 +334,7 @@ export const SUBAGENT_EXTENSION_SOURCE = [
   '    return resultText(event)',
   '  }',
   '  pi.registerTool({',
-  '    ...(process.env[MODEL_REQUIRED_ENV] === MODEL_REQUIRED_ON ? START_TOOL_MODEL_REQUIRED : START_TOOL),',
+  '    ...startTool(),',
   '    async execute(toolCallId, _params, signal, _onUpdate, ctx) {',
   '      const { failed, reply } = await ask(ctx, signal, { operation: START, toolCallId })',
   '      if (failed) return failed',

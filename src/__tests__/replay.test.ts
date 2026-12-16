@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { BASH_EXIT_CUSTOM_TYPE, CURSOR_ID_PREFIX, PI_REDACTED_THINKING_PLACEHOLDER, PLAN_RESULT_MARKER, PLAN_TOOL, SUBAGENT_TOOL_START } from '../constants.js'
+import { pendingSteps, seededTask } from '../plan/extension.js'
 import type { ReplayMessage, SubagentReplay } from '../session/replay.js'
 import { replayFrames, replayUpdates as replayUpdatesIn, startedSubagentIds } from '../session/replay.js'
 import { planUpdate, toolCallEnded } from '../turn/mappers.js'
@@ -459,6 +460,49 @@ describe('subagent replay', () => {
       { sessionId: 'sub-1', update: expect.objectContaining({ status: 'completed', _meta: { acpStack: { backgrounded: true } } }) },
       terminal('tc-serve', { terminal_exit: { terminal_id: 'tc-serve', exit_code: 2, signal: null } }),
     ])
+  })
+
+  describe('a subagent started with steps', () => {
+    const steps = ['Search for parseConfig', 'Read each caller']
+    const done = steps.map((content) => ({ content, status: 'completed' as const }))
+    const start = assistant([{ type: 'toolCall', id: 'tc-s', name: SUBAGENT_TOOL_START, arguments: { task: 'Find the call sites', title: 'Call sites', steps } }])
+
+    /** The main session's frames and the subagent's own, for a subagent whose first task was `task`. */
+    function replayed(task: string, startDetails: Record<string, unknown>, messages: readonly ReplayMessage[]) {
+      const subagents: SubagentReplay = {
+        sessionId: 'main',
+        owned: new Map([['sub-1', { title: 'Call sites', messages: [user(task), ...messages], runningToolCallIds: new Set(), shell: noShell }]]),
+        mintMessageId: () => 'm',
+        chunkMessageIds: false,
+        release: () => undefined,
+      }
+      const result = toolResult({ toolCallId: 'tc-s', toolName: SUBAGENT_TOOL_START, content: [], details: { subagentId: 'sub-1', title: 'Call sites', ...startDetails } })
+      const frames = replayFrames([start, result], CWD, subagents)
+      return {
+        sent: frames.find(({ update }) => update.sessionUpdate === 'session_message')?.update,
+        own: frames.filter(({ sessionId }) => sessionId === 'sub-1').map(({ update }) => update),
+      }
+    }
+
+    it('replays on its task listing them, then its pending plan, then the plan its own call set, when they seeded its plan', () => {
+      const task = seededTask('Find the call sites', steps)
+      const { sent, own } = replayed(task, { steps }, [
+        assistant([{ type: 'toolCall', id: 'tc-plan', name: PLAN_TOOL, arguments: { entries: done } }]),
+        toolResult({ toolCallId: 'tc-plan', toolName: PLAN_TOOL, content: [], details: { [PLAN_RESULT_MARKER]: true, entries: done } }),
+      ])
+      expect(own).toEqual([
+        expect.objectContaining({ sessionUpdate: 'session_message', content: [{ type: 'text', text: task }] }),
+        planUpdate(pendingSteps(steps)),
+        planUpdate(done),
+      ])
+      expect(sent).toMatchObject({ content: [{ type: 'text', text: task }] })
+    })
+
+    it('replays on its plain task with no plan when the plan tool was off and its result records none', () => {
+      const { sent, own } = replayed('Find the call sites', {}, [])
+      expect(own).toEqual([expect.objectContaining({ sessionUpdate: 'session_message', content: [{ type: 'text', text: 'Find the call sites' }] })])
+      expect(sent).toMatchObject({ content: [{ type: 'text', text: 'Find the call sites' }] })
+    })
   })
 })
 

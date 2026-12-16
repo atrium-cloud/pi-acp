@@ -1,5 +1,6 @@
 import { PLAN_ENTRY_STATUSES, PLAN_EXTENSION_FILENAME, PLAN_RESULT_MARKER, PLAN_TOOL } from '../constants.js'
 import { materializeExtension } from '../pi/extensionFile.js'
+import type { PlanStep } from '../turn/mappers.js'
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -28,6 +29,22 @@ const PLAN_TOOL_PARAMETERS = {
     },
   },
   required: ['entries'],
+}
+const SEEDED_PLAN_HEADING = 'Your plan:'
+const SEEDED_PLAN_INSTRUCTION = `Keep this plan current with ${PLAN_TOOL}: mark each step in_progress as you start it and completed as you finish it, sending every step each time.`
+
+// ── Seeded steps ──────────────────────────────────────────────────────────────
+
+/** A subagent's opening plan: each seeded step pending. */
+export function pendingSteps(steps: readonly string[]): PlanStep[] {
+  return steps.map((content) => ({ content, status: 'pending' }))
+}
+
+/** The prompt a subagent starts on: its task, then any seeded steps and how to keep them current. */
+export function seededTask(task: string, steps: readonly string[]): string {
+  if (steps.length === 0) return task
+  const list = steps.map((step, index) => `${index + 1}. ${step}`).join('\n')
+  return `${task}\n\n${SEEDED_PLAN_HEADING}\n${list}\n\n${SEEDED_PLAN_INSTRUCTION}`
 }
 
 // ── Extension source ──────────────────────────────────────────────────────────

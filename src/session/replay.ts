@@ -2,10 +2,13 @@ import type { ContentBlock, SessionUpdate } from '@agentclientprotocol/sdk/unsta
 
 import { PLAN_TOOL, SUBAGENT_RESULT_MESSAGE_TYPE, SUBAGENT_TOOL_START } from '../constants.js'
 import type { RpcResponse } from '../pi/types.js'
+import { pendingSteps, seededTask } from '../plan/extension.js'
+import { decodeSeededSteps } from '../subagents/extension.js'
 import { ChunkMessageIds, forkCursorUpdate } from '../turn/cursors.js'
 import {
   isShellTool,
   planOfToolResult,
+  planUpdate,
   readableThinking,
   shellLog,
   terminalChunk,
@@ -291,7 +294,12 @@ function subagentFrames(
   const title = owned.title ?? stringField(start.result, 'details', 'title')
   const frames: ReplayFrame[] = [{ sessionId: mainId, update: { sessionUpdate: 'subagent_update', sessionId: subagentId, ...(title === undefined ? {} : { title }) } }]
   const participants = { senderSessionId: mainId, recipientSessionId: subagentId }
-  const task = stringField(start.args, 'task')
+  // The result records the steps only when they seeded the plan, which args alone cannot tell.
+  const steps = decodeSeededSteps(start.result)
+  const startTask = stringField(start.args, 'task')
+  const task = startTask === undefined ? undefined : seededTask(startTask, steps)
+  // Follows the task it opens, as live.
+  let seededPlan = steps.length === 0 ? undefined : planUpdate(pendingSteps(steps))
   const firstTask = owned.messages.find((message) => message.role === 'user')
   let link: { readonly outgoing: string; readonly incoming: string } | undefined
   if (task !== undefined) {
@@ -310,6 +318,8 @@ function subagentFrames(
       const messageId = linked?.incoming ?? context.mintMessageId()
       const update: SessionUpdate = { sessionUpdate: 'session_message', messageId, ...participants, ...(linked === undefined ? {} : { senderMessageId: linked.outgoing }), content: blocks }
       frames.push({ sessionId: subagentId, update })
+      if (seededPlan !== undefined) frames.push({ sessionId: subagentId, update: seededPlan })
+      seededPlan = undefined
     },
   }, owned.shell)
   return frames

@@ -257,8 +257,9 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
     - The adapter sends each plan as a `plan` update in place of the tool call, live and on `session/load`, with ACP's required `priority` set to `medium`; a call Pi refuses shows as a failed tool call.
     - Its results carry `details.piAcpPlan: true`: replay shows a plan only for a marked result, and live only for a Pi launched with the plan extension, so another extension's `update_plan` stays an ordinary tool call.
     - A v2 client gets a `plan_update` with plan id `plan`.
+    - `start_subagent` takes optional `steps`: they open the subagent's plan as pending entries, and its task lists them with how to keep them current; the start's result details record them only when they seeded the plan, and replay reads them there.
     - `_acpStack/launch_env` sets it for each Pi launched afterward.
-    - [ ] Live: a subagent calls `update_plan` against a model in the e2e tier.
+    - [x] Live: a subagent started with steps calls `update_plan` through to every step completed against a model in the e2e tier.
 
 ## Delivered
 

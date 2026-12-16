@@ -5,7 +5,9 @@ import { pathToFileURL } from 'node:url'
 import { describe, expect, it, vi } from 'vitest'
 
 import {
+  ENV_PLAN_TOOL,
   ENV_SUBAGENT_MODEL_REQUIRED,
+  PLAN_TOOL_ON,
   SUBAGENT_EXTENSION_FILENAME,
   SUBAGENT_MODEL_REQUIRED_ON,
   SUBAGENT_OUTCOME_USER_STOPPED,
@@ -104,6 +106,7 @@ function ctxAnswering(answers: (string | undefined)[]): FakeCtx & { titles: stri
 }
 
 const PARAMS = { task: 'Find the call sites', title: 'Call sites' }
+const STEPS = ['Search for parseConfig', 'Read each caller']
 const FINISH = {
   subagentId: 'sub-1',
   title: 'Call sites',
@@ -142,8 +145,13 @@ describe('subagent sentinel', () => {
 
 describe('announced subagent tool arguments', () => {
   it('read a null optional as unset, a numeric string as its number, and ignore an extra field, as Pi runs them', () => {
-    expect(decodeStartArgs({ ...PARAMS, model: 'openai/gpt-6', thinking_level: 'high' })).toEqual({ ...PARAMS, model: 'openai/gpt-6', thinkingLevel: 'high' })
-    expect(decodeStartArgs({ ...PARAMS, model: null, interval: null })).toEqual({ ...PARAMS, model: undefined, thinkingLevel: undefined })
+    expect(decodeStartArgs({ ...PARAMS, model: 'openai/gpt-6', thinking_level: 'high', steps: STEPS })).toEqual({
+      ...PARAMS,
+      model: 'openai/gpt-6',
+      thinkingLevel: 'high',
+      steps: STEPS,
+    })
+    expect(decodeStartArgs({ ...PARAMS, model: null, interval: null, steps: 'Read the code' })).toEqual({ ...PARAMS, model: undefined, thinkingLevel: undefined, steps: [] })
     expect(decodeMessageArgs({ subagent_id: 'sub-1', message: 'Also check the tests' })).toEqual({ subagentId: 'sub-1', message: 'Also check the tests' })
     expect(decodeWaitArgs({ interval: 45 })).toEqual({ interval: 45 })
     expect(decodeWaitArgs({ interval: '45' })).toEqual({ interval: 45 })
@@ -177,6 +185,20 @@ describe('start_subagent tool', () => {
       const guidelines = tool?.promptGuidelines.join(' ')
       expect(guidelines).toContain('Always set model and thinking_level; if the user has not said which to use, ask them.')
       expect(guidelines).not.toContain('Leave model and thinking_level unset')
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('takes optional steps that open the subagent plan while the plan tool is on', () => {
+    expect(Object.keys(loadExtension().tools.get(SUBAGENT_TOOL_START)?.parameters.properties ?? {})).not.toContain('steps')
+    vi.stubEnv(ENV_PLAN_TOOL, PLAN_TOOL_ON)
+    vi.stubEnv(ENV_SUBAGENT_MODEL_REQUIRED, SUBAGENT_MODEL_REQUIRED_ON)
+    try {
+      const tool = loadExtension().tools.get(SUBAGENT_TOOL_START)
+      expect(tool?.parameters.required).toEqual(['task', 'title', 'model', 'thinking_level'])
+      expect(tool?.parameters.properties['steps']).toMatchObject({ type: 'array', items: { type: 'string' } })
+      expect(tool?.promptGuidelines.join(' ')).toContain("pass them as steps: they open the subagent's plan")
     } finally {
       vi.unstubAllEnvs()
     }

@@ -13,7 +13,11 @@ import type { SessionUpdate } from '@agentclientprotocol/sdk/unstable'
 import { afterEach, expect, it } from 'vitest'
 
 import {
+  ENV_PLAN_TOOL,
   PERMISSION_OPTION_ALLOW_ONCE,
+  PLAN_ENTRY_PRIORITY,
+  PLAN_TOOL,
+  PLAN_TOOL_ON,
   SUBAGENT_TOOL_LIST,
   SUBAGENT_TOOL_MESSAGE,
   SUBAGENT_TOOL_START,
@@ -55,6 +59,13 @@ const ALL_TOOLS_PROMPT = [
 
 const LIST_PROMPT = `Call ${SUBAGENT_TOOL_LIST} and reply with one line: ${RESULT_PREFIX} followed by each subagent's title.`
 
+const PLAN_STEPS = [`Run echo ${FIRST_MARKER}`, `Run echo ${SECOND_MARKER}`]
+const PLAN_PROMPT = [
+  `Call ${SUBAGENT_TOOL_START} exactly once, with title "${SUBAGENT_TITLE}", steps ${JSON.stringify(PLAN_STEPS)}, and this task:`,
+  `"Run \`echo ${FIRST_MARKER}\`, then \`echo ${SECOND_MARKER}\`, each with the bash tool, and reply with both outputs."`,
+  `Then call ${SUBAGENT_TOOL_WAIT} with no arguments and reply with one line: ${RESULT_PREFIX} followed by the subagent's reply.`,
+].join('\n')
+
 /** Four model turns and two subagent turns run inside the one prompt. */
 const ALL_TOOLS_TIMEOUT_MS = E2E_BOOT_AND_TURN_TIMEOUT_MS + E2E_TURN_TIMEOUT_MS
 
@@ -75,8 +86,8 @@ describeE2E('pi live subagents', () => {
     }
   })
 
-  async function open(clientCapabilities: acp.ClientCapabilities): Promise<{ agent: SpawnedAgent; sessionId: string }> {
-    fixture = await createSpawnedAgent({ clientCapabilities, onPermission: ALLOW_ONCE })
+  async function open(clientCapabilities: acp.ClientCapabilities, env: Readonly<Record<string, string>> = {}): Promise<{ agent: SpawnedAgent; sessionId: string }> {
+    fixture = await createSpawnedAgent({ clientCapabilities, onPermission: ALLOW_ONCE, env })
     openedSessionId = await openPinnedSession(fixture)
     return { agent: fixture, sessionId: openedSessionId }
   }
@@ -211,6 +222,28 @@ describeE2E('pi live subagents', () => {
       const textBefore = agent.agentText(sessionId).length
       await prompt(agent, sessionId, LIST_PROMPT)
       expect(agent.agentText(sessionId).slice(textBefore)).toContain(SUBAGENT_TITLE)
+    },
+    ALL_TOOLS_TIMEOUT_MS,
+  )
+
+  it(
+    'opens a subagent started with steps on a pending plan, which the subagent completes with the plan tool',
+    async () => {
+      const { agent, sessionId } = await open(SUBAGENTS_CAPABILITY, { [ENV_PLAN_TOOL]: PLAN_TOOL_ON })
+
+      const response = await prompt(agent, sessionId, PLAN_PROMPT)
+
+      expect(response.stopReason).toBe('end_turn')
+      const [subagentId] = subagentIds(agent, sessionId)
+      if (subagentId === undefined) throw new Error('the main session announced no subagent')
+      const own = agent.sessionUpdates(subagentId)
+      const plans = own.flatMap((update) => (update.sessionUpdate === 'plan' ? [update.entries] : []))
+      const planOf = (status: string) => PLAN_STEPS.map((content) => ({ content, status, priority: PLAN_ENTRY_PRIORITY }))
+      expect(plans[0]).toEqual(planOf('pending'))
+      // The later plans are the subagent's own calls: the first keeps the seeded steps, and the last has every one done.
+      expect(plans[1]?.map(({ content }) => content)).toEqual(PLAN_STEPS)
+      expect(plans.at(-1)).toEqual(planOf('completed'))
+      expect(own.some((update) => update.sessionUpdate === 'tool_call' && update.name === PLAN_TOOL)).toBe(false)
     },
     ALL_TOOLS_TIMEOUT_MS,
   )

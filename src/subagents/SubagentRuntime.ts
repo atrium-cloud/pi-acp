@@ -34,6 +34,7 @@ import {
 } from '../constants.js'
 import { PiRpcError } from '../pi/errors.js'
 import type { RpcExtensionUIResponse } from '../pi/types.js'
+import { pendingSteps, seededTask } from '../plan/extension.js'
 import type { ClientSink } from '../server/clientSink.js'
 import { asMessage } from '../server/errors.js'
 import type {
@@ -47,6 +48,7 @@ import { type OwnedSubagent, type ReplayMessage, startedSubagentIds, type Subage
 import { branchMessages, listSessions, readSessionEntries, resolveAgentDir, type SessionFileEntry } from '../session/sessionDirectory.js'
 import { type EstablishedSession, establishSession, type SessionSetupDeps, type SessionSetupRequest } from '../session/sessionSetup.js'
 import { uuidv7 } from '../session/uuidv7.js'
+import { planUpdate } from '../turn/mappers.js'
 import {
   type MessageParams,
   type StartAnswer,
@@ -839,9 +841,14 @@ export class SubagentRuntime implements SubagentHost {
       return refusal(SUBAGENT_TOOL_START, 'the start was cancelled')
     }
     const subagent = this.adopt(main, established, params.title, recorder, holder)
+    const steps = request.environment.planTool ? params.steps : []
     // Announces it before the answer reaches Pi, whose tool call end then names it.
-    this.run(subagent, params.task)
-    return { subagentId: subagent.id, title: subagent.title }
+    this.run(subagent, seededTask(params.task, steps))
+    if (steps.length === 0) return { subagentId: subagent.id, title: subagent.title }
+    // The seeded steps open its plan, which its first plan tool call replaces whole,
+    // and the result records them for its replay.
+    this.send(subagent.id, planUpdate(pendingSteps(steps)), subagent)
+    return { subagentId: subagent.id, title: subagent.title, steps }
   }
 
   /** A subagent's session deps: its own sink, and every launch filed in the main

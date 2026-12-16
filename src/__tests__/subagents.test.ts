@@ -19,6 +19,7 @@ import {
   PI_SESSION_DIR_ARG,
   PI_SESSION_ID_ARG,
   JSONRPC_INTERNAL_ERROR,
+  PLAN_ENTRY_PRIORITY,
   PROTOCOL_VERSION,
   SUBAGENT_MODEL_REQUIRED_ON,
   SUBAGENT_OUTCOME_USER_STOPPED,
@@ -35,6 +36,7 @@ import {
 } from '../constants.js'
 import { encodeSentinelTitle } from '../permissions/gate.js'
 import type { RpcExtensionUIResponse } from '../pi/types.js'
+import { seededTask } from '../plan/extension.js'
 import { v1ClientSink } from '../server/clientSink.js'
 import type { CreatePiClient } from '../session/SessionConnection.js'
 import { sessionDirForCwd } from '../session/sessionDirectory.js'
@@ -55,6 +57,8 @@ import { DEFAULT_STATS, DEFAULT_TURN_TOKENS, DEFAULT_TURN_USAGE, type FakePiClie
 const CWD = '/workspace/project'
 const EXTENSION_PATH = '/tmp/pi-acp-test-subagents.mjs'
 const BACKGROUND_BASH_PATH = '/tmp/pi-acp-test-background-bash.js'
+const PLAN_EXTENSION_PATH = '/tmp/pi-acp-test-plan.mjs'
+const STEPS = ['Search for parseConfig', 'Read each caller']
 const AGENT_DIR = '/pi-acp-fixture/agent'
 const SUBAGENT_DIR = join(AGENT_DIR, ...SUBAGENT_SESSION_DIR_SEGMENTS, TEST_SESSION_ID)
 const OTHER_MODEL = { provider: 'openai', id: 'gpt-6', name: 'GPT 6' }
@@ -101,6 +105,7 @@ interface ScenarioOptions {
   readonly exposed?: boolean
   /** A real agent dir, for a test that stores subagent session files. */
   readonly agentDir?: string
+  readonly planTool?: boolean
 }
 
 let scenario: Scenario | null = null
@@ -150,6 +155,7 @@ async function startScenario(options: ScenarioOptions = {}): Promise<Scenario> {
       subagents: options.subagents,
       subagentLimit: options.subagentLimit,
     },
+    planTool: { planTool: options.planTool, planExtensionPath: PLAN_EXTENSION_PATH },
   })
   scenario = { fixture, main, subagents }
   const clientCapabilities = options.exposed === true ? { subagents: {} } : {}
@@ -928,6 +934,32 @@ describe('a client that advertises subagents', () => {
     const [outgoing, incoming] = updatesOf(fixture).flatMap(({ update }) => (update.sessionUpdate === 'session_message' ? [update] : []))
     expect(outgoing?.recipientMessageId).toBe(incoming?.messageId)
     expect(incoming?.senderMessageId).toBe(outgoing?.messageId)
+  })
+
+  it('opens a subagent started with steps on a pending plan, its task listing them, while the plan tool is on', async () => {
+    const { fixture, main, subagents } = await startScenario({ exposed: true, planTool: true })
+    announceStarts(main, ['tc-1'], startArgs({ steps: STEPS }))
+    expect(valueOf(await start(main, 'tc-1'))).toEqual({ subagentId: 'sub-1', title: TITLE, steps: STEPS })
+    const subagent = await promptSent(subagents[0])
+
+    const task = seededTask(TASK, STEPS)
+    expect(task).toContain(`1. ${STEPS[0]}\n2. ${STEPS[1]}`)
+    expect(prompts(subagent)).toEqual([task])
+    expect(subagent.spawns[0]?.args).toContain(PLAN_EXTENSION_PATH)
+    await vi.waitFor(() =>
+      expect(updatesOf(fixture).flatMap(({ sessionId, update }) => (sessionId === 'sub-1' ? [update] : []))).toEqual([
+        expect.objectContaining({ sessionUpdate: 'session_message', content: [{ type: 'text', text: task }] }),
+        { sessionUpdate: 'plan', entries: STEPS.map((content) => ({ content, status: 'pending', priority: PLAN_ENTRY_PRIORITY })) },
+      ]),
+    )
+  })
+
+  it('starts a subagent on its plain task and records no steps while the plan tool is off', async () => {
+    const { fixture, main, subagents } = await startScenario({ exposed: true })
+    announceStarts(main, ['tc-1'], startArgs({ steps: STEPS }))
+    expect(valueOf(await start(main, 'tc-1'))).toEqual({ subagentId: 'sub-1', title: TITLE })
+    expect(prompts(await promptSent(subagents[0]))).toEqual([TASK])
+    expect(updatesOf(fixture).some(({ update }) => update.sessionUpdate === 'plan')).toBe(false)
   })
 
   it('asks permission on the subagent id, reporting it requires_action until the answer', async () => {
