@@ -1,5 +1,7 @@
 import {
+  ENV_SUBAGENT_MODEL_REQUIRED,
   SUBAGENT_EXTENSION_FILENAME,
+  SUBAGENT_MODEL_REQUIRED_ON,
   SUBAGENT_OPERATION_EVENTS,
   SUBAGENT_OPERATION_LIST,
   SUBAGENT_OPERATION_MESSAGE,
@@ -22,21 +24,39 @@ const START_TOOL_LABEL = 'Start subagent'
 const START_TOOL_DESCRIPTION =
   "Start a subagent on a task. It runs in the background with its own context and the same tools, and returns its id at once; the subagent's result arrives later as a message."
 const START_TOOL_SNIPPET = 'Delegate independent work to a subagent that runs in the background'
-const START_TOOL_GUIDELINES: readonly string[] = [
+const START_TOOL_TITLE_EXAMPLE = 'Map billing call sites'
+const startToolGuidelines = (modelGuideline: string): readonly string[] => [
   `Delegate independent work to a subagent with ${SUBAGENT_TOOL_START} and keep working; its result arrives as a message when it finishes.`,
   'Give the subagent the whole task and the context it needs: it starts with its own empty context.',
-  'Leave model and thinking_level unset unless the user named them.',
+  `Title each subagent in 3 to 5 words naming its purpose, such as "${START_TOOL_TITLE_EXAMPLE}".`,
+  modelGuideline,
   `Delegate through ${SUBAGENT_TOOL_START}, never by running pi from the shell.`,
 ]
+const START_TOOL_GUIDELINES = startToolGuidelines('Leave model and thinking_level unset unless the user named them.')
+const START_TOOL_GUIDELINES_MODEL_REQUIRED = startToolGuidelines(
+  'Always set model and thinking_level; if the user has not said which to use, ask them.',
+)
+const START_TOOL_BASE_PROPERTIES = {
+  task: { type: 'string', minLength: 1, description: 'The task, with the context the subagent needs' },
+  title: { type: 'string', minLength: 1, description: `3 to 5 words naming the subagent by its purpose, such as "${START_TOOL_TITLE_EXAMPLE}"` },
+}
 const START_TOOL_PARAMETERS = {
   type: 'object',
   properties: {
-    task: { type: 'string', minLength: 1, description: 'The task, with the context the subagent needs' },
-    title: { type: 'string', minLength: 1, description: 'A few words naming the subagent' },
+    ...START_TOOL_BASE_PROPERTIES,
     model: { type: 'string', description: "The subagent's model as provider/id; unset takes this session's model" },
     thinking_level: { type: 'string', description: "The subagent's thinking level; unset takes this session's level" },
   },
   required: ['task', 'title'],
+}
+const START_TOOL_PARAMETERS_MODEL_REQUIRED = {
+  type: 'object',
+  properties: {
+    ...START_TOOL_BASE_PROPERTIES,
+    model: { type: 'string', minLength: 1, description: "The subagent's model as provider/id" },
+    thinking_level: { type: 'string', minLength: 1, description: "The subagent's thinking level, one the model offers" },
+  },
+  required: ['task', 'title', 'model', 'thinking_level'],
 }
 const MESSAGE_TOOL_LABEL = 'Message subagent'
 const MESSAGE_TOOL_DESCRIPTION =
@@ -191,6 +211,11 @@ const START_TOOL = {
   promptGuidelines: START_TOOL_GUIDELINES,
   parameters: START_TOOL_PARAMETERS,
 }
+const START_TOOL_MODEL_REQUIRED = {
+  ...START_TOOL,
+  promptGuidelines: START_TOOL_GUIDELINES_MODEL_REQUIRED,
+  parameters: START_TOOL_PARAMETERS_MODEL_REQUIRED,
+}
 const MESSAGE_TOOL = {
   name: SUBAGENT_TOOL_MESSAGE,
   label: MESSAGE_TOOL_LABEL,
@@ -218,7 +243,8 @@ const WAIT_TOOL = {
 
 // Plain untyped JS like the gate. `takeFinish` serves a `wait_subagent` result and an `events` answer,
 // whose `triggerTurn` says whether its result starts a turn. A failed channel delivery is notified
-// and the loop goes on: a throw there would be an unhandled rejection in Pi.
+// and the loop goes on: a throw there would be an unhandled rejection in Pi. The start tool's
+// variant follows the env each Pi launch inherits, so a relaunch on a new launch env takes the new one.
 export const SUBAGENT_EXTENSION_SOURCE = [
   `const PREFIX = ${JSON.stringify(SUBAGENT_SENTINEL_PREFIX)}`,
   `const START = ${JSON.stringify(SUBAGENT_OPERATION_START)}`,
@@ -229,6 +255,9 @@ export const SUBAGENT_EXTENSION_SOURCE = [
   `const RESULT_MESSAGE_TYPE = ${JSON.stringify(SUBAGENT_RESULT_MESSAGE_TYPE)}`,
   `const USAGE_KIND = ${JSON.stringify(SUBAGENT_USAGE_KIND)}`,
   `const START_TOOL = ${JSON.stringify(START_TOOL)}`,
+  `const START_TOOL_MODEL_REQUIRED = ${JSON.stringify(START_TOOL_MODEL_REQUIRED)}`,
+  `const MODEL_REQUIRED_ENV = ${JSON.stringify(ENV_SUBAGENT_MODEL_REQUIRED)}`,
+  `const MODEL_REQUIRED_ON = ${JSON.stringify(SUBAGENT_MODEL_REQUIRED_ON)}`,
   `const MESSAGE_TOOL = ${JSON.stringify(MESSAGE_TOOL)}`,
   `const LIST_TOOL = ${JSON.stringify(LIST_TOOL)}`,
   `const WAIT_TOOL = ${JSON.stringify(WAIT_TOOL)}`,
@@ -256,7 +285,7 @@ export const SUBAGENT_EXTENSION_SOURCE = [
   '    return resultText(event)',
   '  }',
   '  pi.registerTool({',
-  '    ...START_TOOL,',
+  '    ...(process.env[MODEL_REQUIRED_ENV] === MODEL_REQUIRED_ON ? START_TOOL_MODEL_REQUIRED : START_TOOL),',
   '    async execute(toolCallId, _params, signal, _onUpdate, ctx) {',
   '      const { failed, reply } = await ask(ctx, signal, { operation: START, toolCallId })',
   '      if (failed) return failed',

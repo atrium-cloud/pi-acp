@@ -40,6 +40,7 @@ import {
   ENV_MANUAL_SESSION_TITLES,
   ENV_PROVIDER_MODELS,
   ENV_SUBAGENT_LIMIT,
+  ENV_SUBAGENT_MODEL_REQUIRED,
   ENV_SUBAGENTS,
   FORK_INSTRUCTIONS_ENTRY_TYPE,
   FORK_INSTRUCTIONS_MAX_BYTES,
@@ -60,6 +61,7 @@ import {
   parseManualSessionTitles,
   parseProviderModels,
   parseSubagentLimit,
+  parseSubagentModelRequired,
   parseSubagents,
   PROTOCOL_VERSION,
   type ProviderModels,
@@ -167,6 +169,8 @@ export interface PiAcpServerOptions {
   readonly subagents?: boolean | undefined
   /** The start-time `PI_ACP_SUBAGENT_LIMIT`, kept likewise; absent takes the default. */
   readonly subagentLimit?: number | undefined
+  /** The start-time `PI_ACP_SUBAGENT_MODEL_REQUIRED`, kept likewise; absent leaves it off. */
+  readonly subagentModelRequired?: boolean | undefined
 }
 
 /** What the client takes: `notice` updates, `cursor_update`s and replay ids, a
@@ -222,6 +226,7 @@ export class PiAcpServer {
       manualSessionTitles: options.manualSessionTitles === true,
       subagents: options.subagents !== false,
       subagentLimit: options.subagentLimit ?? DEFAULT_SUBAGENT_LIMIT,
+      subagentModelRequired: options.subagentModelRequired === true,
     }
     const subagentRuntime = options.subagentRuntime
     this.subagents =
@@ -811,11 +816,14 @@ export class PiAcpServer {
 /** All three keys are required, and each replaces its whole part of the state.
  * The params carry key material, so a refusal names the key and never a value.
  * A setting the adapter reads (`PI_ACP_PROVIDER_MODELS`, `PI_ACP_MANUAL_SESSION_TITLES`,
- * `PI_ACP_SUBAGENTS`, `PI_ACP_SUBAGENT_LIMIT`) in neither `env` nor `unset` keeps
- * its start-time value; one in `unset` takes its default. */
+ * `PI_ACP_SUBAGENTS`, `PI_ACP_SUBAGENT_LIMIT`, `PI_ACP_SUBAGENT_MODEL_REQUIRED`) in
+ * neither `env` nor `unset` keeps its start-time value; one in `unset` takes its default. */
 function parseLaunchEnvRequest(
   params: unknown,
-  inherited: Pick<PiAcpServerOptions, 'providerModels' | 'manualSessionTitles' | 'subagents' | 'subagentLimit'>,
+  inherited: Pick<
+    PiAcpServerOptions,
+    'providerModels' | 'manualSessionTitles' | 'subagents' | 'subagentLimit' | 'subagentModelRequired'
+  >,
 ): LaunchEnvironment {
   const record: Record<string, unknown> = isRecord(params) ? params : {}
   const env = record['env']
@@ -827,23 +835,19 @@ function parseLaunchEnvRequest(
   }
   if (!isStringList(hideProviders)) throw invalidParams(`${LAUNCH_ENV_METHOD}: hideProviders must be an array of strings`)
   const refuse = (message: string): acp.RequestError => invalidParams(`${LAUNCH_ENV_METHOD}: env ${message}`)
-  const providerModels = Object.hasOwn(env, ENV_PROVIDER_MODELS)
-    ? parseProviderModels(env[ENV_PROVIDER_MODELS], refuse)
-    : unset.includes(ENV_PROVIDER_MODELS)
-      ? undefined
-      : inherited.providerModels
-  const manualSessionTitles = Object.hasOwn(env, ENV_MANUAL_SESSION_TITLES)
-    ? parseManualSessionTitles(env[ENV_MANUAL_SESSION_TITLES], refuse)
-    : !unset.includes(ENV_MANUAL_SESSION_TITLES) && inherited.manualSessionTitles === true
-  const subagents = Object.hasOwn(env, ENV_SUBAGENTS)
-    ? parseSubagents(env[ENV_SUBAGENTS], refuse)
-    : unset.includes(ENV_SUBAGENTS) || inherited.subagents !== false
-  const subagentLimit = Object.hasOwn(env, ENV_SUBAGENT_LIMIT)
-    ? parseSubagentLimit(env[ENV_SUBAGENT_LIMIT], refuse)
-    : unset.includes(ENV_SUBAGENT_LIMIT)
-      ? DEFAULT_SUBAGENT_LIMIT
-      : (inherited.subagentLimit ?? DEFAULT_SUBAGENT_LIMIT)
-  return { env, unset, hiddenProviders: new Set(hideProviders), providerModels, manualSessionTitles, subagents, subagentLimit }
+  // Each parse reads an absent value as the setting's default.
+  const setting = <T>(name: string, parse: (raw: string | undefined, fail: typeof refuse) => T, startTime: T): T =>
+    Object.hasOwn(env, name) ? parse(env[name], refuse) : unset.includes(name) ? parse(undefined, refuse) : startTime
+  return {
+    env,
+    unset,
+    hiddenProviders: new Set(hideProviders),
+    providerModels: setting(ENV_PROVIDER_MODELS, parseProviderModels, inherited.providerModels),
+    manualSessionTitles: setting(ENV_MANUAL_SESSION_TITLES, parseManualSessionTitles, inherited.manualSessionTitles === true),
+    subagents: setting(ENV_SUBAGENTS, parseSubagents, inherited.subagents !== false),
+    subagentLimit: setting(ENV_SUBAGENT_LIMIT, parseSubagentLimit, inherited.subagentLimit ?? DEFAULT_SUBAGENT_LIMIT),
+    subagentModelRequired: setting(ENV_SUBAGENT_MODEL_REQUIRED, parseSubagentModelRequired, inherited.subagentModelRequired === true),
+  }
 }
 
 function toPromptResponse({ stopReason, usage, promptCursorId }: PromptOutcome): PromptResponse {

@@ -776,10 +776,21 @@ export class SubagentRuntime implements SubagentHost {
     }
     const configOptions = connection.configOptions
     const models = selectValues(configOptions, CONFIG_ID_MODEL)
+    const environment = this.options.launchEnvironment()
+    if (environment.subagentModelRequired && params.model === undefined) {
+      return answered(requestId, refusal(SUBAGENT_TOOL_START, `model is required; valid models: ${listOf(models)}`))
+    }
     if (params.model !== undefined && !models.includes(params.model)) {
       return answered(requestId, refusal(SUBAGENT_TOOL_START, `no model "${params.model}" in this session; valid models: ${listOf(models)}`))
     }
-    const environment = this.options.launchEnvironment()
+    if (environment.subagentModelRequired && params.thinkingLevel === undefined) {
+      const ownModel = currentValue(configOptions, CONFIG_ID_MODEL) ?? NO_VALUES
+      const ownLevels = listOf(selectValues(configOptions, CONFIG_ID_THOUGHT_LEVEL))
+      return answered(
+        requestId,
+        refusal(SUBAGENT_TOOL_START, `thinking_level is required; the levels depend on the model, and this session's model "${ownModel}" has: ${ownLevels}`),
+      )
+    }
     const working = limitReached(main, environment)
     if (working !== undefined) return answered(requestId, refusal(SUBAGENT_TOOL_START, limitReason(working, 'start this one')))
     // Held before the first await, since Pi runs one message's tool calls at once.

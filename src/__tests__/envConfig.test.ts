@@ -10,6 +10,7 @@ import {
   ENV_PI_TIMING,
   ENV_RPC_TIMEOUT_MS,
   ENV_SUBAGENT_LIMIT,
+  ENV_SUBAGENT_MODEL_REQUIRED,
   ENV_SUBAGENTS,
   ENV_TERMINAL_REPLAY,
   ENV_TERMINAL_REPLAY_BYTES,
@@ -21,6 +22,7 @@ import {
   resolveRpcTimeoutMs,
   resolveStartupTiming,
   resolveSubagentLimit,
+  resolveSubagentModelRequired,
   resolveSubagents,
   resolveTerminalReplay,
   resolveWarmSpareMaxAgeMs,
@@ -172,6 +174,18 @@ describe('resolveSubagentLimit', () => {
     for (const value of ['-1', '2.5', 'many', '99999999999999999999']) {
       expect(() => resolveSubagentLimit({ [ENV_SUBAGENT_LIMIT]: value })).toThrow(`${ENV_SUBAGENT_LIMIT} must be a whole number, 0 for no limit`)
     }
+  })
+})
+
+describe('resolveSubagentModelRequired', () => {
+  it('is off when unset, empty or 0, on at 1, and refuses any other value', () => {
+    expect(resolveSubagentModelRequired({})).toBe(false)
+    expect(resolveSubagentModelRequired({ [ENV_SUBAGENT_MODEL_REQUIRED]: '' })).toBe(false)
+    expect(resolveSubagentModelRequired({ [ENV_SUBAGENT_MODEL_REQUIRED]: '0' })).toBe(false)
+    expect(resolveSubagentModelRequired({ [ENV_SUBAGENT_MODEL_REQUIRED]: '1' })).toBe(true)
+    expect(() => resolveSubagentModelRequired({ [ENV_SUBAGENT_MODEL_REQUIRED]: 'true' })).toThrow(
+      `${ENV_SUBAGENT_MODEL_REQUIRED} must be 0, 1 or unset`,
+    )
   })
 })
 

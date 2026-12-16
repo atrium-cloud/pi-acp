@@ -21,6 +21,7 @@ The release is a single executable, `pi-acp`; put it on PATH or point your ACP c
 - `PI_ACP_IDLE_TIMEOUT_MS`: stops a session's Pi subprocess once the session has had no request in flight for this long, and relaunches it on the session's next prompt, config change or load; off when unset.
 - `PI_ACP_SUBAGENTS`: set to `0`, sessions get no subagent tools; unset or `1`, a session's agent can start subagents; a launch env request sets or unsets it like any other variable, for sessions started afterward.
 - `PI_ACP_SUBAGENT_LIMIT`: how many subagents one session runs at once; default 5, and `0` lifts the limit; a launch env request sets or unsets it for every subagent started afterward, in open sessions too.
+- `PI_ACP_SUBAGENT_MODEL_REQUIRED`: set to `1`, the agent must name each subagent's model and thinking level, and asks the user when they have not said which; unset or `0`, a subagent takes the session's model and level unless the agent names others; a launch env request sets or unsets it for every subagent started afterward, in open sessions too.
 - `PI_TIMING`: Pi's own startup profiling switch; with it set to `1`, pi-acp also logs the Pi launch and a startup timing line for each session start and each wake to stderr.
 
 ## ACP support

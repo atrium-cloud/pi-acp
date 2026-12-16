@@ -196,6 +196,7 @@ describe('establishSession', () => {
       manualSessionTitles: false,
       subagents: true,
       subagentLimit: DEFAULT_SUBAGENT_LIMIT,
+      subagentModelRequired: false,
     }
     const established = await establishSession(
       { cwd: ABS_CWD, mcpServers: [] },

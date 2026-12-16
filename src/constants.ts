@@ -390,6 +390,11 @@ export const SUBAGENTS_OFF = '0'
 export const ENV_SUBAGENT_LIMIT = 'PI_ACP_SUBAGENT_LIMIT'
 export const DEFAULT_SUBAGENT_LIMIT = 5
 export const SUBAGENT_LIMIT_NONE = 0
+/** At `1`, `start_subagent` requires `model` and `thinking_level`; the extension
+ * reads it from the environment Pi inherits, the adapter from the launch env. */
+export const ENV_SUBAGENT_MODEL_REQUIRED = 'PI_ACP_SUBAGENT_MODEL_REQUIRED'
+export const SUBAGENT_MODEL_REQUIRED_ON = '1'
+export const SUBAGENT_MODEL_REQUIRED_OFF = '0'
 export const subagentLogLine = (sessionId: string, message: string): string =>
   `[${AGENT_NAME}] [${sessionId}] subagents: ${message}`
 
@@ -736,6 +741,17 @@ export function parseSubagentLimit(raw: string | undefined, fail: (message: stri
     throw fail(`${ENV_SUBAGENT_LIMIT} must be a whole number, ${SUBAGENT_LIMIT_NONE} for no limit`)
   }
   return limit
+}
+
+export function resolveSubagentModelRequired(env: NodeJS.ProcessEnv): boolean {
+  return parseSubagentModelRequired(env[ENV_SUBAGENT_MODEL_REQUIRED], (message) => new Error(message))
+}
+
+/** Off when unset, empty or `0`, on at `1`; any other value is refused through `fail`. */
+export function parseSubagentModelRequired(raw: string | undefined, fail: (message: string) => Error): boolean {
+  if (raw === undefined || raw === '' || raw === SUBAGENT_MODEL_REQUIRED_OFF) return false
+  if (raw === SUBAGENT_MODEL_REQUIRED_ON) return true
+  throw fail(`${ENV_SUBAGENT_MODEL_REQUIRED} must be ${SUBAGENT_MODEL_REQUIRED_OFF}, ${SUBAGENT_MODEL_REQUIRED_ON} or unset`)
 }
 
 export type ProviderModels = ReadonlyMap<string, ReadonlySet<string>>

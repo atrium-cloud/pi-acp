@@ -56,6 +56,7 @@ const INHERITED_LAUNCH_ENVIRONMENT: LaunchEnvironment = {
   manualSessionTitles: false,
   subagents: true,
   subagentLimit: DEFAULT_SUBAGENT_LIMIT,
+  subagentModelRequired: false,
 }
 
 export const defaultCreatePiClient: CreatePiClient = (options) => new PiRpcClient(options)

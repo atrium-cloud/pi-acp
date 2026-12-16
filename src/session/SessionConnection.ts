@@ -132,6 +132,8 @@ export interface LaunchEnvironment {
   readonly subagents: boolean
   /** `PI_ACP_SUBAGENT_LIMIT` as this env leaves it. */
   readonly subagentLimit: number
+  /** `PI_ACP_SUBAGENT_MODEL_REQUIRED` as this env leaves it. */
+  readonly subagentModelRequired: boolean
 }
 
 /** The `ctx.ui.input` dialog the subagent extension opens with a sentinel title. */

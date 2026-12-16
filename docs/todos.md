@@ -108,14 +108,17 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
     - Tools
         - A pi-acp-owned Pi extension registers four tools on a main session.
         - `start_subagent` starts a subagent on a task and returns its id at once.
+            - `title` names the subagent by its purpose in 3 to 5 words.
             - `model` and `thinking_level` are optional; a null one takes the main session's value at that moment.
             - A given model outside the main session's model option, or a level its model lacks, returns an error naming the valid values and starts nothing.
+            - With `PI_ACP_SUBAGENT_MODEL_REQUIRED=1` both are required: a missing model returns an error naming the valid models, and a missing level one naming the main session's levels for its own model, before anything starts.
         - `message_subagent` sends a follow-up to a subagent by id; its context carries over.
         - `list_subagents` returns each subagent's id, title and state.
         - `wait_subagent` blocks until a subagent finishes and returns its result.
             - With `interval`, it returns a snapshot of the running subagents after that many seconds, and the agent calls it again to keep waiting.
             - An `interval` below the floor is raised to it.
         - The tool guidance tells the agent to delegate through these tools, and to leave `model` and `thinking_level` null unless the user named them.
+            - With `PI_ACP_SUBAGENT_MODEL_REQUIRED=1` it tells the agent to always set both, asking the user when they have not said which.
     - Runtime
         - The adapter starts each subagent through the session path a main session uses, so the permission gate, MCP servers and launch env apply to it.
         - A tool's `execute` reaches the adapter through a sentinel `ctx.ui` request, the gate's channel.
@@ -139,7 +142,9 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
             - A `start_subagent` over the limit returns an error with the running count.
             - An idle subagent stays outside the count.
             - A turn a subagent's Pi starts on its own counts while it runs, and the limit cannot refuse it, since Pi already runs it.
-        - `_acpStack/launch_env` sets either: `PI_ACP_SUBAGENTS` for sessions launched afterward, the limit for subagents started afterward.
+        - `PI_ACP_SUBAGENT_MODEL_REQUIRED`: `1` makes `model` and `thinking_level` required; unset or `0` leaves them optional.
+            - The extension reads it from the env Pi inherits, so a session's Pi relaunched on a new launch env takes the new schema and guidance.
+        - `_acpStack/launch_env` sets each: `PI_ACP_SUBAGENTS` for sessions launched afterward, the limit and the model requirement for subagents started afterward.
     - ACP surface
         - `subagent_update` on the main session announces a subagent before any of its traffic.
         - A subagent's updates and permission requests carry its own `sessionId`, which is its Pi session id.

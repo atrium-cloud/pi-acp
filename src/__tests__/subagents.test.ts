@@ -9,6 +9,7 @@ import {
   BASH_EXIT_CUSTOM_TYPE,
   CONFIG_ID_THOUGHT_LEVEL,
   ENV_SUBAGENT_LIMIT,
+  ENV_SUBAGENT_MODEL_REQUIRED,
   ENV_SUBAGENTS,
   JSONRPC_INVALID_PARAMS,
   LAUNCH_ENV_METHOD,
@@ -19,6 +20,7 @@ import {
   PI_SESSION_ID_ARG,
   JSONRPC_INTERNAL_ERROR,
   PROTOCOL_VERSION,
+  SUBAGENT_MODEL_REQUIRED_ON,
   SUBAGENT_RESULT_MESSAGE_TYPE,
   SUBAGENT_RESULT_REPORT_TIMEOUT_MS,
   SUBAGENT_SENTINEL_PREFIX,
@@ -345,6 +347,23 @@ describe('start_subagent', () => {
     })
     expect(subagents[0]?.wasStopped()).toBe(true)
     expect(subagents[0]?.calls.map((call) => call['type'])).not.toContain('prompt')
+  })
+
+  it('refuses a start missing its model or level before any spawn once a launch env requires them, naming the valid values', async () => {
+    const { fixture, main, subagents } = await startScenario({ subagentSpec: { levels: [TEST_THINKING_LEVEL, HIGH_LEVEL] } })
+    announceStarts(main, ['tc-1'])
+    announce(main, 'tc-2', SUBAGENT_TOOL_START, startArgs({ model: OTHER_MODEL_VALUE }))
+    announce(main, 'tc-3', SUBAGENT_TOOL_START, startArgs({ model: OTHER_MODEL_VALUE, thinking_level: HIGH_LEVEL }))
+    await fixture.client.request(LAUNCH_ENV_METHOD, { env: { [ENV_SUBAGENT_MODEL_REQUIRED]: SUBAGENT_MODEL_REQUIRED_ON }, unset: [], hideProviders: [] })
+
+    expect(valueOf(await start(main, 'tc-1'))).toEqual({
+      error: `${SUBAGENT_TOOL_START}: model is required; valid models: anthropic/claude-sonnet-5, ${OTHER_MODEL_VALUE}`,
+    })
+    expect(valueOf(await start(main, 'tc-2'))).toEqual({
+      error: `${SUBAGENT_TOOL_START}: thinking_level is required; the levels depend on the model, and this session's model "anthropic/claude-sonnet-5" has: ${TEST_THINKING_LEVEL}, ${HIGH_LEVEL}`,
+    })
+    expect(subagents).toHaveLength(0)
+    expect(valueOf(await start(main, 'tc-3'))).toEqual({ subagentId: 'sub-1', title: TITLE })
   })
 
   it('refuses a start past the limit with the running count, and a limit of 0 lifts it', async () => {

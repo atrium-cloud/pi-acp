@@ -2,10 +2,12 @@ import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { basename } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import {
+  ENV_SUBAGENT_MODEL_REQUIRED,
   SUBAGENT_EXTENSION_FILENAME,
+  SUBAGENT_MODEL_REQUIRED_ON,
   SUBAGENT_RESULT_MESSAGE_TYPE,
   SUBAGENT_SENTINEL_PREFIX,
   SUBAGENT_TOOL_LIST,
@@ -157,11 +159,26 @@ describe('announced subagent tool arguments', () => {
 })
 
 describe('start_subagent tool', () => {
-  it('registers its schema with task and title required', () => {
+  it('registers its schema with task and title required, asking for a 3 to 5 word title', () => {
     const tool = loadExtension().tools.get(SUBAGENT_TOOL_START)
     expect(tool?.parameters.required).toEqual(['task', 'title'])
     expect(Object.keys(tool?.parameters.properties ?? {})).toEqual(['task', 'title', 'model', 'thinking_level'])
+    expect(tool?.parameters.properties['title']).toMatchObject({ description: expect.stringContaining('3 to 5 words naming the subagent by its purpose') })
+    expect(tool?.promptGuidelines.join(' ')).toContain('Title each subagent in 3 to 5 words naming its purpose')
     expect(tool?.promptGuidelines.join(' ')).toContain('Leave model and thinking_level unset unless the user named them.')
+  })
+
+  it('requires model and thinking_level when the env Pi inherits says so', () => {
+    vi.stubEnv(ENV_SUBAGENT_MODEL_REQUIRED, SUBAGENT_MODEL_REQUIRED_ON)
+    try {
+      const tool = loadExtension().tools.get(SUBAGENT_TOOL_START)
+      expect(tool?.parameters.required).toEqual(['task', 'title', 'model', 'thinking_level'])
+      const guidelines = tool?.promptGuidelines.join(' ')
+      expect(guidelines).toContain('Always set model and thinking_level; if the user has not said which to use, ask them.')
+      expect(guidelines).not.toContain('Leave model and thinking_level unset')
+    } finally {
+      vi.unstubAllEnvs()
+    }
   })
 
   it("asks the adapter with the call's sentinel and signal, and returns the started subagent", async () => {

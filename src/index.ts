@@ -19,6 +19,7 @@ import {
   resolveRpcTimeoutMs,
   resolveStartupTiming,
   resolveSubagentLimit,
+  resolveSubagentModelRequired,
   resolveSubagents,
   resolveTerminalReplay,
   resolveWarmSpareMaxAgeMs,
@@ -99,6 +100,7 @@ async function main(): Promise<void> {
     manualSessionTitles: resolveManualSessionTitles(process.env),
     subagents: resolveSubagents(process.env),
     subagentLimit: resolveSubagentLimit(process.env),
+    subagentModelRequired: resolveSubagentModelRequired(process.env),
     terminalReplay: resolveTerminalReplay(process.env),
     // The subprocess inherits this environment, so both sides resolve the same
     // store; a later env change does not move it under a running adapter.
