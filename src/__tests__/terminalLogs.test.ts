@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from '@earendil-works/pi-coding-agent'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { TERMINAL_CHUNK_MAX_BYTES, TERMINAL_REPLAY_BYTES_DEFAULT, TERMINAL_REPLAY_LINES_DEFAULT } from '../constants.js'
+import { DEFAULT_TERMINAL_REPLAY, TERMINAL_CHUNK_MAX_BYTES, TERMINAL_REPLAY_BYTES_DEFAULT, TERMINAL_REPLAY_LINES_DEFAULT } from '../constants.js'
 import { readLogForReplay, TerminalLogs } from '../session/terminalLogs.js'
 
 const TEMP_PREFIX = 'pi-acp-terminal-logs-'
@@ -106,6 +106,7 @@ describe('TerminalLogs', () => {
 
 describe('readLogForReplay', () => {
   const tail = (lines: number, bytes = TERMINAL_REPLAY_BYTES_DEFAULT) => ({ mode: 'tail', lines, bytes }) as const
+  const FULL = { ...DEFAULT_TERMINAL_REPLAY, mode: 'full' } as const
 
   it("defaults its byte cap to the limit of Pi's own tail truncation", () => {
     expect(TERMINAL_REPLAY_BYTES_DEFAULT).toBe(DEFAULT_MAX_BYTES)
@@ -116,7 +117,7 @@ describe('readLogForReplay', () => {
     writeFileSync(logPath, 'a\nb\nc\n')
     expect(readLogForReplay(logPath, tail(2), SESSION_ID)).toEqual(['b\nc\n'])
     expect(readLogForReplay(logPath, tail(5), SESSION_ID)).toEqual(['a\nb\nc\n'])
-    expect(readLogForReplay(logPath, { mode: 'full' }, SESSION_ID)).toEqual(['a\nb\nc\n'])
+    expect(readLogForReplay(logPath, FULL,SESSION_ID)).toEqual(['a\nb\nc\n'])
     writeFileSync(logPath, 'a\nb\nc')
     expect(readLogForReplay(logPath, tail(2), SESSION_ID)).toEqual(['b\nc'])
   })
@@ -138,13 +139,13 @@ describe('readLogForReplay', () => {
   it('stops at the bytes a tailer has sent, taking the last lines within them', () => {
     writeFileSync(logPath, 'a\nb\nc\n')
     expect(readLogForReplay(logPath, tail(1), SESSION_ID, 4)).toEqual(['b\n'])
-    expect(readLogForReplay(logPath, { mode: 'full' }, SESSION_ID, 4)).toEqual(['a\nb\n'])
+    expect(readLogForReplay(logPath, FULL,SESSION_ID, 4)).toEqual(['a\nb\n'])
   })
 
   it('reads an empty log as no chunks and a missing one as undefined, quietly', () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-    expect(readLogForReplay(logPath, { mode: 'full' }, SESSION_ID)).toEqual([])
-    expect(readLogForReplay(join(dir, 'gone.log'), { mode: 'full' }, SESSION_ID)).toBeUndefined()
+    expect(readLogForReplay(logPath, FULL,SESSION_ID)).toEqual([])
+    expect(readLogForReplay(join(dir, 'gone.log'), FULL,SESSION_ID)).toBeUndefined()
     expect(error).not.toHaveBeenCalled()
   })
 
@@ -152,7 +153,7 @@ describe('readLogForReplay', () => {
     // Two-byte characters with one ASCII byte in front, so every cap boundary cuts a character.
     const text = `x${'é'.repeat(TERMINAL_CHUNK_MAX_BYTES)}`
     writeFileSync(logPath, text)
-    const chunks = readLogForReplay(logPath, { mode: 'full' }, SESSION_ID) ?? []
+    const chunks = readLogForReplay(logPath, FULL,SESSION_ID) ?? []
     expect(chunks).toHaveLength(3)
     expect(chunks.join('')).toBe(text)
     expect(chunks.join('')).not.toContain('�')

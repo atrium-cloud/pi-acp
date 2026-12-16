@@ -136,6 +136,8 @@ export interface LaunchEnvironment {
   readonly subagentLimit: number
   /** `PI_ACP_SUBAGENT_MODEL_REQUIRED` as this env leaves it. */
   readonly subagentModelRequired: boolean
+  /** `PI_ACP_TERMINAL_REPLAY` and its caps as this env leaves them, read at each replay. */
+  readonly terminalReplay: TerminalReplay
 }
 
 /** The `ctx.ui.input` dialog the subagent extension opens with a sentinel title. */
@@ -348,7 +350,6 @@ export class SessionConnection {
   private readonly steerLedger = new SteerLedger<SteerOwner>()
   /** Key commands awaiting their ack; Pi reports a stored entry before it. */
   private readonly keyRecords = new Set<KeyRecord>()
-  private readonly terminalReplay: TerminalReplay
   /** Its deltas go out through `emit`, the sink the turn sends through, so they
    * keep their place among the turn's own updates. */
   private readonly terminalLogs = new TerminalLogs({
@@ -384,7 +385,6 @@ export class SessionConnection {
     /** A subagent's session: the adapter names it whatever the client's setting,
      * since its stored name is how the subagent is found again by title. */
     adapterTitled?: boolean | undefined
-    terminalReplay: TerminalReplay
   }) {
     this.sink = init.sink
     this.cwd = init.cwd
@@ -402,7 +402,6 @@ export class SessionConnection {
     this.referableSubagents =
       init.clientSupportsSubagents && subagentHost !== undefined ? (sessionId) => subagentHost.isAnnounced(this, sessionId) : undefined
     this.adapterTitled = init.adapterTitled === true
-    this.terminalReplay = init.terminalReplay
   }
 
   attach(launched: LaunchedPi): void {
@@ -620,8 +619,9 @@ export class SessionConnection {
       const exit = this.readBashExitEntry(entry)
       if (exit !== undefined && !this.backgroundTerminals.has(exit.toolCallId)) exits.set(exit.toolCallId, exit.exitCode)
     }
+    const terminalReplay = this.launchEnvironment().terminalReplay
     return {
-      readLog: (path) => readLogForReplay(path, this.terminalReplay, this.sessionId, this.terminalLogs.sentBytes(path)),
+      readLog: (path) => readLogForReplay(path, terminalReplay, this.sessionId, this.terminalLogs.sentBytes(path)),
       exits,
       running: new Set(this.backgroundTerminals.keys()),
     }

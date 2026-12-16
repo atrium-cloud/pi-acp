@@ -61,6 +61,7 @@ Shell tools (`bash`, `powershell`) render as terminal entries via the Zed `_meta
         - Whole last lines are kept while they fit; a last line alone over the byte cap keeps its tail, from a UTF-8 character boundary.
         - The log is scanned backwards in blocks, never read whole.
     - `PI_ACP_TERMINAL_REPLAY=full` replays the whole log.
+    - The mode and caps are read from the launch env at each load, so a launch env request changes them for open sessions.
     - A call whose log is gone replays its result text.
     - A backgrounded call replays its stored exit entry as `terminal_exit`, nothing while its process still runs, and a null `exit_code` otherwise.
     - A running terminal replays what its tailer has sent; live output and exits wait for the replay and follow it.

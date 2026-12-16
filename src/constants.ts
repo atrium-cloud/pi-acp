@@ -222,7 +222,8 @@ export const SHELL_SUCCESS_EXIT_CODE = 0
 export const TERMINAL_LOG_POLL_MS = 250
 /** The most a single delta carries, so one burst of output never becomes one huge frame. */
 export const TERMINAL_CHUNK_MAX_BYTES = 1_048_576
-/** How much of each log `session/load` replays: `tail` (the last lines) or `full`. */
+/** How much of each log `session/load` replays: `tail` (the last lines) or `full`.
+ * Read from the launch env at each load, so a launch env request changes it live. */
 export const ENV_TERMINAL_REPLAY = 'PI_ACP_TERMINAL_REPLAY'
 export const ENV_TERMINAL_REPLAY_LINES = 'PI_ACP_TERMINAL_REPLAY_LINES'
 export const ENV_TERMINAL_REPLAY_BYTES = 'PI_ACP_TERMINAL_REPLAY_BYTES'
@@ -232,9 +233,14 @@ export const ENV_TERMINAL_REPLAY_BYTES = 'PI_ACP_TERMINAL_REPLAY_BYTES'
 export const TERMINAL_REPLAY_LINES_DEFAULT = 2_000
 export const TERMINAL_REPLAY_BYTES_DEFAULT = 51_200
 export const TERMINAL_REPLAY_MODES = ['tail', 'full'] as const
-export type TerminalReplay =
-  | { readonly mode: 'tail'; readonly lines: number; readonly bytes: number }
-  | { readonly mode: 'full' }
+export type TerminalReplayMode = (typeof TERMINAL_REPLAY_MODES)[number]
+/** The caps apply in `tail` mode only; each setting is kept apart so a launch env
+ * request can change one and keep the others. */
+export interface TerminalReplay {
+  readonly mode: TerminalReplayMode
+  readonly lines: number
+  readonly bytes: number
+}
 export const DEFAULT_TERMINAL_REPLAY: TerminalReplay = {
   mode: 'tail',
   lines: TERMINAL_REPLAY_LINES_DEFAULT,
@@ -671,23 +677,45 @@ export function resolveBashAutoBackgroundSeconds(env: NodeJS.ProcessEnv): number
 
 /** `tail` with the default caps when unset or empty; the caps are validated in either mode. */
 export function resolveTerminalReplay(env: NodeJS.ProcessEnv): TerminalReplay {
-  const lines = readReplayCap(env, ENV_TERMINAL_REPLAY_LINES, 'lines') ?? TERMINAL_REPLAY_LINES_DEFAULT
-  const bytes = readReplayCap(env, ENV_TERMINAL_REPLAY_BYTES, 'bytes') ?? TERMINAL_REPLAY_BYTES_DEFAULT
-  const raw = env[ENV_TERMINAL_REPLAY]?.trim()
-  if (raw === undefined || raw === '') return { mode: 'tail', lines, bytes }
-  const mode = TERMINAL_REPLAY_MODES.find((candidate) => candidate === raw)
-  if (mode === undefined) throw new Error(`${ENV_TERMINAL_REPLAY}="${raw}" must be one of ${TERMINAL_REPLAY_MODES.join(', ')}`)
-  return mode === 'full' ? { mode } : { mode, lines, bytes }
+  const fail = (message: string): Error => new Error(message)
+  return {
+    mode: parseTerminalReplayMode(env[ENV_TERMINAL_REPLAY], fail),
+    lines: parseTerminalReplayLines(env[ENV_TERMINAL_REPLAY_LINES], fail),
+    bytes: parseTerminalReplayBytes(env[ENV_TERMINAL_REPLAY_BYTES], fail),
+  }
 }
 
-function readReplayCap(env: NodeJS.ProcessEnv, name: string, unit: string): number | undefined {
-  const raw = env[name]?.trim()
-  if (raw === undefined || raw === '') return undefined
-  const value = Number(raw)
-  if (!/^\d+$/.test(raw) || value <= 0 || !Number.isSafeInteger(value)) {
-    throw new Error(`${name}="${raw}" must be a whole number of ${unit} greater than zero`)
+// Each takes its default when unset or empty, and refuses anything else it cannot
+// read through `fail`, never quoting the value, as a launch env refusal must not.
+
+export function parseTerminalReplayMode(raw: string | undefined, fail: (message: string) => Error): TerminalReplayMode {
+  const value = raw?.trim()
+  if (value === undefined || value === '') return DEFAULT_TERMINAL_REPLAY.mode
+  const mode = TERMINAL_REPLAY_MODES.find((candidate) => candidate === value)
+  if (mode === undefined) throw fail(`${ENV_TERMINAL_REPLAY} must be one of ${TERMINAL_REPLAY_MODES.join(', ')}`)
+  return mode
+}
+
+export function parseTerminalReplayLines(raw: string | undefined, fail: (message: string) => Error): number {
+  return parseReplayCap(raw, { name: ENV_TERMINAL_REPLAY_LINES, unit: 'lines', fallback: TERMINAL_REPLAY_LINES_DEFAULT }, fail)
+}
+
+export function parseTerminalReplayBytes(raw: string | undefined, fail: (message: string) => Error): number {
+  return parseReplayCap(raw, { name: ENV_TERMINAL_REPLAY_BYTES, unit: 'bytes', fallback: TERMINAL_REPLAY_BYTES_DEFAULT }, fail)
+}
+
+function parseReplayCap(
+  raw: string | undefined,
+  cap: { readonly name: string; readonly unit: string; readonly fallback: number },
+  fail: (message: string) => Error,
+): number {
+  const value = raw?.trim()
+  if (value === undefined || value === '') return cap.fallback
+  const count = Number(value)
+  if (!WHOLE_NUMBER_PATTERN.test(value) || count <= 0 || !Number.isSafeInteger(count)) {
+    throw fail(`${cap.name} must be a whole number of ${cap.unit} greater than zero`)
   }
-  return value
+  return count
 }
 
 export function resolveStartupTiming(env: NodeJS.ProcessEnv): boolean {

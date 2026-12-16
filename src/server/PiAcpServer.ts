@@ -37,11 +37,15 @@ import {
   CATALOG_REFRESH_INTERVAL_MS,
   CATALOG_REFRESH_STARTUP_DELAY_MS,
   DEFAULT_SUBAGENT_LIMIT,
+  DEFAULT_TERMINAL_REPLAY,
   ENV_MANUAL_SESSION_TITLES,
   ENV_PROVIDER_MODELS,
   ENV_SUBAGENT_LIMIT,
   ENV_SUBAGENT_MODEL_REQUIRED,
   ENV_SUBAGENTS,
+  ENV_TERMINAL_REPLAY,
+  ENV_TERMINAL_REPLAY_BYTES,
+  ENV_TERMINAL_REPLAY_LINES,
   FORK_INSTRUCTIONS_ENTRY_TYPE,
   FORK_INSTRUCTIONS_MAX_BYTES,
   FORK_TRIM_NOTICE_ENTRY_TYPE,
@@ -64,6 +68,9 @@ import {
   parseSubagentLimit,
   parseSubagentModelRequired,
   parseSubagents,
+  parseTerminalReplayBytes,
+  parseTerminalReplayLines,
+  parseTerminalReplayMode,
   PROTOCOL_VERSION,
   type ProviderModels,
   SESSION_ENTRY_TYPE_HEADER,
@@ -147,7 +154,8 @@ export interface PiAcpServerOptions {
    * sets or unsets it; absent leaves automatic naming on. */
   readonly manualSessionTitles?: boolean | undefined
   readonly logStartupTiming: boolean
-  /** How much of each shell log `session/load` replays; absent replays the default tail. */
+  /** The start-time `PI_ACP_TERMINAL_REPLAY` and its caps, kept until a launch env
+   * request sets or unsets them; absent replays the default tail. */
   readonly terminalReplay?: TerminalReplay | undefined
   /** Injectable for tests; defaults to spawning a real Pi RPC subprocess. */
   readonly createPiClient?: CreatePiClient | undefined
@@ -230,6 +238,7 @@ export class PiAcpServer {
       subagents: options.subagents !== false,
       subagentLimit: options.subagentLimit ?? DEFAULT_SUBAGENT_LIMIT,
       subagentModelRequired: options.subagentModelRequired === true,
+      terminalReplay: options.terminalReplay ?? DEFAULT_TERMINAL_REPLAY,
     }
     const subagentRuntime = options.subagentRuntime
     this.subagents =
@@ -800,7 +809,6 @@ export class PiAcpServer {
       hiddenCommands: this.options.hiddenCommands,
       launchEnvironment: () => this.launchEnvironment,
       logStartupTiming: this.options.logStartupTiming,
-      terminalReplay: this.options.terminalReplay,
       createPiClient: this.options.createPiClient,
       onSelfStartedTurn: this.selfStartedTurnHook,
       subagentExtensionPath: this.options.subagentRuntime?.extensionPath,
@@ -822,13 +830,14 @@ export class PiAcpServer {
 /** All three keys are required, and each replaces its whole part of the state.
  * The params carry key material, so a refusal names the key and never a value.
  * A setting the adapter reads (`PI_ACP_PROVIDER_MODELS`, `PI_ACP_MANUAL_SESSION_TITLES`,
- * `PI_ACP_SUBAGENTS`, `PI_ACP_SUBAGENT_LIMIT`, `PI_ACP_SUBAGENT_MODEL_REQUIRED`) in
- * neither `env` nor `unset` keeps its start-time value; one in `unset` takes its default. */
+ * `PI_ACP_SUBAGENTS`, `PI_ACP_SUBAGENT_LIMIT`, `PI_ACP_SUBAGENT_MODEL_REQUIRED`,
+ * `PI_ACP_TERMINAL_REPLAY` and its caps) in neither `env` nor `unset` keeps its
+ * start-time value; one in `unset` takes its default. */
 function parseLaunchEnvRequest(
   params: unknown,
   inherited: Pick<
     PiAcpServerOptions,
-    'providerModels' | 'manualSessionTitles' | 'subagents' | 'subagentLimit' | 'subagentModelRequired'
+    'providerModels' | 'manualSessionTitles' | 'subagents' | 'subagentLimit' | 'subagentModelRequired' | 'terminalReplay'
   >,
 ): LaunchEnvironment {
   const record: Record<string, unknown> = isRecord(params) ? params : {}
@@ -844,6 +853,7 @@ function parseLaunchEnvRequest(
   // Each parse reads an absent value as the setting's default.
   const setting = <T>(name: string, parse: (raw: string | undefined, fail: typeof refuse) => T, startTime: T): T =>
     Object.hasOwn(env, name) ? parse(env[name], refuse) : unset.includes(name) ? parse(undefined, refuse) : startTime
+  const startTimeReplay = inherited.terminalReplay ?? DEFAULT_TERMINAL_REPLAY
   return {
     env,
     unset,
@@ -853,6 +863,11 @@ function parseLaunchEnvRequest(
     subagents: setting(ENV_SUBAGENTS, parseSubagents, inherited.subagents !== false),
     subagentLimit: setting(ENV_SUBAGENT_LIMIT, parseSubagentLimit, inherited.subagentLimit ?? DEFAULT_SUBAGENT_LIMIT),
     subagentModelRequired: setting(ENV_SUBAGENT_MODEL_REQUIRED, parseSubagentModelRequired, inherited.subagentModelRequired === true),
+    terminalReplay: {
+      mode: setting(ENV_TERMINAL_REPLAY, parseTerminalReplayMode, startTimeReplay.mode),
+      lines: setting(ENV_TERMINAL_REPLAY_LINES, parseTerminalReplayLines, startTimeReplay.lines),
+      bytes: setting(ENV_TERMINAL_REPLAY_BYTES, parseTerminalReplayBytes, startTimeReplay.bytes),
+    },
   }
 }
 

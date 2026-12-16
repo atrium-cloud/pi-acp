@@ -22,6 +22,7 @@ import {
   bashLogDir,
   BUILTIN_COMMANDS,
   CURSOR_ID_PREFIX,
+  ENV_TERMINAL_REPLAY,
   FORK_INSTRUCTIONS_ENTRY_TYPE,
   FORK_INSTRUCTIONS_MAX_BYTES,
   FORK_TRIM_ARGUMENT_MARKER,
@@ -32,6 +33,7 @@ import {
   forkTrimNotice,
   JSONRPC_INTERNAL_ERROR,
   JSONRPC_INVALID_PARAMS,
+  LAUNCH_ENV_METHOD,
   PI_SESSION_ARG,
   PROMPT_KEY_ENTRY_TYPE,
   PROTOCOL_VERSION,
@@ -401,7 +403,7 @@ describe('session/load', () => {
     ])
   })
 
-  it('replays a shell call from its log, as many last lines as the server is set to', async () => {
+  it('replays a shell call from its log, as many last lines as the server is set to, and all of it once a launch env sets full', async () => {
     const logPath = join(root, 'sh-1.log')
     writeFileSync(logPath, 'compiling\nbuilt\n')
     const messages = [
@@ -433,6 +435,21 @@ describe('session/load', () => {
     })
     // No backgrounded call and no cursors, so the session tree is never read.
     expect(fake.calls.some((call) => call['type'] === 'get_entries')).toBe(false)
+
+    const replayEnv = (mode: string) => ({ env: { [ENV_TERMINAL_REPLAY]: mode }, unset: [], hideProviders: [] })
+    expect(() => server.parseLaunchEnvironment(replayEnv('head'))).toThrow(
+      expect.objectContaining({ code: JSONRPC_INVALID_PARAMS, message: `${LAUNCH_ENV_METHOD}: env ${ENV_TERMINAL_REPLAY} must be one of tail, full` }),
+    )
+    server.setLaunchEnvironment(server.parseLaunchEnvironment(replayEnv('full')))
+    notify.mockClear()
+    await server.loadSession({ params: { sessionId: SESSION_ID, cwd: CWD, mcpServers: [] }, sink })
+
+    const replayed = notify.mock.calls.map((call) => (call as unknown[])[1] as acp.SessionNotification)
+    expect(replayed.find(({ update }) => update.sessionUpdate === 'tool_call_update')?.update).toEqual({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'sh',
+      _meta: { terminal_output: { terminal_id: 'sh', data: 'compiling\nbuilt\n' } },
+    })
   })
 
   it('replays a backgrounded shell call with the exit its entry stored', async () => {

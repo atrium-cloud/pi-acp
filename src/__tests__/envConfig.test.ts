@@ -124,15 +124,19 @@ describe('resolveTerminalReplay', () => {
     expect(
       resolveTerminalReplay({ [ENV_TERMINAL_REPLAY]: ' tail ', [ENV_TERMINAL_REPLAY_LINES]: '50', [ENV_TERMINAL_REPLAY_BYTES]: ' 4096 ' }),
     ).toEqual({ mode: 'tail', lines: 50, bytes: 4_096 })
-    expect(resolveTerminalReplay({ [ENV_TERMINAL_REPLAY]: 'full' })).toEqual({ mode: 'full' })
+    expect(resolveTerminalReplay({ [ENV_TERMINAL_REPLAY]: 'full' })).toEqual({
+      mode: 'full',
+      lines: TERMINAL_REPLAY_LINES_DEFAULT,
+      bytes: TERMINAL_REPLAY_BYTES_DEFAULT,
+    })
   })
 
   it('rejects an unknown mode, and zero or a fraction of lines or bytes in either mode, naming the setting', () => {
-    expect(() => resolveTerminalReplay({ [ENV_TERMINAL_REPLAY]: 'head' })).toThrow(`${ENV_TERMINAL_REPLAY}="head" must be one of tail, full`)
+    expect(() => resolveTerminalReplay({ [ENV_TERMINAL_REPLAY]: 'head' })).toThrow(`${ENV_TERMINAL_REPLAY} must be one of tail, full`)
     expect(() => resolveTerminalReplay({ [ENV_TERMINAL_REPLAY_LINES]: '0' })).toThrow(ENV_TERMINAL_REPLAY_LINES)
     expect(() => resolveTerminalReplay({ [ENV_TERMINAL_REPLAY]: 'full', [ENV_TERMINAL_REPLAY_LINES]: '1.5' })).toThrow(/whole number/)
     expect(() => resolveTerminalReplay({ [ENV_TERMINAL_REPLAY_BYTES]: '0' })).toThrow(
-      `${ENV_TERMINAL_REPLAY_BYTES}="0" must be a whole number of bytes greater than zero`,
+      `${ENV_TERMINAL_REPLAY_BYTES} must be a whole number of bytes greater than zero`,
     )
     expect(() => resolveTerminalReplay({ [ENV_TERMINAL_REPLAY]: 'full', [ENV_TERMINAL_REPLAY_BYTES]: '50KB' })).toThrow(ENV_TERMINAL_REPLAY_BYTES)
   })

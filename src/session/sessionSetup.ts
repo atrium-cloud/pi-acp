@@ -26,7 +26,6 @@ import {
   PI_SESSION_DIR_ARG,
   PI_SESSION_ID_ARG,
   PROMPT_KEY_COMMAND,
-  type TerminalReplay,
 } from '../constants.js'
 import type { McpServerSpec } from '../mcp/servers.js'
 import { translateMcpServers } from '../mcp/servers.js'
@@ -57,6 +56,7 @@ const INHERITED_LAUNCH_ENVIRONMENT: LaunchEnvironment = {
   subagents: true,
   subagentLimit: DEFAULT_SUBAGENT_LIMIT,
   subagentModelRequired: false,
+  terminalReplay: DEFAULT_TERMINAL_REPLAY,
 }
 
 export const defaultCreatePiClient: CreatePiClient = (options) => new PiRpcClient(options)
@@ -113,8 +113,6 @@ export interface SessionSetupDeps {
    * one; absent launches on the adapter's own env, hiding nothing. */
   readonly launchEnvironment?: (() => LaunchEnvironment) | undefined
   readonly logStartupTiming: boolean
-  /** How much of each shell log `session/load` replays; absent replays the default tail. */
-  readonly terminalReplay?: TerminalReplay | undefined
   /** Injectable for tests; defaults to spawning a real Pi RPC subprocess. */
   readonly createPiClient?: CreatePiClient | undefined
   /** Told of each turn Pi starts with no prompt, in any session these deps set up. */
@@ -183,7 +181,6 @@ export async function establishSession(
     onSelfStartedTurn: deps.onSelfStartedTurn,
     subagentHost: deps.subagentHost,
     adapterTitled: deps.subagentSessionDir !== undefined,
-    terminalReplay: deps.terminalReplay ?? DEFAULT_TERMINAL_REPLAY,
   })
   const target: LaunchTarget =
     mode.kind === 'open'

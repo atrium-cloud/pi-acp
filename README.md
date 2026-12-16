@@ -47,7 +47,7 @@ Every session's and subagent's `bash` tool can run a command in the background: 
 Each shell call's terminal streams its complete output, also after the call completes, until its process exits. A session with a running background process keeps its Pi subprocess up through `PI_ACP_IDLE_TIMEOUT_MS`.
 
 - `PI_ACP_BASH_AUTO_BACKGROUND_SECONDS`: seconds a command runs before it moves to the background; default 120, `0` turns this off.
-- `PI_ACP_TERMINAL_REPLAY`: how much of each shell call's output `session/load` replays, `tail` (the default) or `full`.
+- `PI_ACP_TERMINAL_REPLAY`: how much of each shell call's output `session/load` replays, `tail` (the default) or `full`; a launch env request sets or unsets it and both caps for every load afterward, in open sessions too.
 - `PI_ACP_TERMINAL_REPLAY_LINES`: the most lines `tail` replays from the end of each output; default 2000.
 - `PI_ACP_TERMINAL_REPLAY_BYTES`: the most bytes `tail` replays from the end of each output; default 51200 (50 KiB). The smaller of the two caps applies, as in Pi's own truncated output.
 

@@ -12,6 +12,7 @@ import {
   CONFIG_ID_MODEL,
   CONFIG_ID_THOUGHT_LEVEL,
   DEFAULT_SUBAGENT_LIMIT,
+  DEFAULT_TERMINAL_REPLAY,
   ENV_MCP_SERVERS,
   extensionNotifyLogLine,
   JSONRPC_INVALID_PARAMS,
@@ -197,6 +198,7 @@ describe('establishSession', () => {
       subagents: true,
       subagentLimit: DEFAULT_SUBAGENT_LIMIT,
       subagentModelRequired: false,
+      terminalReplay: DEFAULT_TERMINAL_REPLAY,
     }
     const established = await establishSession(
       { cwd: ABS_CWD, mcpServers: [] },

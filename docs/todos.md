@@ -592,6 +592,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - `PI_ACP_TERMINAL_REPLAY_BYTES`: the most bytes `tail` replays from the end of each log; default 50 KiB, Pi's byte limit of that block.
             - The smaller cap applies, as in Pi's `truncateTail`: whole last lines while they fit, or the tail of a last line over the byte cap, from a character boundary.
         - A malformed value of any of the four fails startup.
+        - `_acpStack/launch_env` sets or unsets the replay mode and caps for every `session/load` afterward, open sessions included; a malformed one is refused with `-32602`.
         - The live stream is complete under either replay value.
     - ACP surface on v1 (contract in docs/refs.md, Terminal entries)
         - A shell call whose first partial result names a log streams from that log.
