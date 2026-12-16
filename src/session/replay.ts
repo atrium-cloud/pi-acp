@@ -1,10 +1,11 @@
 import type { ContentBlock, SessionUpdate } from '@agentclientprotocol/sdk/unstable'
 
-import { SUBAGENT_RESULT_MESSAGE_TYPE, SUBAGENT_TOOL_START } from '../constants.js'
+import { PLAN_TOOL, SUBAGENT_RESULT_MESSAGE_TYPE, SUBAGENT_TOOL_START } from '../constants.js'
 import type { RpcResponse } from '../pi/types.js'
 import { ChunkMessageIds, forkCursorUpdate } from '../turn/cursors.js'
 import {
   isShellTool,
+  planOfToolResult,
   readableThinking,
   shellLog,
   terminalChunk,
@@ -166,8 +167,13 @@ function replayInto(
   shell: ReplayShell | undefined,
 ): void {
   const resultIds = new Set<string>()
+  // The adapter's plan tool calls, by the plans they set; each replays as its plan alone.
+  const plans = new Map<string, SessionUpdate>()
   for (const message of messages) {
-    if (message.role === 'toolResult') resultIds.add(message.toolCallId)
+    if (message.role !== 'toolResult') continue
+    resultIds.add(message.toolCallId)
+    const plan = message.toolName === PLAN_TOOL ? planOfToolResult(toolResultPayload(message), message.isError) : undefined
+    if (plan !== undefined) plans.set(message.toolCallId, plan)
   }
 
   // The tool input, cached by id for the end update: an edit's diff is built from
@@ -208,7 +214,7 @@ function replayInto(
               toolCallArgs.set(block.id, block.arguments)
               // A call with no result in the history that is not running never
               // finished, and ACP has no terminal state for that, so it is left out.
-              if (resultIds.has(block.id) || runningToolCallIds.has(block.id)) {
+              if (!plans.has(block.id) && (resultIds.has(block.id) || runningToolCallIds.has(block.id))) {
                 emit(toolCallStarted({ toolCallId: block.id, toolName: block.name, args: block.arguments }, cwd))
               }
               break
@@ -221,6 +227,12 @@ function replayInto(
         // A result whose call fell before the compaction cut was never announced;
         // an update for an unknown id is a protocol error on the client side.
         if (!toolCallArgs.has(message.toolCallId)) break
+        const plan = plans.get(message.toolCallId)
+        if (plan !== undefined) {
+          emit(plan)
+          toolCallArgs.delete(message.toolCallId)
+          break
+        }
         const result = toolResultPayload(message)
         const logChunks = isShellTool(message.toolName) ? readShellLog(result, shell) : undefined
         if (logChunks !== undefined) {

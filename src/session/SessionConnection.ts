@@ -136,6 +136,8 @@ export interface LaunchEnvironment {
   readonly subagentLimit: number
   /** `PI_ACP_SUBAGENT_MODEL_REQUIRED` as this env leaves it. */
   readonly subagentModelRequired: boolean
+  /** `PI_ACP_PLAN_TOOL` as this env leaves it: whether every session loads the plan extension. */
+  readonly planTool: boolean
   /** `PI_ACP_TERMINAL_REPLAY` and its caps as this env leaves them, read at each replay. */
   readonly terminalReplay: TerminalReplay
 }
@@ -173,6 +175,8 @@ export interface LaunchedPi {
   /** Whether Pi listed the background bash kill command, which `commands` never advertises. */
   readonly bashKillCommandListed: boolean
   readonly environment: LaunchEnvironment
+  /** Whether Pi loaded the plan extension, which makes every `update_plan` call the adapter's. */
+  readonly planTool: boolean
   /** The MCP servers Pi registered at startup, its only chance to. */
   readonly mcpServers: readonly McpServerSpec[]
 }
@@ -265,6 +269,8 @@ export class SessionConnection {
   private piClient: PiClientLike | null = null
   /** The launch env the attached subprocess was started with. */
   private launchedOn: LaunchEnvironment | null = null
+  /** Whether the attached subprocess loaded the plan extension. */
+  private planTool = false
   /** The MCP servers the session asks for; a wake starts Pi on them. */
   private mcpServers: readonly McpServerSpec[]
   private launchedMcpServers: readonly McpServerSpec[] = []
@@ -408,6 +414,7 @@ export class SessionConnection {
     const { state } = launched
     this.piClient = launched.piClient
     this.launchedOn = launched.environment
+    this.planTool = launched.planTool
     this.launchedMcpServers = launched.mcpServers
     this.sessionId = state.sessionId
     this.config = this.buildConfig(state, launched.models, launched.levels)
@@ -981,6 +988,7 @@ export class SessionConnection {
       mintMessageId: this.chunkMessageIds ? uuidv7 : undefined,
       sessionReferences: this.referableSubagents,
       terminals: this.turnTerminals,
+      planTool: this.planTool,
       onUserMessage: (message) => {
         this.lastReportedUserMessage = message
         userMessageHook?.('stored', this.steerLedger.takeLanded())
@@ -1104,6 +1112,7 @@ export class SessionConnection {
       mintMessageId: this.chunkMessageIds ? uuidv7 : undefined,
       sessionReferences: this.referableSubagents,
       terminals: this.turnTerminals,
+      planTool: this.planTool,
       onUserMessage: (message) => {
         this.lastReportedUserMessage = message
         onUserMessage?.('stored', this.steerLedger.takeLanded())

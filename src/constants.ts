@@ -412,6 +412,27 @@ export const SUBAGENT_MODEL_REQUIRED_OFF = '0'
 export const subagentLogLine = (sessionId: string, message: string): string =>
   `[${AGENT_NAME}] [${sessionId}] subagents: ${message}`
 
+// ── Plan tool (pi-acp-owned Pi extension loaded with `-e`) ────────────────────
+//
+// At `1` every session, subagents included, loads an extension whose tool takes
+// the whole plan each call; the adapter sends each accepted plan as a `plan`
+// update in place of the tool call.
+
+export const ENV_PLAN_TOOL = 'PI_ACP_PLAN_TOOL'
+export const PLAN_TOOL_ON = '1'
+export const PLAN_TOOL_OFF = '0'
+export const PLAN_TOOL = 'update_plan'
+export const PLAN_EXTENSION_FILENAME = 'plan.mjs'
+/** Set in the details of each plan the extension's tool returns, which tells the
+ * adapter's `update_plan` from another extension's on replay. */
+export const PLAN_RESULT_MARKER = 'piAcpPlan'
+export const PLAN_ENTRY_STATUSES = ['pending', 'in_progress', 'completed'] as const
+export type PlanEntryStatus = (typeof PLAN_ENTRY_STATUSES)[number]
+/** ACP requires a priority on each entry, which the tool does not ask for. */
+export const PLAN_ENTRY_PRIORITY = 'medium'
+/** v2 names each plan; a session keeps one. */
+export const V2_PLAN_ID = 'plan'
+
 // ── Background bash (pi-acp-owned Pi extension loaded with `-e`) ──────────────
 //
 // The extension replaces Pi's `bash`, logs every process's raw output to a file
@@ -788,6 +809,17 @@ export function parseSubagentModelRequired(raw: string | undefined, fail: (messa
   if (raw === undefined || raw === '' || raw === SUBAGENT_MODEL_REQUIRED_OFF) return false
   if (raw === SUBAGENT_MODEL_REQUIRED_ON) return true
   throw fail(`${ENV_SUBAGENT_MODEL_REQUIRED} must be ${SUBAGENT_MODEL_REQUIRED_OFF}, ${SUBAGENT_MODEL_REQUIRED_ON} or unset`)
+}
+
+export function resolvePlanTool(env: NodeJS.ProcessEnv): boolean {
+  return parsePlanTool(env[ENV_PLAN_TOOL], (message) => new Error(message))
+}
+
+/** Off when unset, empty or `0`, on at `1`; any other value is refused through `fail`. */
+export function parsePlanTool(raw: string | undefined, fail: (message: string) => Error): boolean {
+  if (raw === undefined || raw === '' || raw === PLAN_TOOL_OFF) return false
+  if (raw === PLAN_TOOL_ON) return true
+  throw fail(`${ENV_PLAN_TOOL} must be ${PLAN_TOOL_OFF}, ${PLAN_TOOL_ON} or unset`)
 }
 
 export type ProviderModels = ReadonlyMap<string, ReadonlySet<string>>

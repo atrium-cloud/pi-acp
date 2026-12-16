@@ -7,6 +7,10 @@ import {
   META_KEY_BACKGROUNDED,
   META_KEY_TURN_COST,
   PI_REDACTED_THINKING_PLACEHOLDER,
+  PLAN_ENTRY_PRIORITY,
+  PLAN_ENTRY_STATUSES,
+  PLAN_RESULT_MARKER,
+  type PlanEntryStatus,
   SHELL_EMPTY_OUTPUT_PLACEHOLDER,
   SHELL_EXIT_STATUS_PATTERN,
   SHELL_FAILURE_EXIT_CODE,
@@ -220,6 +224,32 @@ export function addUsage(left: Usage | undefined, right: Usage | undefined): Usa
 
 export function sessionInfoUpdate(title: string): SessionUpdate {
   return { sessionUpdate: 'session_info_update', title }
+}
+
+export interface PlanStep {
+  readonly content: string
+  readonly status: PlanEntryStatus
+}
+
+export function planUpdate(steps: readonly PlanStep[]): SessionUpdate {
+  return { sessionUpdate: 'plan', entries: steps.map(({ content, status }) => ({ content, status, priority: PLAN_ENTRY_PRIORITY })) }
+}
+
+/** The plan the adapter's plan tool set: its marked details carry every step. Undefined
+ * for a failed call, whose error the model reads, or any other result. */
+export function planOfToolResult(result: unknown, isError: boolean): SessionUpdate | undefined {
+  const details = isError ? undefined : fieldOf(result, 'details')
+  const entries = fieldOf(details, 'entries')
+  if (fieldOf(details, PLAN_RESULT_MARKER) !== true || !Array.isArray(entries)) return undefined
+  const steps: PlanStep[] = []
+  for (const entry of entries as unknown[]) {
+    const content = fieldOf(entry, 'content')
+    const status = fieldOf(entry, 'status')
+    const known = PLAN_ENTRY_STATUSES.find((candidate) => candidate === status)
+    if (typeof content !== 'string' || known === undefined) return undefined
+    steps.push({ content, status: known })
+  }
+  return planUpdate(steps)
 }
 
 /** No title or timestamp: in v1 a null one clears it. */

@@ -22,6 +22,7 @@ import {
 } from '../constants.js'
 import { v1ClientSink } from '../server/clientSink.js'
 import { PiAcpServer } from '../server/PiAcpServer.js'
+import type { LaunchEnvironment } from '../session/SessionConnection.js'
 import type { SessionDirs } from '../session/sessionDirectory.js'
 import { establishSession, parseArgumentHint } from '../session/sessionSetup.js'
 import {
@@ -38,6 +39,19 @@ const TEMPLATE_FILE_NAME = 'review.md'
 const MISSING_FILE_NAME = 'missing.md'
 const HINTED_TEMPLATE = '---\ndescription: Review code\nargument-hint: "[focus]"\n---\nReview $1\n'
 const BOM = String.fromCodePoint(0xfe_ff)
+const PLAN_EXTENSION_PATH = '/tmp/pi-acp-gate-test/plan.mjs'
+const LAUNCH_ENVIRONMENT: LaunchEnvironment = {
+  env: {},
+  unset: [],
+  hiddenProviders: undefined,
+  providerModels: undefined,
+  manualSessionTitles: false,
+  subagents: true,
+  subagentLimit: DEFAULT_SUBAGENT_LIMIT,
+  subagentModelRequired: false,
+  planTool: false,
+  terminalReplay: DEFAULT_TERMINAL_REPLAY,
+}
 
 function makeSpec(): FakePiSpec {
   return {
@@ -189,17 +203,7 @@ describe('establishSession', () => {
 
   it('leaves a hidden provider out of the model option, also after a refresh, and refuses its values', async () => {
     const fake = makeFakePiClient(makeSpec())
-    const environment = {
-      env: {},
-      unset: [],
-      hiddenProviders: new Set(['openrouter']),
-      providerModels: undefined,
-      manualSessionTitles: false,
-      subagents: true,
-      subagentLimit: DEFAULT_SUBAGENT_LIMIT,
-      subagentModelRequired: false,
-      terminalReplay: DEFAULT_TERMINAL_REPLAY,
-    }
+    const environment = { ...LAUNCH_ENVIRONMENT, hiddenProviders: new Set(['openrouter']) }
     const established = await establishSession(
       { cwd: ABS_CWD, mcpServers: [] },
       { ...makeDeps(fake), launchEnvironment: () => environment },
@@ -264,6 +268,16 @@ describe('establishSession', () => {
       { ...makeDeps(fake), gateExtensionPath: GATE_PATH, backgroundBashExtensionPath: BACKGROUND_BASH_EXTENSION_PATH },
     )
     expect(fake.spawns).toEqual([{ cwd: ABS_CWD, args: ['-e', GATE_PATH, '-e', BACKGROUND_BASH_EXTENSION_PATH] }])
+  })
+
+  it('loads the plan extension only while the launch env turns the plan tool on', async () => {
+    let environment = LAUNCH_ENVIRONMENT
+    const fake = makeFakePiClient(makeSpec())
+    const deps = { ...makeDeps(fake), planExtensionPath: PLAN_EXTENSION_PATH, launchEnvironment: () => environment }
+    await establishSession({ cwd: ABS_CWD, mcpServers: [] }, deps)
+    environment = { ...LAUNCH_ENVIRONMENT, planTool: true }
+    await establishSession({ cwd: ABS_CWD, mcpServers: [] }, deps)
+    expect(fake.spawns.map((spawn) => spawn.args)).toEqual([[], ['-e', PLAN_EXTENSION_PATH]])
   })
 
   it('never advertises the prompt key command, whatever the hidden commands', async () => {

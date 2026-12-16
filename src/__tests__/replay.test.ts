@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest'
 
-import { BASH_EXIT_CUSTOM_TYPE, CURSOR_ID_PREFIX, PI_REDACTED_THINKING_PLACEHOLDER, SUBAGENT_TOOL_START } from '../constants.js'
+import { BASH_EXIT_CUSTOM_TYPE, CURSOR_ID_PREFIX, PI_REDACTED_THINKING_PLACEHOLDER, PLAN_RESULT_MARKER, PLAN_TOOL, SUBAGENT_TOOL_START } from '../constants.js'
 import type { ReplayMessage, SubagentReplay } from '../session/replay.js'
 import { replayFrames, replayUpdates as replayUpdatesIn, startedSubagentIds } from '../session/replay.js'
-import { toolCallEnded } from '../turn/mappers.js'
+import { planUpdate, toolCallEnded } from '../turn/mappers.js'
 
 const CWD = '/repo'
 const replayUpdates = (messages: readonly ReplayMessage[]) => replayUpdatesIn(messages, CWD)
@@ -458,6 +458,29 @@ describe('subagent replay', () => {
       terminal('tc-serve', { terminal_output: { terminal_id: 'tc-serve', data: 'up\n' } }),
       { sessionId: 'sub-1', update: expect.objectContaining({ status: 'completed', _meta: { acpStack: { backgrounded: true } } }) },
       terminal('tc-serve', { terminal_exit: { terminal_id: 'tc-serve', exit_code: 2, signal: null } }),
+    ])
+  })
+})
+
+describe('plan tool replay', () => {
+  it("replays the adapter's plan tool call as the plan it set, and a failed or another extension's update_plan as an ordinary tool call", () => {
+    const entries = [{ content: 'Fix the parser', status: 'in_progress' as const }]
+    const updates = replayUpdates([
+      assistant([
+        { type: 'toolCall', id: 'tc-plan', name: PLAN_TOOL, arguments: { entries } },
+        { type: 'toolCall', id: 'tc-bad', name: PLAN_TOOL, arguments: { entries: 'none' } },
+        { type: 'toolCall', id: 'tc-other', name: PLAN_TOOL, arguments: { entries } },
+      ]),
+      toolResult({ toolCallId: 'tc-plan', toolName: PLAN_TOOL, content: [], details: { [PLAN_RESULT_MARKER]: true, entries } }),
+      toolResult({ toolCallId: 'tc-bad', toolName: PLAN_TOOL, content: [{ type: 'text', text: 'Validation failed' }], isError: true }),
+      toolResult({ toolCallId: 'tc-other', toolName: PLAN_TOOL, content: [{ type: 'text', text: 'Saved.' }], details: { entries } }),
+    ])
+    expect(updates).toEqual([
+      expect.objectContaining({ sessionUpdate: 'tool_call', toolCallId: 'tc-bad' }),
+      expect.objectContaining({ sessionUpdate: 'tool_call', toolCallId: 'tc-other' }),
+      planUpdate(entries),
+      expect.objectContaining({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-bad', status: 'failed' }),
+      expect.objectContaining({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-other', status: 'completed' }),
     ])
   })
 })

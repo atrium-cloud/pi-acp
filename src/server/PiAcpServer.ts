@@ -39,6 +39,7 @@ import {
   DEFAULT_SUBAGENT_LIMIT,
   DEFAULT_TERMINAL_REPLAY,
   ENV_MANUAL_SESSION_TITLES,
+  ENV_PLAN_TOOL,
   ENV_PROVIDER_MODELS,
   ENV_SUBAGENT_LIMIT,
   ENV_SUBAGENT_MODEL_REQUIRED,
@@ -64,6 +65,7 @@ import {
   META_KEY_LAUNCH_ENV,
   META_KEY_PROMPT_CURSOR_ID,
   parseManualSessionTitles,
+  parsePlanTool,
   parseProviderModels,
   parseSubagentLimit,
   parseSubagentModelRequired,
@@ -180,6 +182,10 @@ export interface PiAcpServerOptions {
   readonly subagentLimit?: number | undefined
   /** The start-time `PI_ACP_SUBAGENT_MODEL_REQUIRED`, kept likewise; absent leaves it off. */
   readonly subagentModelRequired?: boolean | undefined
+  /** Absolute path to the plan extension (`-e`); absent leaves the plan tool off. */
+  readonly planExtensionPath?: string | undefined
+  /** The start-time `PI_ACP_PLAN_TOOL`, kept likewise; absent leaves it off. */
+  readonly planTool?: boolean | undefined
 }
 
 /** What the client takes: `notice` updates, `cursor_update`s and replay ids, a
@@ -238,6 +244,7 @@ export class PiAcpServer {
       subagents: options.subagents !== false,
       subagentLimit: options.subagentLimit ?? DEFAULT_SUBAGENT_LIMIT,
       subagentModelRequired: options.subagentModelRequired === true,
+      planTool: options.planTool === true,
       terminalReplay: options.terminalReplay ?? DEFAULT_TERMINAL_REPLAY,
     }
     const subagentRuntime = options.subagentRuntime
@@ -813,6 +820,7 @@ export class PiAcpServer {
       onSelfStartedTurn: this.selfStartedTurnHook,
       subagentExtensionPath: this.options.subagentRuntime?.extensionPath,
       subagentHost: this.subagents,
+      planExtensionPath: this.options.planExtensionPath,
     }
   }
 
@@ -831,13 +839,13 @@ export class PiAcpServer {
  * The params carry key material, so a refusal names the key and never a value.
  * A setting the adapter reads (`PI_ACP_PROVIDER_MODELS`, `PI_ACP_MANUAL_SESSION_TITLES`,
  * `PI_ACP_SUBAGENTS`, `PI_ACP_SUBAGENT_LIMIT`, `PI_ACP_SUBAGENT_MODEL_REQUIRED`,
- * `PI_ACP_TERMINAL_REPLAY` and its caps) in neither `env` nor `unset` keeps its
- * start-time value; one in `unset` takes its default. */
+ * `PI_ACP_PLAN_TOOL`, `PI_ACP_TERMINAL_REPLAY` and its caps) in neither `env` nor
+ * `unset` keeps its start-time value; one in `unset` takes its default. */
 function parseLaunchEnvRequest(
   params: unknown,
   inherited: Pick<
     PiAcpServerOptions,
-    'providerModels' | 'manualSessionTitles' | 'subagents' | 'subagentLimit' | 'subagentModelRequired' | 'terminalReplay'
+    'providerModels' | 'manualSessionTitles' | 'subagents' | 'subagentLimit' | 'subagentModelRequired' | 'planTool' | 'terminalReplay'
   >,
 ): LaunchEnvironment {
   const record: Record<string, unknown> = isRecord(params) ? params : {}
@@ -863,6 +871,7 @@ function parseLaunchEnvRequest(
     subagents: setting(ENV_SUBAGENTS, parseSubagents, inherited.subagents !== false),
     subagentLimit: setting(ENV_SUBAGENT_LIMIT, parseSubagentLimit, inherited.subagentLimit ?? DEFAULT_SUBAGENT_LIMIT),
     subagentModelRequired: setting(ENV_SUBAGENT_MODEL_REQUIRED, parseSubagentModelRequired, inherited.subagentModelRequired === true),
+    planTool: setting(ENV_PLAN_TOOL, parsePlanTool, inherited.planTool === true),
     terminalReplay: {
       mode: setting(ENV_TERMINAL_REPLAY, parseTerminalReplayMode, startTimeReplay.mode),
       lines: setting(ENV_TERMINAL_REPLAY_LINES, parseTerminalReplayLines, startTimeReplay.lines),

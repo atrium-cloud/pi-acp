@@ -8,6 +8,7 @@ import {
   ENV_HIDE_COMMANDS,
   ENV_IDLE_TIMEOUT_MS,
   ENV_PI_TIMING,
+  ENV_PLAN_TOOL,
   ENV_RPC_TIMEOUT_MS,
   ENV_SUBAGENT_LIMIT,
   ENV_SUBAGENT_MODEL_REQUIRED,
@@ -19,6 +20,7 @@ import {
   resolveBashAutoBackgroundSeconds,
   resolveHiddenCommands,
   resolveIdleTimeoutMs,
+  resolvePlanTool,
   resolveRpcTimeoutMs,
   resolveStartupTiming,
   resolveSubagentLimit,
@@ -190,6 +192,16 @@ describe('resolveSubagentModelRequired', () => {
     expect(() => resolveSubagentModelRequired({ [ENV_SUBAGENT_MODEL_REQUIRED]: 'true' })).toThrow(
       `${ENV_SUBAGENT_MODEL_REQUIRED} must be 0, 1 or unset`,
     )
+  })
+})
+
+describe('resolvePlanTool', () => {
+  it('is off when unset, empty or 0, on at 1, and refuses any other value', () => {
+    expect(resolvePlanTool({})).toBe(false)
+    expect(resolvePlanTool({ [ENV_PLAN_TOOL]: '' })).toBe(false)
+    expect(resolvePlanTool({ [ENV_PLAN_TOOL]: '0' })).toBe(false)
+    expect(resolvePlanTool({ [ENV_PLAN_TOOL]: '1' })).toBe(true)
+    expect(() => resolvePlanTool({ [ENV_PLAN_TOOL]: 'on' })).toThrow(`${ENV_PLAN_TOOL} must be 0, 1 or unset`)
   })
 })
 

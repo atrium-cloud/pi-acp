@@ -24,6 +24,7 @@
     - `SessionConfigOptionCategory` includes `thought_level` (docs/todos.md, the Config options entry under Delivered)
     - `notice` session update (stable since schema v1.25.0): sent only to a client that advertises `clientCapabilities.session.notices` (docs/todos.md, the Other extension UI requests entry)
     - Session notices RFD: https://agentclientprotocol.com/rfds/session-notices
+    - `plan` session update (stable v1): each `update_plan` call's whole plan, every entry with `priority` `medium`, since the tool asks for none; v2 has no `plan`, so it goes out as `plan_update` with `type: "items"` and plan id `plan` (docs/todos.md, the Plan tool entry under Planned)
     - Subagents (stable v1, gated on `clientCapabilities.subagents`; baseline in v2): `subagent_update`, `session_message`, `session` tool call content, and in v2 a `StateUpdate` with `background` (docs/todos.md, the Subagents entry under Planned)
         - Protocol docs: https://agentclientprotocol.com/protocol/v1/subagents and https://agentclientprotocol.com/protocol/v2/subagents
         - The v2 module doc (`dist/v2/acp.d.ts`) carries the replay, `background` and restricted-method rules for subagent sessions

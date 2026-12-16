@@ -22,6 +22,7 @@ The release is a single executable, `pi-acp`; put it on PATH or point your ACP c
 - `PI_ACP_SUBAGENTS`: set to `0`, sessions get no subagent tools; unset or `1`, a session's agent can start subagents; a launch env request sets or unsets it like any other variable, for sessions started afterward.
 - `PI_ACP_SUBAGENT_LIMIT`: how many subagents one session runs at once; default 5, and `0` lifts the limit; a launch env request sets or unsets it for every subagent started afterward, in open sessions too.
 - `PI_ACP_SUBAGENT_MODEL_REQUIRED`: set to `1`, the agent must name each subagent's model and thinking level, and asks the user when they have not said which; unset or `0`, a subagent takes the session's model and level unless the agent names others; a launch env request sets or unsets it for every subagent started afterward, in open sessions too.
+- `PI_ACP_PLAN_TOOL`: set to `1`, every session's agent, subagents included, gets the `update_plan` tool; unset or `0`, sessions get no plan tool; a launch env request sets or unsets it for each Pi launched afterward.
 - `PI_TIMING`: Pi's own startup profiling switch; with it set to `1`, pi-acp also logs the Pi launch and a startup timing line for each session start and each wake to stderr.
 
 ## ACP support
@@ -33,6 +34,8 @@ The adapter refreshes Pi's model catalog in a Pi subprocess of its own, 60 s aft
 A session's agent can delegate work to subagents with four tools the adapter adds: `start_subagent`, `message_subagent`, `list_subagents` and `wait_subagent`. Each subagent is a Pi session of its own with the same tools, MCP servers and permission prompts, running in the background on the session's model and thinking level unless the agent is told otherwise; its result comes back to the agent as a message, and its cost counts in the session's total. A client that advertises the ACP `subagents` capability sees each subagent as a session of its own; any other client sees the four tool calls and their results.
 
 A turn Pi starts with no prompt, such as the one a subagent's result or a background command's exit starts, streams like a prompted turn. A v1 client sees its span as two `session_info_update`s carrying `_meta.acpStack.agentTurn`, `{"state":"running"}` at its start and `{"state":"ended"}` once it ends, fails or Pi exits, advertised as `agentCapabilities._meta.acpStack.agentTurns`.
+
+With `PI_ACP_PLAN_TOOL` on, the agent keeps a plan of multi-step work with `update_plan`, sending every step with its status (`pending`, `in_progress` or `completed`) on each call. The client sees each plan as a `plan` update in place of the tool call, live and on `session/load`, and a call Pi refuses as a failed tool call; a v2 client sees a `plan_update` with plan id `plan`.
 
 A parent process can change provider credentials without restarting the adapter: the `_acpStack/launch_env` request, advertised as `agentCapabilities._meta.acpStack.launchEnv`, sets the env and hidden providers of every later Pi launch. Each session's Pi is stopped once no request is in flight and no background shell process runs, and the session's next prompt, config change or load relaunches it on the new env.
 

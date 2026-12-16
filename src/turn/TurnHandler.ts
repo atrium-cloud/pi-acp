@@ -1,12 +1,21 @@
 import * as acp from '@agentclientprotocol/sdk/unstable'
 import type { SessionUpdate, StopReason } from '@agentclientprotocol/sdk/unstable'
 
-import { AGENT_NAME, AGENT_START_GRACE_MS, JSONRPC_INTERNAL_ERROR } from '../constants.js'
+import { AGENT_NAME, AGENT_START_GRACE_MS, JSONRPC_INTERNAL_ERROR, PLAN_TOOL } from '../constants.js'
 import type { JsonAgentSessionEvent, PromptDisposition } from '../pi/types.js'
 import type { ClientSink } from '../server/clientSink.js'
 import { asMessage, toRequestError } from '../server/errors.js'
 import { ChunkMessageIds } from './cursors.js'
-import { isShellTool, readableThinking, shellLog, shellProgress, toolCallEnded, toolCallProgress, toolCallStarted } from './mappers.js'
+import {
+  isShellTool,
+  planOfToolResult,
+  readableThinking,
+  shellLog,
+  shellProgress,
+  toolCallEnded,
+  toolCallProgress,
+  toolCallStarted,
+} from './mappers.js'
 
 export interface AnnouncedToolCall {
   readonly toolName: string
@@ -70,6 +79,8 @@ export interface TurnHandlerOptions {
   readonly sessionReferences?: ((sessionId: string) => boolean) | undefined
   /** Absent streams every shell call from Pi's snapshots. */
   readonly terminals?: TurnTerminals | undefined
+  /** Whether Pi runs the plan extension, so each `update_plan` call shows as its plan; absent is false. */
+  readonly planTool?: boolean | undefined
 }
 
 /** Translates one Pi turn into ACP `session/update`s and a final `StopReason`.
@@ -92,6 +103,7 @@ export class TurnHandler implements TurnEventSink {
   private readonly onUserMessage: ((message: unknown) => void) | undefined
   private readonly sessionReferences: ((sessionId: string) => boolean) | undefined
   private readonly terminals: TurnTerminals | undefined
+  private readonly planTool: boolean
 
   private done = false
   private startSeen = false
@@ -113,6 +125,8 @@ export class TurnHandler implements TurnEventSink {
   private readonly shellOutput = new Map<string, string>()
   /** Shell calls streaming from their log, whose snapshots are ignored. */
   private readonly logBackedCalls = new Set<string>()
+  /** Running plan tool calls → their input, announced only if the call sets no plan. */
+  private readonly planToolArgs = new Map<string, unknown>()
 
   constructor(options: TurnHandlerOptions) {
     this.sink = options.sink
@@ -125,6 +139,7 @@ export class TurnHandler implements TurnEventSink {
     this.onUserMessage = options.onUserMessage
     this.sessionReferences = options.sessionReferences
     this.terminals = options.terminals
+    this.planTool = options.planTool === true
     this.settled = new Promise<StopReason>((resolve, reject) => {
       this.resolve = resolve
       this.reject = reject
@@ -225,12 +240,13 @@ export class TurnHandler implements TurnEventSink {
       case 'message_update':
         this.handleMessageUpdate(event.assistantMessageEvent)
         return
+      // A plan tool call shows only as the plan it sets, so it is announced only once it fails to set one.
       case 'tool_execution_start':
-        this.announcedToolCalls.set(event.toolCallId, { toolName: event.toolName, args: event.args })
-        if (isShellTool(event.toolName)) this.shellOutput.set(event.toolCallId, '')
-        this.emitUpdate(toolCallStarted({ toolCallId: event.toolCallId, toolName: event.toolName, args: event.args }, this.cwd))
+        if (this.isPlanToolCall(event.toolName)) this.planToolArgs.set(event.toolCallId, event.args)
+        else this.startToolCall(event.toolCallId, event.toolName, event.args)
         return
       case 'tool_execution_update': {
+        if (this.isPlanToolCall(event.toolName)) return
         const update = isShellTool(event.toolName)
           ? this.shellProgressUpdate(event.toolCallId, event.partialResult)
           : toolCallProgress(event.toolCallId, event.partialResult)
@@ -240,6 +256,16 @@ export class TurnHandler implements TurnEventSink {
       // A gate-blocked tool also ends here: Pi finalizes a blocked call as an
       // immediate error result, so the denial reason arrives as a failed end.
       case 'tool_execution_end': {
+        if (this.isPlanToolCall(event.toolName)) {
+          const args = this.planToolArgs.get(event.toolCallId)
+          this.planToolArgs.delete(event.toolCallId)
+          const plan = planOfToolResult(event.result, event.isError)
+          if (plan !== undefined) {
+            this.emitUpdate(plan)
+            return
+          }
+          this.startToolCall(event.toolCallId, event.toolName, args)
+        }
         const cached = this.announcedToolCalls.get(event.toolCallId)
         // Keyed on the attach, not the end's details: a thrown tool error ends with none.
         // A backgrounded call is finished even unattached, so its exit is still awaited.
@@ -332,6 +358,17 @@ export class TurnHandler implements TurnEventSink {
       default:
         return
     }
+  }
+
+  /** With the plan extension loaded, Pi refuses any other `update_plan` at startup, so the name is the adapter's. */
+  private isPlanToolCall(toolName: string): boolean {
+    return this.planTool && toolName === PLAN_TOOL
+  }
+
+  private startToolCall(toolCallId: string, toolName: string, args: unknown): void {
+    this.announcedToolCalls.set(toolCallId, { toolName, args })
+    if (isShellTool(toolName)) this.shellOutput.set(toolCallId, '')
+    this.emitUpdate(toolCallStarted({ toolCallId, toolName, args }, this.cwd))
   }
 
   private emitThought(thinking: string): void {

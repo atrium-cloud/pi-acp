@@ -128,6 +128,7 @@ export interface AcpTestFixtureOptions {
   readonly logStartupTiming?: boolean
   readonly backgroundBashExtensionPath?: string
   readonly subagents?: Pick<PiAcpServerOptions, 'subagentRuntime' | 'subagents' | 'subagentLimit'>
+  readonly planTool?: Pick<PiAcpServerOptions, 'planTool' | 'planExtensionPath'>
 }
 
 export function createAcpTestFixture(spec: Partial<FakePiSpec> = {}, options: AcpTestFixtureOptions = {}): AcpTestFixture {
@@ -146,6 +147,7 @@ export function createAcpTestFixture(spec: Partial<FakePiSpec> = {}, options: Ac
     idleTimeoutMs: options.idleTimeoutMs,
     backgroundBashExtensionPath: options.backgroundBashExtensionPath,
     ...options.subagents,
+    ...options.planTool,
   })
 
   const records: AcpRecord[] = []

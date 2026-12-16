@@ -25,6 +25,7 @@ import {
   META_KEY_BACKGROUNDED,
   PERMISSION_TITLE_FALLBACK,
   V2_FIRST_LINE,
+  V2_PLAN_ID,
   ZED_TERMINAL_META_KEYS,
 } from '../constants.js'
 
@@ -98,9 +99,19 @@ function toV2Update(update: Exclude<SessionUpdate, { sessionUpdate: ToolCallKind
         ...(update.content === undefined ? {} : { content: update.content }),
         ...present('_meta', update._meta),
       }
+    case 'plan':
+      // v2 names each plan; a session keeps one, which each plan replaces whole.
+      return {
+        sessionUpdate: 'plan_update',
+        plan: {
+          type: 'items',
+          planId: V2_PLAN_ID,
+          entries: update.entries.map((entry) => ({ content: entry.content, priority: entry.priority, status: entry.status, ...present('_meta', entry._meta) })),
+          ...present('_meta', update._meta),
+        },
+      }
     case 'user_message_chunk':
     case 'cursor_update':
-    case 'plan':
     case 'plan_update':
     case 'plan_removed':
     case 'current_mode_update':
@@ -241,11 +252,11 @@ export function toV2ReplayFrames(frames: readonly V1ReplayFrame[], mintMessageId
         return
       case 'subagent_update':
       case 'session_message':
+      case 'plan':
         replayed.push({ sessionId, update: toV2Update(update) })
         return
       case 'cursor_update':
         return
-      case 'plan':
       case 'plan_update':
       case 'plan_removed':
       case 'available_commands_update':

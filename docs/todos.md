@@ -252,6 +252,13 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - A dialog ends on abort only when it is given the tool's `signal`, and `abort` waits for every `execute` to return.
         - Two extensions registering one tool name stop Pi at startup in RPC mode.
             - Live against Pi 1.10.0, a second extension registering `bash` beside the background bash extension does not (the Background bash entry).
+- [ ] Plan tool: `PI_ACP_PLAN_TOOL=1` gives every session's agent, subagents included, the `update_plan` tool.
+    - A pi-acp-owned extension registers it; each call sends the whole plan, every step with `pending`, `in_progress` or `completed`, and the result's details carry it.
+    - The adapter sends each plan as a `plan` update in place of the tool call, live and on `session/load`, with ACP's required `priority` set to `medium`; a call Pi refuses shows as a failed tool call.
+    - Its results carry `details.piAcpPlan: true`: replay shows a plan only for a marked result, and live only for a Pi launched with the plan extension, so another extension's `update_plan` stays an ordinary tool call.
+    - A v2 client gets a `plan_update` with plan id `plan`.
+    - `_acpStack/launch_env` sets it for each Pi launched afterward.
+    - [ ] Live: a subagent calls `update_plan` against a model in the e2e tier.
 
 ## Delivered
 
