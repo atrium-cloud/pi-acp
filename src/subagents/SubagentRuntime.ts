@@ -857,6 +857,8 @@ export class SubagentRuntime implements SubagentHost {
       clientSupportsNotices: false,
       clientSupportsCursors: false,
       clientSupportsSubagents: false,
+      // A subagent's own runs are reported through its `subagent_update` state.
+      reportsAgentTurns: false,
       // The recorder tells a turn's assistant messages apart by these ids.
       chunkMessageIds: true,
       onSelfStartedTurn: undefined,

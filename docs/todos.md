@@ -160,6 +160,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
             - It streams, asks permission and ends with a `usage_update` like a prompted turn; it sets no title and announces no cursor.
             - It holds the session against idle teardown, and `session/cancel` aborts it.
             - v1: a `session/prompt` during one waits for it, then runs; a failed one is a stderr line and an `error` notice.
+            - v1: it is bracketed by `session_info_update`s carrying `_meta.acpStack.agentTurn`, `running` at its start and `ended` once it settles, fails or Pi exits, advertised as `agentCapabilities._meta.acpStack.agentTurns`; a subagent's own runs report through its `subagent_update` state instead.
             - v2: it is a foreground run reported `running` then `idle`, and a `session/prompt` during it is steered or held.
             - A fork during one cuts at the message that triggered it.
             - Accepted limits

@@ -7,6 +7,7 @@ import type { AvailableCommand, SessionConfigOption, SessionUpdate, StopReason, 
 import {
   AGENT_NAME,
   AGENT_START_GRACE_MS,
+  type AgentTurnState,
   BASH_EXIT_CUSTOM_TYPE,
   BASH_KILL_COMMAND,
   BUILTIN_COMMAND_COMPACT,
@@ -65,6 +66,7 @@ import type { ClientSink } from '../server/clientSink.js'
 import { asMessage } from '../server/errors.js'
 import { buildConfigOptions, type ModelChoice, resolveModelSelection, toModelChoices } from '../turn/configOptions.js'
 import {
+  agentTurnUpdate,
   type BashExit,
   configOptionUpdate,
   readBashExit,
@@ -252,6 +254,8 @@ export class SessionConnection {
   readonly chunkMessageIds: boolean
   /** Whether the client takes this session's subagents as ACP subagent sessions. */
   readonly exposesSubagents: boolean
+  /** Whether each self-started turn is bracketed by `agentTurn` updates. */
+  private readonly reportsAgentTurns: boolean
   /** Read at use, since a parent process can replace it while the session lives. */
   private readonly launchEnvironment: () => LaunchEnvironment
   private readonly relaunch: Relaunch
@@ -277,6 +281,19 @@ export class SessionConnection {
    * mark, cached lists and re-read belong to it alone. */
   private lastConfigChange: Promise<unknown> = Promise.resolve()
   private activeTurn: TurnEventSink | null = null
+  /** Set while a prompt's ack is out. A run that starts then may be one Pi started
+   * itself, whose span opens ahead of what it sends, so from its `agent_start`
+   * updates wait in order until the ack says whose run it is. */
+  private promptAckPending = false
+  private heldUpdates: SessionUpdate[] | undefined
+  /** Turns send through the session, so a held prompt holds its turn's updates too. */
+  private readonly turnSink: ClientSink = {
+    update: (_sessionId, update) => {
+      this.send(update)
+      return Promise.resolve()
+    },
+    requestPermission: (params, cancellationSignal) => this.sink.requestPermission(params, cancellationSignal),
+  }
   /** The self-started turn until its end-of-turn work is done; `done` never rejects. */
   private selfStartedTurn: { readonly turn: TurnHandler; readonly done: Promise<void> } | null = null
   private readonly selfStartedTurnListeners = new Set<(outcome: Promise<PromptOutcome>) => void>()
@@ -358,6 +375,7 @@ export class SessionConnection {
     clientSupportsCursors: boolean
     chunkMessageIds: boolean
     clientSupportsSubagents: boolean
+    reportsAgentTurns: boolean
     launchEnvironment: () => LaunchEnvironment
     mcpServers: readonly McpServerSpec[]
     relaunch: Relaunch
@@ -374,6 +392,7 @@ export class SessionConnection {
     this.clientSupportsCursors = init.clientSupportsCursors
     this.chunkMessageIds = init.chunkMessageIds
     this.exposesSubagents = init.clientSupportsSubagents
+    this.reportsAgentTurns = init.reportsAgentTurns
     this.launchEnvironment = init.launchEnvironment
     this.mcpServers = init.mcpServers
     this.relaunch = init.relaunch
@@ -758,8 +777,12 @@ export class SessionConnection {
         this.activeTurn?.handleEvent(event)
         return
       case 'agent_start':
-        if (this.canServeSelfStartedTurn) this.serveSelfStartedTurn(event)
-        else this.activeTurn?.handleEvent(event)
+        if (this.canServeSelfStartedTurn) {
+          this.serveSelfStartedTurn(event)
+          return
+        }
+        if (this.promptAckPending) this.heldUpdates ??= []
+        this.activeTurn?.handleEvent(event)
         return
       // Turn-scoped arms forwarded to the active turn (§2 batch C).
       case 'agent_end':
@@ -822,6 +845,18 @@ export class SessionConnection {
   }
 
   private send(update: SessionUpdate): void {
+    if (this.heldUpdates === undefined) this.deliver(update)
+    else this.heldUpdates.push(update)
+  }
+
+  private releaseUpdates(): void {
+    const held = this.heldUpdates ?? []
+    this.promptAckPending = false
+    this.heldUpdates = undefined
+    for (const update of held) this.deliver(update)
+  }
+
+  private deliver(update: SessionUpdate): void {
     this.track(update)
     void this.sink
       .update(this.sessionId, update)
@@ -939,14 +974,13 @@ export class SessionConnection {
     let userMessageHook = onUserMessage
     let handedOver = false
     const turn = new TurnHandler({
-      sink: this.sink,
+      sink: this.turnSink,
       sessionId: this.sessionId,
       cwd: this.cwd,
       requestAbort: () => this.requestAbort(),
       mintMessageId: this.chunkMessageIds ? uuidv7 : undefined,
       sessionReferences: this.referableSubagents,
       terminals: this.turnTerminals,
-      onUpdate: (update) => this.track(update),
       onUserMessage: (message) => {
         this.lastReportedUserMessage = message
         userMessageHook?.('stored', this.steerLedger.takeLanded())
@@ -970,6 +1004,7 @@ export class SessionConnection {
         })
         return true
       }
+      this.promptAckPending = true
       try {
         // The ack returns only after preflight (which can run a compaction), so it
         // gets a far more generous bound than a metadata round-trip. Its
@@ -985,6 +1020,7 @@ export class SessionConnection {
           // An extension command can trigger a run whose `agent_start` beat this ack.
           if (handOver()) return { stopReason: turn.isCancelled ? 'cancelled' : 'end_turn', usage: undefined }
         }
+        this.releaseUpdates()
         turn.acknowledge(ack.data.disposition)
       } catch (ackFailure) {
         // A close during preflight rejects the in-flight ack through the
@@ -1012,6 +1048,7 @@ export class SessionConnection {
       if (entityBeforePrompt !== undefined) this.emit(forkCursorUpdate(entryId, entityBeforePrompt, 'after'))
       return { stopReason: reason, usage, promptCursorId: cursorIdForEntry(entryId) }
     } finally {
+      this.releaseUpdates()
       signal.removeEventListener('abort', onAbort)
       // A self-started turn can have taken over once this one settled, or this one become it.
       if (this.activeTurn === turn && !handedOver) this.endTurn()
@@ -1060,14 +1097,13 @@ export class SessionConnection {
     const client = this.requireClient()
     let onUserMessage: UserMessageHook | undefined
     const turn = new TurnHandler({
-      sink: this.sink,
+      sink: this.turnSink,
       sessionId: this.sessionId,
       cwd: this.cwd,
       requestAbort: () => this.requestAbort(),
       mintMessageId: this.chunkMessageIds ? uuidv7 : undefined,
       sessionReferences: this.referableSubagents,
       terminals: this.turnTerminals,
-      onUpdate: (update) => this.track(update),
       onUserMessage: (message) => {
         this.lastReportedUserMessage = message
         onUserMessage?.('stored', this.steerLedger.takeLanded())
@@ -1087,6 +1123,7 @@ export class SessionConnection {
     before: Promise<SessionTotals | undefined>,
     reportUserMessages: (hook: UserMessageHook) => void,
   ): void {
+    this.reportAgentTurn('running')
     const outcome = this.whileBusy(async (): Promise<PromptOutcome> => {
       try {
         const stopReason = await turn.settled
@@ -1095,6 +1132,7 @@ export class SessionConnection {
       } finally {
         if (this.activeTurn === turn) this.endTurn()
         if (this.selfStartedTurn?.turn === turn) this.selfStartedTurn = null
+        this.reportAgentTurn('ended')
         this.subagentHost?.turnEnded(this)
       }
     })
@@ -1102,6 +1140,13 @@ export class SessionConnection {
     this.selfStartedTurn = { turn, done: outcome.then(() => undefined, () => undefined) }
     this.onSelfStartedTurn?.({ sessionId: this.sessionId, outcome }, reportUserMessages)
     for (const listener of this.selfStartedTurnListeners) listener(outcome)
+  }
+
+  /** Sent past Pi's exit, which silences `emit`: the client must still see the span
+   * close. Also past a held prompt's updates, which are the handed-over run's own. */
+  private reportAgentTurn(state: AgentTurnState): void {
+    if (!this.reportsAgentTurns || this.closing || this.stopped) return
+    this.deliver(agentTurnUpdate(state))
   }
 
   private reportSelfStartedTurnFailure(error: unknown): void {

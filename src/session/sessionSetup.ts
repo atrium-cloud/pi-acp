@@ -94,6 +94,8 @@ export interface SessionSetupDeps {
   readonly chunkMessageIds?: boolean | undefined
   /** Whether the client advertised `subagents` on initialize; absent is false. */
   readonly clientSupportsSubagents?: boolean | undefined
+  /** Whether the client is told the span of each turn Pi starts with no prompt; absent is false. */
+  readonly reportsAgentTurns?: boolean | undefined
   /** Absolute path to the materialized permission gate, loaded with `-e`. Absent
    * in tests (the fake client ignores args), so no temp file is written. */
   readonly gateExtensionPath?: string | undefined
@@ -174,6 +176,7 @@ export async function establishSession(
     clientSupportsCursors: deps.clientSupportsCursors,
     chunkMessageIds: deps.chunkMessageIds ?? deps.clientSupportsCursors,
     clientSupportsSubagents: deps.clientSupportsSubagents === true,
+    reportsAgentTurns: deps.reportsAgentTurns === true,
     launchEnvironment: deps.launchEnvironment ?? (() => INHERITED_LAUNCH_ENVIRONMENT),
     mcpServers,
     relaunch: (target, servers) => launchPi(connection, plan, { target, mcpServers: servers }, 'wake'),

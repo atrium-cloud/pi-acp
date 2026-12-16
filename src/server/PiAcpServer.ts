@@ -52,6 +52,7 @@ import {
   LAUNCH_ENV_NAME_PATTERN,
   LAUNCH_ENV_VALUE_PATTERN,
   META_KEY_ACP_STACK_NAMESPACE,
+  META_KEY_AGENT_TURNS,
   META_KEY_FORK_INSTRUCTIONS,
   META_KEY_FORK_THROUGH_CURSOR,
   META_KEY_FORK_THROUGH_CURSOR_ID,
@@ -174,12 +175,14 @@ export interface PiAcpServerOptions {
 }
 
 /** What the client takes: `notice` updates, `cursor_update`s and replay ids, a
- * `messageId` on every streamed chunk, and subagent sessions. */
+ * `messageId` on every streamed chunk, subagent sessions, and the span of each
+ * turn Pi starts with no prompt. */
 export interface ClientProfile {
   readonly notices: boolean
   readonly cursors: boolean
   readonly chunkMessageIds: boolean
   readonly subagents: boolean
+  readonly agentTurns: boolean
 }
 
 /** A v1 prompt held while its session's subagents work; a `session/cancel`
@@ -211,7 +214,7 @@ export class PiAcpServer {
   private readonly subagents: SubagentRuntime | undefined
   private readonly holds = new Set<PromptHold>()
   private stopped = false
-  private clientProfile: ClientProfile = { notices: false, cursors: false, chunkMessageIds: false, subagents: false }
+  private clientProfile: ClientProfile = { notices: false, cursors: false, chunkMessageIds: false, subagents: false, agentTurns: false }
   private selfStartedTurnHook: SelfStartedTurnHook | undefined
   /** Replaced whole by each launch env request; every later Pi launch reads it. */
   private launchEnvironment: LaunchEnvironment
@@ -334,6 +337,7 @@ export class PiAcpServer {
       cursors,
       chunkMessageIds: cursors,
       subagents: (params.clientCapabilities?.subagents ?? null) !== null,
+      agentTurns: true,
     })
     return {
       protocolVersion: PROTOCOL_VERSION,
@@ -359,6 +363,7 @@ export class PiAcpServer {
             [META_KEY_FORK_INSTRUCTIONS]: {},
             [META_KEY_FORK_TRIM]: {},
             [META_KEY_FORK_THROUGH_CURSOR]: {},
+            [META_KEY_AGENT_TURNS]: {},
           },
         },
       },
@@ -787,6 +792,7 @@ export class PiAcpServer {
       clientSupportsCursors: this.clientProfile.cursors,
       chunkMessageIds: this.clientProfile.chunkMessageIds,
       clientSupportsSubagents: this.clientProfile.subagents,
+      reportsAgentTurns: this.clientProfile.agentTurns,
       gateExtensionPath: this.options.gateExtensionPath,
       promptKeyExtensionPath: this.options.promptKeyExtensionPath,
       backgroundBashExtensionPath: this.options.backgroundBashExtensionPath,

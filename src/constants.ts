@@ -346,6 +346,12 @@ export const extensionNotifyLogLine = (message: string): string => `[${AGENT_NAM
 // takes notices, an error `notice`.
 
 export const SELF_STARTED_TURN_NOTICE_SEVERITY: NoticeSeverity = 'error'
+/** A v1 client is told each one's span by `session_info_update`s carrying
+ * `_meta.acpStack.agentTurn: { state }`, `running` at its start and `ended` once
+ * it settles, fails or Pi exits. Advertised as `agentCapabilities._meta.acpStack.agentTurns`. */
+export const META_KEY_AGENT_TURN = 'agentTurn'
+export const META_KEY_AGENT_TURNS = 'agentTurns'
+export type AgentTurnState = 'running' | 'ended'
 export const selfStartedTurnFailedLogLine = (sessionId: string, message: string): string =>
   `[${AGENT_NAME}] [${sessionId}] self-started Pi turn failed: ${message}`
 

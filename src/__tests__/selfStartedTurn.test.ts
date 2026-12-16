@@ -48,6 +48,8 @@ const LAUNCH_ENV_METHOD = '_acpStack/launch_env'
 const STALE_LAUNCH_ENV = { env: {}, unset: ['DEEPSEEK_API_KEY'], hideProviders: [] }
 
 const USAGE_UPDATE = { sessionUpdate: 'usage_update', used: 1234, size: 200_000, cost: { amount: 0.05, currency: USAGE_COST_CURRENCY } }
+const TURN_RUNNING = { sessionUpdate: 'session_info_update', _meta: { acpStack: { agentTurn: { state: 'running' } } } }
+const TURN_ENDED = { sessionUpdate: 'session_info_update', _meta: { acpStack: { agentTurn: { state: 'ended' } } } }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -85,6 +87,10 @@ function updates(scenario: AcpTestFixture): acp.SessionUpdate[] {
     .transcript()
     .filter((entry) => entry.kind === 'notification')
     .map((entry) => (entry.params as acp.SessionNotification).update)
+}
+
+function turnUpdates(scenario: AcpTestFixture): acp.SessionUpdate[] {
+  return updates(scenario).filter((update) => update.sessionUpdate !== 'available_commands_update')
 }
 
 /** Spawns `pi`, which refuses the first prompt after `beforeRefusal` emits the start of a run of its own. */
@@ -149,7 +155,7 @@ const promptedTurn: FakePiSpec['onPrompt'] = (emit) => {
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 describe('a turn Pi starts with no prompt', () => {
-  it('streams its text and tool calls and ends with a usage_update, untitled', async () => {
+  it('streams its text and tool calls and ends with a usage_update, untitled, bracketed as an agent turn on v1', async () => {
     const scenario = await startSession()
     const emit = scenario.fake.emit
     emitSelfStart(emit)
@@ -160,9 +166,10 @@ describe('a turn Pi starts with no prompt', () => {
     emit(textDelta(REPORT_TEXT))
     emitSettle(emit)
 
-    await vi.waitFor(() => expect(updates(scenario).at(-1)).toEqual(USAGE_UPDATE))
+    await vi.waitFor(() => expect(updates(scenario).at(-1)).toEqual(TURN_ENDED))
     expect(scenario.transcript()).toEqual([
       notification({ sessionUpdate: 'available_commands_update', availableCommands: [...BUILTIN_COMMANDS, { name: 'review', description: 'Review code' }] }),
+      notification(TURN_RUNNING),
       notification({
         sessionUpdate: 'tool_call',
         toolCallId: READ_TOOL_CALL_ID,
@@ -182,6 +189,7 @@ describe('a turn Pi starts with no prompt', () => {
       }),
       notification({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: REPORT_TEXT } }),
       notification(USAGE_UPDATE),
+      notification(TURN_ENDED),
     ])
     expect(commandTypes(scenario)).not.toContain('set_session_name')
   })
@@ -201,8 +209,8 @@ describe('a turn Pi starts with no prompt', () => {
     emit({ type: 'tool_execution_end', ...bash, result: { content: [{ type: 'text', text: 'built\n' }], details }, isError: false } as never)
     emitSettle(emit)
 
-    await vi.waitFor(() => expect(updates(scenario).at(-1)).toEqual(USAGE_UPDATE))
-    expect(updates(scenario).slice(2, 4)).toEqual([
+    await vi.waitFor(() => expect(updates(scenario).at(-1)).toEqual(TURN_ENDED))
+    expect(updates(scenario).slice(3, 5)).toEqual([
       { sessionUpdate: 'tool_call_update', toolCallId: 'tc-bash', _meta: { terminal_output_delta: { terminal_id: 'tc-bash', data: 'built\n' } } },
       expect.objectContaining({ status: 'completed', _meta: { terminal_exit: { terminal_id: 'tc-bash', exit_code: 0, signal: null } } }),
     ])
@@ -241,19 +249,19 @@ describe('a turn Pi starts with no prompt', () => {
     emitSelfStart(scenario.fake.emit)
     emitSettle(scenario.fake.emit, 'error', PROVIDER_ERROR)
 
-    await vi.waitFor(() => expect(updates(scenario)).toHaveLength(1))
-    expect(updates(scenario)).toEqual([{ sessionUpdate: 'notice', severity: SELF_STARTED_TURN_NOTICE_SEVERITY, title: PROVIDER_ERROR }])
+    await vi.waitFor(() => expect(updates(scenario)).toHaveLength(3))
+    expect(updates(scenario)).toEqual([TURN_RUNNING, TURN_ENDED, { sessionUpdate: 'notice', severity: SELF_STARTED_TURN_NOTICE_SEVERITY, title: PROVIDER_ERROR }])
     expect(errorLog).toHaveBeenCalledWith(selfStartedTurnFailedLogLine(TEST_SESSION_ID, PROVIDER_ERROR))
   })
 
-  it('sends the notice of one that fails because Pi exited', async () => {
+  it('ends the agent turn and sends the notice of one that fails because Pi exited', async () => {
     const scenario = await startSession({}, NOTICES_CAPABILITIES)
     scenario.clearTranscript()
     emitSelfStart(scenario.fake.emit)
     scenario.fake.exit(new Error(PI_EXIT_ERROR))
 
-    await vi.waitFor(() => expect(updates(scenario)).toHaveLength(1))
-    expect(updates(scenario)).toEqual([{ sessionUpdate: 'notice', severity: SELF_STARTED_TURN_NOTICE_SEVERITY, title: PI_EXIT_ERROR }])
+    await vi.waitFor(() => expect(updates(scenario)).toHaveLength(3))
+    expect(updates(scenario)).toEqual([TURN_RUNNING, TURN_ENDED, { sessionUpdate: 'notice', severity: SELF_STARTED_TURN_NOTICE_SEVERITY, title: PI_EXIT_ERROR }])
   })
 
   it('holds a v1 prompt until it ends, then runs the prompt', async () => {
@@ -268,8 +276,10 @@ describe('a turn Pi starts with no prompt', () => {
 
     await expect(response).resolves.toMatchObject({ stopReason: 'end_turn' })
     expect(updates(scenario).filter((update) => update.sessionUpdate !== 'available_commands_update')).toEqual([
+      TURN_RUNNING,
       { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: REPORT_TEXT } },
       USAGE_UPDATE,
+      TURN_ENDED,
       { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: PROMPTED_TEXT } },
       USAGE_UPDATE,
     ])
@@ -286,7 +296,7 @@ describe('a turn Pi starts with no prompt', () => {
     await vi.waitFor(() => expect(commandTypes(scenario)).toContain('abort'))
     scenario.fake.emit({ type: 'agent_settled', aborted: true } as never)
 
-    await vi.waitFor(() => expect(updates(scenario).at(-1)).toEqual(USAGE_UPDATE))
+    await vi.waitFor(() => expect(updates(scenario).at(-1)).toEqual(TURN_ENDED))
     expect(commandTypes(scenario)).not.toContain('prompt')
     expect(errorLog).not.toHaveBeenCalled()
   })
@@ -310,15 +320,17 @@ describe('a turn Pi starts with no prompt', () => {
     scenario.fake.emit({ type: 'tool_execution_end', toolCallId: READ_TOOL_CALL_ID, toolName: 'read', result: READ_RESULT, isError: false } as never)
     emitSettle(scenario.fake.emit)
 
-    await vi.waitFor(() => expect(updates(scenario).filter((update) => update.sessionUpdate === 'usage_update')).toHaveLength(2))
+    await vi.waitFor(() => expect(updates(scenario).at(-1)).toEqual(TURN_ENDED))
     expect(updates(scenario).map((update) => update.sessionUpdate)).toEqual([
       'available_commands_update',
       'agent_message_chunk',
+      'session_info_update',
       'agent_message_chunk',
       'usage_update',
       'tool_call',
       'tool_call_update',
       'usage_update',
+      'session_info_update',
     ])
   })
 
@@ -341,6 +353,7 @@ describe('a turn Pi starts with no prompt', () => {
     emitSettle(pi.emit)
 
     await expect(waiting).resolves.toMatchObject({ stopReason: 'end_turn' })
+    expect(turnUpdates(scenario).slice(0, 2)).toEqual([TURN_RUNNING, expect.objectContaining({ sessionUpdate: 'tool_call', toolCallId: EDIT_CALL.toolCallId })])
     expect(scenario.transcript().filter((entry) => entry.kind === 'request')).toEqual([
       expect.objectContaining({ params: expect.objectContaining({ toolCall: expect.objectContaining({ toolCallId: EDIT_CALL.toolCallId }) }) }),
     ])
@@ -363,10 +376,13 @@ describe('a turn Pi starts with no prompt', () => {
     scenario.fake.emit(textDelta(REPORT_TEXT))
     emitSettle(scenario.fake.emit)
 
-    await vi.waitFor(() => expect(updates(scenario).at(-1)).toEqual(USAGE_UPDATE))
-    expect(updates(scenario).filter((update) => update.sessionUpdate === 'agent_message_chunk')).toEqual([
+    await vi.waitFor(() => expect(updates(scenario).at(-1)).toEqual(TURN_ENDED))
+    expect(turnUpdates(scenario)).toEqual([
+      TURN_RUNNING,
       { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'triggered' } },
       { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: REPORT_TEXT } },
+      USAGE_UPDATE,
+      TURN_ENDED,
     ])
   })
 })

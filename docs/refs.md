@@ -19,6 +19,7 @@
         - `_meta.acpStack.forkTrim` on the request, advertised as `agentCapabilities._meta.acpStack.forkTrim`, writes the fork with tool output, reasoning and images removed (same entry)
         - `_meta.acpStack.forkThroughCursorId` on the request, advertised as `agentCapabilities._meta.acpStack.forkThroughCursor`, keeps a head fork through the turn of the prompt that cursor lies before (same entry)
     - `_acpStack/launch_env`: an extension request, registered with the SDK's custom-method `onRequest` and advertised as `agentCapabilities._meta.acpStack.launchEnv` (docs/todos.md, the Launch env entry under Delivered)
+    - `session_info_update` with only `_meta.acpStack.agentTurn: { state }` (`running`, then `ended`) brackets each turn Pi starts with no prompt, advertised as `agentCapabilities._meta.acpStack.agentTurns`; it carries no `title` or `updatedAt`, since a null one clears it (docs/todos.md, the Subagents entry under Planned)
     - `usage_update`: the cost spent since the previous update rides the `_meta.acpStack.turnCost` extension field as an amount and currency (docs/todos.md, the Usage entry under Delivered)
     - `SessionConfigOptionCategory` includes `thought_level` (docs/todos.md, the Config options entry under Delivered)
     - `notice` session update (stable since schema v1.25.0): sent only to a client that advertises `clientCapabilities.session.notices` (docs/todos.md, the Other extension UI requests entry)

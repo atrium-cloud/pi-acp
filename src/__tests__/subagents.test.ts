@@ -890,6 +890,7 @@ describe('a client that advertises subagents', () => {
     await finished(subagent)
 
     expect(fixture.transcript(MESSAGE_IDS)).toEqual([
+      frame(TEST_SESSION_ID, { sessionUpdate: 'session_info_update', _meta: { acpStack: { agentTurn: RUNNING } } }),
       frame(TEST_SESSION_ID, { sessionUpdate: 'tool_call', toolCallId: 'tc-1', title: SUBAGENT_TOOL_START, name: SUBAGENT_TOOL_START, kind: 'other', status: 'in_progress', rawInput: startArgs() }),
       frame(TEST_SESSION_ID, { sessionUpdate: 'subagent_update', sessionId: 'sub-1', title: TITLE, state: RUNNING, capabilities: { cancel: {} } }),
       frame(TEST_SESSION_ID, {
@@ -1117,8 +1118,11 @@ describe('a client that does not advertise subagents', () => {
       [TEST_SESSION_ID, 'tool_call'],
       [TEST_SESSION_ID, 'tool_call_update'],
       [TEST_SESSION_ID, 'usage_update'],
+      // The result turn's agent turn bracket.
+      [TEST_SESSION_ID, 'session_info_update'],
       [TEST_SESSION_ID, 'agent_message_chunk'],
       [TEST_SESSION_ID, 'usage_update'],
+      [TEST_SESSION_ID, 'session_info_update'],
     ])
     expect(JSON.stringify(fixture.transcript())).not.toContain('"type":"session"')
   })

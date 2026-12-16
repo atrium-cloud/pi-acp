@@ -2254,9 +2254,10 @@ describe('ACP v2 agent', () => {
       expect(fixture.kinds(start).filter((kind) => !kind.startsWith('response:'))).toEqual([
         'update:user_message',
         'update:state_update:running',
-        'update:tool_call_update',
         'update:state_update:idle',
+        // What the run sent before the ack goes out in its own span.
         'update:state_update:running',
+        'update:tool_call_update',
         'update:tool_call_update',
         'update:usage_update',
         'update:state_update:idle',

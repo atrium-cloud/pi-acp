@@ -1,7 +1,9 @@
 import type { SessionConfigOption, SessionUpdate, ToolCallContent, ToolCallLocation, ToolKind, Usage } from '@agentclientprotocol/sdk/unstable'
 
 import {
+  type AgentTurnState,
   META_KEY_ACP_STACK_NAMESPACE,
+  META_KEY_AGENT_TURN,
   META_KEY_BACKGROUNDED,
   META_KEY_TURN_COST,
   PI_REDACTED_THINKING_PLACEHOLDER,
@@ -218,6 +220,11 @@ export function addUsage(left: Usage | undefined, right: Usage | undefined): Usa
 
 export function sessionInfoUpdate(title: string): SessionUpdate {
   return { sessionUpdate: 'session_info_update', title }
+}
+
+/** No title or timestamp: in v1 a null one clears it. */
+export function agentTurnUpdate(state: AgentTurnState): SessionUpdate {
+  return { sessionUpdate: 'session_info_update', _meta: { [META_KEY_ACP_STACK_NAMESPACE]: { [META_KEY_AGENT_TURN]: { state } } } }
 }
 
 export function configOptionUpdate(configOptions: SessionConfigOption[]): SessionUpdate {

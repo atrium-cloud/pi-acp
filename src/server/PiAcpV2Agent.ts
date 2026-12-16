@@ -184,7 +184,7 @@ export class PiAcpV2Agent {
 
   private initialize(): acpV2.InitializeResponse {
     // Subagents are baseline in v2, and a turn Pi starts is reported on its own, so no prompt is held for one.
-    this.server.setClientProfile({ notices: true, cursors: false, chunkMessageIds: true, subagents: true })
+    this.server.setClientProfile({ notices: true, cursors: false, chunkMessageIds: true, subagents: true, agentTurns: false })
     return {
       protocolVersion: acpV2.PROTOCOL_VERSION,
       info: { name: AGENT_NAME, title: AGENT_TITLE, version: AGENT_VERSION },
