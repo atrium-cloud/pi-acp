@@ -8,6 +8,7 @@ import {
   ENV_SUBAGENT_MODEL_REQUIRED,
   SUBAGENT_EXTENSION_FILENAME,
   SUBAGENT_MODEL_REQUIRED_ON,
+  SUBAGENT_OUTCOME_USER_STOPPED,
   SUBAGENT_RESULT_MESSAGE_TYPE,
   SUBAGENT_SENTINEL_PREFIX,
   SUBAGENT_TOOL_LIST,
@@ -269,6 +270,20 @@ describe('subagent event channel', () => {
         { customType: SUBAGENT_RESULT_MESSAGE_TYPE, content: 'Subagent "Call sites" (id sub-2) ended with error: provider overloaded.', display: true, details: failed },
         { triggerTurn: true, deliverAs: 'followUp' },
       ],
+    ])
+  })
+
+  it('words a subagent the user stopped as stopped, apart from its output so far', async () => {
+    const pi = loadExtension()
+    const stopped = { ...FINISH, outcome: SUBAGENT_OUTCOME_USER_STOPPED, text: 'Read two files' }
+    const ctx = ctxAnswering([JSON.stringify({ ...stopped, text: '', triggerTurn: false }), JSON.stringify({ ...stopped, triggerTurn: false }), undefined])
+
+    pi.sessionStart?.({}, ctx)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(pi.messages.map(([message]) => (message as { content: string }).content)).toEqual([
+      'Subagent "Call sites" (id sub-1) was stopped by the user before it finished.',
+      'Subagent "Call sites" (id sub-1) was stopped by the user before it finished.\n\nIts output before the stop:\n\nRead two files',
     ])
   })
 

@@ -22,6 +22,7 @@ import {
   SUBAGENT_OPERATION_START,
   SUBAGENT_OPERATION_WAIT,
   SUBAGENT_OUTCOME_ERROR,
+  SUBAGENT_OUTCOME_USER_STOPPED,
   SUBAGENT_RESULT_REPORT_TIMEOUT_MS,
   SUBAGENT_SESSION_DIR_SEGMENTS,
   SUBAGENT_TOOL_LIST,
@@ -68,6 +69,7 @@ const NO_SUBAGENTS_TEXT = 'This session has no subagents.'
 const NOTHING_RUNNING_TEXT = 'No subagent of this session is running, and no result is waiting.'
 const NO_ACTIVITY_TEXT = 'no output yet'
 const UNKNOWN_OUTCOME_TEXT = 'idle, how its last turn ended is unknown'
+const USER_STOPPED_LISTING_TEXT = 'idle, the user stopped its last turn'
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -92,7 +94,7 @@ export interface PiUsage {
 export interface SubagentFinish {
   readonly subagentId: string
   readonly title: string
-  readonly outcome: StopReason | typeof SUBAGENT_OUTCOME_ERROR
+  readonly outcome: StopReason | typeof SUBAGENT_OUTCOME_ERROR | typeof SUBAGENT_OUTCOME_USER_STOPPED
   /** Set only on an `error` outcome. */
   readonly error?: string
   /** The text of the turn's last assistant message; empty when it had none. */
@@ -246,8 +248,8 @@ interface Subagent {
   running: boolean
   /** A background process of its holds its Pi up; its exit starts a turn whose result the main agent takes. */
   backgroundHeld: boolean
-  /** A `session/cancel` of its main session stopped its current turn. */
-  stoppedByCancel: boolean
+  /** The user stopped its current turn, with `session/cancel` on it or on its main session. */
+  stoppedByUser: boolean
   /** Its current turn was asked to stop, so it goes from here to `idle`. */
   stopping: boolean
   /** How its last turn ended; undefined until one has. */
@@ -443,9 +445,7 @@ export class SubagentRuntime implements SubagentHost {
     for (const pending of main.undelivered) pending.triggerTurn = false
     for (const start of main.starts) start.cancelled = true
     for (const subagent of main.subagents) {
-      if (!subagent.running) continue
-      subagent.stoppedByCancel = true
-      stopTurn(subagent)
+      if (subagent.running) stopTurn(subagent)
     }
   }
 
@@ -461,7 +461,8 @@ export class SubagentRuntime implements SubagentHost {
   }
 
   /** `session/cancel` naming a subagent: a running one the client was shown stops
-   * alone, and anything else is ignored. False when no live subagent has the id. */
+   * alone, and anything else is ignored. False when no live subagent has the id.
+   * Its result tells the main agent the user stopped it, without starting a turn. */
   cancelSubagent(sessionId: string): boolean {
     const subagent = this.liveById(sessionId)
     if (subagent === undefined) return false
@@ -887,7 +888,7 @@ export class SubagentRuntime implements SubagentHost {
       turns: 0,
       running: false,
       backgroundHeld: false,
-      stoppedByCancel: false,
+      stoppedByUser: false,
       stopping: false,
       lastOutcome: undefined,
       lastIdleState: undefined,
@@ -1103,7 +1104,7 @@ export class SubagentRuntime implements SubagentHost {
     subagent.running = true
     // A turn that starts while the last one finishes its usage reads leaves that one's record.
     if (!wasRunning) {
-      subagent.stoppedByCancel = false
+      subagent.stoppedByUser = false
       subagent.stopping = false
       subagent.recorder.reset()
     }
@@ -1145,7 +1146,7 @@ export class SubagentRuntime implements SubagentHost {
           content: [{ type: 'text', text: event.text }],
         }, subagent)
       }
-      main.undelivered.push({ finish: event, triggerTurn: !subagent.stoppedByCancel })
+      main.undelivered.push({ finish: event, triggerTurn: !subagent.stoppedByUser })
       this.deliver(main)
       if (subagent.connection.dead !== null && !subagent.running) this.retire(subagent)
     }
@@ -1310,8 +1311,9 @@ function takeWait(main: MainSession): Wait | undefined {
   return wait
 }
 
-/** A steered message still in Pi's queue would outlive a plain abort. */
+/** The user's stop. A steered message still in Pi's queue would outlive a plain abort. */
 function stopTurn(subagent: Subagent): void {
+  subagent.stoppedByUser = true
   subagent.stopping = true
   subagent.connection.cancelClearingQueue().catch((error: unknown) => {
     console.error(subagentLogLine(subagent.id, `failed to clear the subagent's queue on cancel: ${asMessage(error)}`))
@@ -1388,12 +1390,15 @@ function list(main: MainSession, stored: ReadonlyMap<string, StoredSubagent>): L
     outcome: subagent.outcome,
   }))
   const subagents = [...live, ...unrun]
-  const lines = subagents.map((listing) => {
-    const state =
-      listing.state === 'running' ? 'running' : listing.outcome === null ? UNKNOWN_OUTCOME_TEXT : `idle, its last turn ended with ${listing.outcome}`
-    return `- "${listing.title}" (id ${listing.subagentId}): ${state}`
-  })
+  const lines = subagents.map((listing) => `- "${listing.title}" (id ${listing.subagentId}): ${listingState(listing)}`)
   return { text: lines.length === 0 ? NO_SUBAGENTS_TEXT : lines.join(LINE_SEPARATOR), details: { subagents } }
+}
+
+function listingState(listing: SubagentListing): string {
+  if (listing.state === 'running') return 'running'
+  if (listing.outcome === null) return UNKNOWN_OUTCOME_TEXT
+  if (listing.outcome === SUBAGENT_OUTCOME_USER_STOPPED) return USER_STOPPED_LISTING_TEXT
+  return `idle, its last turn ended with ${listing.outcome}`
 }
 
 /** Model first, since a model set re-resolves the level; each is the given value
@@ -1435,7 +1440,8 @@ function finishEvent(subagent: Subagent, ending: TurnEnding): SubagentFinish {
   const cost = subagent.recorder.takeTurnCost()
   if ('error' in ending) return { ...base, outcome: SUBAGENT_OUTCOME_ERROR, error: asMessage(ending.error), usage: null }
   const usage = ending.usage === undefined || model === undefined ? null : piUsage(ending.usage, cost)
-  return { ...base, outcome: ending.stopReason, usage }
+  const userStopped = subagent.stoppedByUser && ending.stopReason === 'cancelled'
+  return { ...base, outcome: userStopped ? SUBAGENT_OUTCOME_USER_STOPPED : ending.stopReason, usage }
 }
 
 function piUsage(usage: Usage, cost: number): PiUsage {

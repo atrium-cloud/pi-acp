@@ -7,6 +7,7 @@ import {
   SUBAGENT_OPERATION_MESSAGE,
   SUBAGENT_OPERATION_START,
   SUBAGENT_OPERATION_WAIT,
+  SUBAGENT_OUTCOME_USER_STOPPED,
   SUBAGENT_RESULT_MESSAGE_TYPE,
   SUBAGENT_SENTINEL_PREFIX,
   SUBAGENT_TOOL_LIST,
@@ -97,6 +98,8 @@ const WAIT_TOOL_PARAMETERS = {
 }
 const NO_DIALOG_TEXT = "The subagent tools need the dialogs Pi's RPC mode offers, which this session lacks."
 const UNANSWERED_TEXT = 'The adapter did not answer this call.'
+const USER_STOPPED_RESULT_TEXT = 'was stopped by the user before it finished.'
+const USER_STOPPED_OUTPUT_TEXT = 'Its output before the stop:'
 
 // ── Sentinel ──────────────────────────────────────────────────────────────────
 
@@ -263,13 +266,20 @@ export const SUBAGENT_EXTENSION_SOURCE = [
   `const WAIT_TOOL = ${JSON.stringify(WAIT_TOOL)}`,
   `const NO_DIALOG = ${JSON.stringify(NO_DIALOG_TEXT)}`,
   `const UNANSWERED = ${JSON.stringify(UNANSWERED_TEXT)}`,
+  `const USER_STOPPED = ${JSON.stringify(SUBAGENT_OUTCOME_USER_STOPPED)}`,
+  `const USER_STOPPED_TEXT = ${JSON.stringify(USER_STOPPED_RESULT_TEXT)}`,
+  `const USER_STOPPED_OUTPUT_TEXT = ${JSON.stringify(USER_STOPPED_OUTPUT_TEXT)}`,
   'const sentinel = (fields) => PREFIX + JSON.stringify(fields)',
   'const replied = (text, details) => ({ content: [{ type: "text", text }], details })',
   'const failure = (text) => ({ content: [{ type: "text", text }], details: {}, isError: true })',
   'const describe = (error) => (error instanceof Error ? error.message : String(error))',
-  'const resultText = (event) =>',
-  '  `Subagent "${event.title}" (id ${event.subagentId}) ended with ${event.outcome}${event.error === undefined ? "" : `: ${event.error}`}.` +',
-  '  (event.text === "" ? "" : `\\n\\n${event.text}`)',
+  'const resultText = (event) => {',
+  '  const name = `Subagent "${event.title}" (id ${event.subagentId})`',
+  '  if (event.outcome === USER_STOPPED) {',
+  '    return `${name} ${USER_STOPPED_TEXT}` + (event.text === "" ? "" : `\\n\\n${USER_STOPPED_OUTPUT_TEXT}\\n\\n${event.text}`)',
+  '  }',
+  '  return `${name} ended with ${event.outcome}${event.error === undefined ? "" : `: ${event.error}`}.` + (event.text === "" ? "" : `\\n\\n${event.text}`)',
+  '}',
   'const ask = async (ctx, signal, fields) => {',
   '  if (!ctx.hasUI) return { failed: failure(NO_DIALOG) }',
   '  const answer = await ctx.ui.input(sentinel(fields), undefined, { signal })',

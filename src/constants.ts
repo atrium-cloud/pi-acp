@@ -392,6 +392,8 @@ export const SUBAGENT_RESULT_REPORT_TIMEOUT_MS = PROMPT_ACK_TIMEOUT_MS
 export const SUBAGENT_USAGE_KIND = 'subagent'
 /** How a subagent turn that failed ended, beside ACP's stop reasons. */
 export const SUBAGENT_OUTCOME_ERROR = 'error'
+/** How a turn the user stopped ended, with `session/cancel` on the subagent or its main session. */
+export const SUBAGENT_OUTCOME_USER_STOPPED = 'stopped_by_user'
 /** Under the agent dir, then the main session's id: outside Pi's session store,
  * so no listing shows a subagent. */
 export const SUBAGENT_SESSION_DIR_SEGMENTS: readonly string[] = ['pi-acp', 'subagents']

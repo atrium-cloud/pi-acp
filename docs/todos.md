@@ -134,6 +134,10 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
             - The adapter answers the channel only while the main session has no turn in flight, so each result runs as a turn of its own and never waits in Pi's queue.
         - `session/cancel` on a main session stops every running subagent of that session.
             - A result that cancel caused, or found undelivered, is appended to the session without starting a turn.
+        - A turn the user stopped, by `session/cancel` on the subagent or on its main session, ends with the outcome `stopped_by_user`.
+            - The main agent reads `Subagent "<title>" (id <id>) was stopped by the user before it finished.`, then any output it had, after `Its output before the stop:`.
+            - A `wait_subagent` in flight returns it; otherwise it joins the main session's context without starting a turn.
+            - `list_subagents` shows the subagent as `idle, the user stopped its last turn`.
         - A tool's parameters are the arguments Pi announced for its call; a sentinel carries the operation and the tool call id only.
         - One event channel is open per Pi; a second dialog opened beside it is refused.
     - Settings

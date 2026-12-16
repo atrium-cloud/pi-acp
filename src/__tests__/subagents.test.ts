@@ -21,6 +21,7 @@ import {
   JSONRPC_INTERNAL_ERROR,
   PROTOCOL_VERSION,
   SUBAGENT_MODEL_REQUIRED_ON,
+  SUBAGENT_OUTCOME_USER_STOPPED,
   SUBAGENT_RESULT_MESSAGE_TYPE,
   SUBAGENT_RESULT_REPORT_TIMEOUT_MS,
   SUBAGENT_SENTINEL_PREFIX,
@@ -550,7 +551,7 @@ describe('subagent finish events', () => {
     await vi.waitFor(() => expect(commandTypes(subagent)).toContain('abort'))
     subagent.emit({ type: 'agent_settled', aborted: true } as never)
 
-    expect(valueOf(await channel)).toMatchObject({ ...finishOf('sub-1', '', 'cancelled'), triggerTurn: false })
+    expect(valueOf(await channel)).toMatchObject({ ...finishOf('sub-1', '', SUBAGENT_OUTCOME_USER_STOPPED), triggerTurn: false })
   })
 
   it('report the error of a subagent whose Pi exits mid-turn, with no usage', async () => {
@@ -871,7 +872,7 @@ describe('wait_subagent', () => {
     subagent.emit({ type: 'agent_settled', aborted: true } as never)
     main.emit({ type: 'agent_settled', aborted: true } as never)
 
-    expect(valueOf(await channel)).toMatchObject({ ...finishOf('sub-1', '', 'cancelled'), triggerTurn: false })
+    expect(valueOf(await channel)).toMatchObject({ ...finishOf('sub-1', '', SUBAGENT_OUTCOME_USER_STOPPED), triggerTurn: false })
   })
 })
 
@@ -992,6 +993,35 @@ describe('a client that advertises subagents', () => {
     expect(commandCount(first, 'abort')).toBe(1)
     expect(commandTypes(second)).not.toContain('abort')
     expect(commandTypes(main)).not.toContain('abort')
+  })
+
+  it('tells the main agent the user stopped a subagent: in its wait mid-turn, quietly on the channel when idle, and in its list', async () => {
+    const { fixture, main, subagents } = await startScenario({ exposed: true })
+    announceStarts(main, ['tc-1'])
+    announce(main, 'tc-2', SUBAGENT_TOOL_START, startArgs({ title: 'Tests' }))
+    await start(main, 'tc-1')
+    await start(main, 'tc-2')
+    const [first, second] = [await promptSent(subagents[0]), await promptSent(subagents[1])]
+    const stop = async (subagent: FakePiClient, sessionId: string): Promise<void> => {
+      subagent.emit({ type: 'agent_start' } as never)
+      await fixture.client.notify(acp.methods.agent.session.cancel, { sessionId })
+      await vi.waitFor(() => expect(commandTypes(subagent)).toContain('abort'))
+      subagent.emit({ type: 'agent_settled', aborted: true } as never)
+    }
+
+    announce(main, 'tc-w', SUBAGENT_TOOL_WAIT)
+    const waited = wait(main, 'tc-w')
+    await stop(first, 'sub-1')
+    expect(valueOf(await waited)).toEqual({ finish: expect.objectContaining(finishOf('sub-1', '', SUBAGENT_OUTCOME_USER_STOPPED)) })
+    announce(main, 'tc-l', SUBAGENT_TOOL_LIST)
+    expect(valueOf(await sentinel(main, 'list', 'tc-l'))).toMatchObject({
+      text: `- "${TITLE}" (id sub-1): idle, the user stopped its last turn\n- "Tests" (id sub-2): running`,
+    })
+
+    settleMainTurn(main, ['tc-1', 'tc-2'])
+    const channel = dialog(main, EVENTS_TITLE)
+    await stop(second, 'sub-2')
+    expect(valueOf(await channel)).toMatchObject({ subagentId: 'sub-2', outcome: SUBAGENT_OUTCOME_USER_STOPPED, triggerTurn: false })
   })
 
   it('reports message_subagent running an idle subagent again, with the message and its reference', async () => {
@@ -1170,7 +1200,7 @@ describe('a client that does not advertise subagents', () => {
     await fixture.client.notify(acp.methods.agent.session.cancel, { sessionId: TEST_SESSION_ID })
     await vi.waitFor(() => expect(commandTypes(subagent)).toContain('abort'))
     subagent.emit({ type: 'agent_settled', aborted: true } as never)
-    expect(valueOf(await channel)).toMatchObject({ ...finishOf('sub-1', '', 'cancelled'), triggerTurn: false })
+    expect(valueOf(await channel)).toMatchObject({ ...finishOf('sub-1', '', SUBAGENT_OUTCOME_USER_STOPPED), triggerTurn: false })
     appendResult(main)
     void dialog(main, EVENTS_TITLE)
 
@@ -1199,7 +1229,7 @@ describe('a client that does not advertise subagents', () => {
     main.emit({ type: 'tool_execution_end', toolCallId: 'tc-1', toolName: SUBAGENT_TOOL_START, result: {}, isError: true } as never)
     main.emit({ type: 'agent_settled', aborted: true } as never)
 
-    expect(valueOf(await channel)).toMatchObject({ ...finishOf('sub-1', '', 'cancelled'), triggerTurn: false })
+    expect(valueOf(await channel)).toMatchObject({ ...finishOf('sub-1', '', SUBAGENT_OUTCOME_USER_STOPPED), triggerTurn: false })
     appendResult(main)
     void dialog(main, EVENTS_TITLE)
     await expect(response).resolves.toMatchObject({ stopReason: 'cancelled' })
