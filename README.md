@@ -45,7 +45,7 @@ This project will be deprecated when Pi ships a complete and current ACP impleme
 
 ## Background shell commands
 
-Every session's and subagent's `bash` tool can run a command in the background: the agent asks for it, or a command still running after the threshold moves there on its own. The agent keeps working and manages the process with `bash_output`, `bash_wait`, `bash_kill` and `bash_list`. When the process exits, the agent is told, and an idle session starts a turn for it.
+Every session's and subagent's `bash` tool can run a command in the background: the agent asks for it, or a command still running after the threshold moves there on its own. The agent keeps working and manages the process with `read_bash`, `wait_bash`, `kill_bash` and `list_bash`. When the process exits, the agent is told, and an idle session starts a turn for it.
 
 Each shell call's terminal streams its complete output, also after the call completes, until its process exits. A session with a running background process keeps its Pi subprocess up through `PI_ACP_IDLE_TIMEOUT_MS`.
 

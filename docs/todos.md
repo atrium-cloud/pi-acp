@@ -509,7 +509,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
             - The subagents themselves stay the parent's: a fork's subagent directory is its own session id's, so `message_subagent` and `wait_subagent` in the fork answer that it has no such subagent.
         - Background bash: `bash` and its companion tools' results are stubbed like any tool's, and so is the content of a process's exit message (`custom_message` `pi-acp.bash-exit`), which carries its last lines; the exit's custom entry is kept.
             - A backgrounded call already holds its result, so a fork of a parent whose process still runs copies no call without one.
-            - The processes stay the parent's: a fork's Pi keeps its own process table and its logs beside its own file, so `bash_output`, `bash_wait` and `bash_kill` in the fork reach only the fork's own processes, whose ids count from `sh-1` again.
+            - The processes stay the parent's: a fork's Pi keeps its own process table and its logs beside its own file, so `read_bash`, `wait_bash` and `kill_bash` in the fork reach only the fork's own processes, whose ids count from `sh-1` again.
         - A `context_edit` entry's replacement content stands in for its target's in Pi's model context, so it is trimmed by the target's rules; a `null` replacement is kept.
         - Every other entry, and every id and parent id, is copied as it is, so the tree, its leaf, the prompt keys and the cursors are unchanged.
         - It runs after the cut, so it composes with `cursorId` and with instructions.
@@ -570,14 +570,15 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
             - A foreground command still running at the threshold moves to the background on its own.
             - A backgrounded call returns the process id and the last 20 lines of output.
             - A call that ends by abort or timeout returns an error result carrying its log path.
-        - `bash_output` pages a process's log by line, with `offset`, `limit` (default 200, at most 2000) and a regular expression `pattern`.
-        - `bash_wait` waits for a process to end, up to a timeout (default 30 s, at most 600 s); ending the wait leaves the process running.
-        - `bash_kill` stops a process and returns its final state.
-        - `bash_list` lists the session's processes, newest first.
+        - `read_bash` pages a process's log by line, with `offset`, `limit` (default 200, at most 2000) and a regular expression `pattern`.
+        - `wait_bash` waits for a process to end, up to a timeout (default 30 s, at most 600 s); ending the wait leaves the process running.
+        - `kill_bash` stops a process and returns its final state.
+        - `list_bash` lists the session's processes, newest first.
+        - The four are verb-first, like the subagent tools and `update_plan`; before v0.1.24 they were `bash_output`, `bash_wait`, `bash_kill` and `bash_list`.
         - A process id is `sh-<n>`, minted by the extension; a provider's tool call id can run past 400 characters and contain `/`.
         - Every id a tool receives is checked against `sh-<n>` before any file access.
         - The companion tools run ungated; `bash` stays behind the permission gate.
-        - The tool guidance tells the model to background servers and watchers, to wait for the exit message rather than poll with `sleep`, and to page long output with `bash_output`.
+        - The tool guidance tells the model to background servers and watchers, to wait for the exit message rather than poll with `sleep`, and to page long output with `read_bash`.
     - Runtime
         - esbuild bundles the extension on its own, and `dist/index.js` embeds it as base64; it is written to the adapter's temp directory at startup, so the release stays one file.
             - The build fails if the bundle carries ACP SDK or `zod` code, which Pi does not supply.
@@ -659,7 +660,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - When another extension also registers `bash`, which one serves calls is Pi's choice.
             - A call the other one serves names no log, so it renders through the snapshot path.
     - Verified live against Pi 1.10.0 (2026-12-14)
-        - The e2e tier's four background bash cases pass: a backgrounded terminal streaming across turns until `bash_kill`, a 5000-line foreground call with its replay from the log, a background exit starting a turn on an idle session, and v2 `terminal/cancel`.
+        - The e2e tier's four background bash cases pass: a backgrounded terminal streaming across turns until `kill_bash`, a 5000-line foreground call with its replay from the log, a background exit starting a turn on an idle session, and v2 `terminal/cancel`.
         - Asked to run `sleep 30`, the model backgrounds it unless the prompt says foreground.
         - With the background bash extension and a second extension that registers `bash` in its factory, loaded with `-e` in either order, Pi starts in RPC mode and answers `get_state`. Which `bash` then serves calls was not exercised.
         - A plain `.js` extension loaded with `-e` imports `typebox` and `@earendil-works/pi-coding-agent` as values, and registers a tool named `bash` at `session_start`.

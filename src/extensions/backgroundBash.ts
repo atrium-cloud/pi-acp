@@ -35,7 +35,7 @@ import {
   BASH_TOOL,
   BASH_TOOL_KILL,
   BASH_TOOL_LIST,
-  BASH_TOOL_OUTPUT,
+  BASH_TOOL_READ,
   BASH_TOOL_WAIT,
   BASH_WAIT_SECONDS_DEFAULT,
   BASH_WAIT_SECONDS_MAX,
@@ -301,7 +301,7 @@ class ProcessTable {
       logLines: shell.logLines,
       logCapped: shell.logCapped,
     }
-    const content = `Background command ${shell.id} (${firstLine(shell.command)}) ${shell.status()} after ${formatSeconds(entry.durationMs)}. Last lines:\n${shell.tailLines().text}\nFull output: ${BASH_TOOL_OUTPUT} id=${shell.id}.`
+    const content = `Background command ${shell.id} (${firstLine(shell.command)}) ${shell.status()} after ${formatSeconds(entry.durationMs)}. Last lines:\n${shell.tailLines().text}\nFull output: ${BASH_TOOL_READ} id=${shell.id}.`
     this.pi.appendEntry(BASH_EXIT_CUSTOM_TYPE, entry)
     this.pi.sendMessage({ customType: BASH_EXIT_CUSTOM_TYPE, content, display: true, details: entry }, { deliverAs: 'steer', triggerTurn: true })
   }
@@ -385,14 +385,14 @@ function registerBash(pi: ExtensionAPI, table: ProcessTable, cwd: string, thresh
       base.description,
       'Set background to true to run a command in the background.',
       autoBackground,
-      `A background command returns a process id; its full output stays readable with ${BASH_TOOL_OUTPUT}, and a message arrives when it exits.`,
+      `A background command returns a process id; its full output stays readable with ${BASH_TOOL_READ}, and a message arrives when it exits.`,
     ].filter((line) => line !== undefined).join(' '),
     promptGuidelines: [
       ...(base.promptGuidelines ?? []),
       'Use `background: true` for servers, watchers and anything that never exits.',
       ...(autoBackground === undefined ? [] : [autoBackground]),
       'Never poll with `sleep`; a message arrives when a background command exits.',
-      `Read long output with ${BASH_TOOL_OUTPUT} instead of rerunning the command.`,
+      `Read long output with ${BASH_TOOL_READ} instead of rerunning the command.`,
     ],
     async execute(toolCallId, params, signal, onUpdate, ctx) {
       const { background, ...input } = params
@@ -430,7 +430,7 @@ function registerBash(pi: ExtensionAPI, table: ProcessTable, cwd: string, thresh
         table.background(shell)
         const tail = shell.tailLines()
         const why = background === true ? 'started in the background' : `still running after ${thresholdSeconds} s`
-        const text = `Running in the background as ${shell.id} (${why}). Output so far, last ${tail.count} lines:\n${tail.text}\nYou will get a message when it exits. Use ${BASH_TOOL_OUTPUT}, ${BASH_TOOL_WAIT} or ${BASH_TOOL_KILL} with this id.`
+        const text = `Running in the background as ${shell.id} (${why}). Output so far, last ${tail.count} lines:\n${tail.text}\nYou will get a message when it exits. Use ${BASH_TOOL_READ}, ${BASH_TOOL_WAIT} or ${BASH_TOOL_KILL} with this id.`
         return { content: [{ type: 'text', text }], details: { ...ids, background: true }, isError: false }
       }
       const settled = await shell.settled
@@ -446,8 +446,8 @@ function registerCompanionTools(pi: ExtensionAPI, table: ProcessTable): void {
   const unknown = (tool: string, processId: string): AgentToolResult<undefined> => textResult(`${tool}: no process ${processId} in this session`, true)
 
   pi.registerTool({
-    name: BASH_TOOL_OUTPUT,
-    label: BASH_TOOL_OUTPUT,
+    name: BASH_TOOL_READ,
+    label: BASH_TOOL_READ,
     description: `Read lines of a ${BASH_TOOL} process's full output log. Without offset, returns the last lines. With pattern, only lines matching that JavaScript regular expression count.`,
     parameters: Type.Object({
       id,
@@ -457,12 +457,12 @@ function registerCompanionTools(pi: ExtensionAPI, table: ProcessTable): void {
     }),
     async execute(_toolCallId, params) {
       const found = table.find(params.id)
-      if (found === undefined) return unknown(BASH_TOOL_OUTPUT, params.id)
+      if (found === undefined) return unknown(BASH_TOOL_READ, params.id)
       let filter: RegExp | undefined
       try {
         filter = params.pattern === undefined ? undefined : new RegExp(params.pattern)
       } catch (error) {
-        return textResult(`${BASH_TOOL_OUTPUT}: invalid pattern ${JSON.stringify(params.pattern)}: ${String(error)}`, true)
+        return textResult(`${BASH_TOOL_READ}: invalid pattern ${JSON.stringify(params.pattern)}: ${String(error)}`, true)
       }
       const limit = Math.min(params.limit ?? BASH_OUTPUT_PAGE_LINES_DEFAULT, BASH_OUTPUT_PAGE_LINES_MAX)
       const page = await readPage(found.logPath, filter, params.offset, limit)

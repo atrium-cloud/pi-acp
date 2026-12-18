@@ -162,7 +162,7 @@ describe('background bash: background processes', () => {
       content: [
         {
           type: 'text',
-          text: 'Running in the background as sh-1 (still running after 1 s). Output so far, last 1 lines:\nstart\nYou will get a message when it exits. Use bash_output, bash_wait or bash_kill with this id.',
+          text: 'Running in the background as sh-1 (still running after 1 s). Output so far, last 1 lines:\nstart\nYou will get a message when it exits. Use read_bash, wait_bash or kill_bash with this id.',
         },
       ],
       details: { logPath: session.logPath('sh-1'), processId: 'sh-1', background: true },
@@ -179,7 +179,7 @@ describe('background bash: background processes', () => {
     expect(session.messages[0]?.options).toEqual({ deliverAs: 'steer', triggerTurn: true })
     const content = String(session.messages[0]?.message.content)
     expect(content.startsWith(`Background command sh-1 (${command}) exited with code 0 after `)).toBe(true)
-    expect(content.endsWith(' s. Last lines:\nstart\ndone\nFull output: bash_output id=sh-1.')).toBe(true)
+    expect(content.endsWith(' s. Last lines:\nstart\ndone\nFull output: read_bash id=sh-1.')).toBe(true)
     expect(session.statuses).toEqual(['1 running', undefined])
   })
 
@@ -187,23 +187,23 @@ describe('background bash: background processes', () => {
     const session = await startSession()
     const started = await session.run('bash', { command: 'seq 1 500', background: true })
     expect(textOf(started)).toMatch(/^Running in the background as sh-1 \(started in the background\)/)
-    await session.run('bash_wait', { id: 'sh-1' })
-    expect(textOf(await session.run('bash_output', { id: 'sh-1' }))).toBe(`Lines 301-500 of 500 for sh-1, exited\n${lines(301, 500).trimEnd()}`)
-    expect(textOf(await session.run('bash_output', { id: 'sh-1', offset: 10, limit: 3 }))).toBe('Lines 10-12 of 500 for sh-1, exited\n10\n11\n12')
-    expect(textOf(await session.run('bash_output', { id: 'sh-1', pattern: '^4\\d$' }))).toBe(
+    await session.run('wait_bash', { id: 'sh-1' })
+    expect(textOf(await session.run('read_bash', { id: 'sh-1' }))).toBe(`Lines 301-500 of 500 for sh-1, exited\n${lines(301, 500).trimEnd()}`)
+    expect(textOf(await session.run('read_bash', { id: 'sh-1', offset: 10, limit: 3 }))).toBe('Lines 10-12 of 500 for sh-1, exited\n10\n11\n12')
+    expect(textOf(await session.run('read_bash', { id: 'sh-1', pattern: '^4\\d$' }))).toBe(
       `Lines 1-10 of 500 (matching 10) for sh-1, exited\n${lines(40, 49).trimEnd()}`,
     )
-    const invalid = await session.run('bash_output', { id: 'sh-1', pattern: '(' })
+    const invalid = await session.run('read_bash', { id: 'sh-1', pattern: '(' })
     expect(invalid.isError).toBe(true)
-    expect(textOf(invalid)).toMatch(/^bash_output: invalid pattern "\("/)
+    expect(textOf(invalid)).toMatch(/^read_bash: invalid pattern "\("/)
   })
 
   it('counts blank lines in a page header like any other line', async () => {
     const session = await startSession()
     await session.run('bash', { command: 'echo' })
     await session.run('bash', { command: "printf 'foo\\n\\n'" })
-    expect(textOf(await session.run('bash_output', { id: 'sh-1' }))).toBe('Lines 1-1 of 1 for sh-1, exited\n')
-    expect(textOf(await session.run('bash_output', { id: 'sh-2' }))).toBe('Lines 1-2 of 2 for sh-2, exited\nfoo\n')
+    expect(textOf(await session.run('read_bash', { id: 'sh-1' }))).toBe('Lines 1-1 of 1 for sh-1, exited\n')
+    expect(textOf(await session.run('read_bash', { id: 'sh-2' }))).toBe('Lines 1-2 of 2 for sh-2, exited\nfoo\n')
   })
 
   it('never moves a call whose turn is already cancelled to the background', async () => {
@@ -219,7 +219,7 @@ describe('background bash: background processes', () => {
   it('kills a background process and reports it killed', async () => {
     const session = await startSession()
     await session.run('bash', { command: 'sleep 60', background: true })
-    expect(textOf(await session.run('bash_kill', { id: 'sh-1' }))).toMatch(/^sh-1 was killed\./)
+    expect(textOf(await session.run('kill_bash', { id: 'sh-1' }))).toMatch(/^sh-1 was killed\./)
     await vi.waitFor(() => expect(session.entries).toHaveLength(1), WAIT)
     expect(session.entries[0]?.data).toMatchObject({ exitCode: null, killed: true })
   })
@@ -235,7 +235,7 @@ describe('background bash: background processes', () => {
     await session.command(BASH_KILL_COMMAND, JSON.stringify({ toolCallId: 'call-bash-0' }))
     await session.command(BASH_KILL_COMMAND, JSON.stringify({ toolCallId: 'call-unknown' }))
     await expect(session.command(BASH_KILL_COMMAND, 'private-argument')).rejects.toThrow(/^pi-acp-bash-kill: the argument is not a JSON object/)
-    expect(textOf(await session.run('bash_list', {}))).toMatch(/^sh-2 {2}background {2}.+\nsh-1 {2}killed {2}/)
+    expect(textOf(await session.run('list_bash', {}))).toMatch(/^sh-2 {2}background {2}.+\nsh-1 {2}killed {2}/)
     expect(logged).not.toHaveBeenCalled()
     logged.mockRestore()
   })
@@ -243,8 +243,8 @@ describe('background bash: background processes', () => {
   it('waits for a process up to the timeout, then until it ends', async () => {
     const session = await startSession()
     await session.run('bash', { command: 'sleep 1; echo finished', background: true })
-    expect(textOf(await session.run('bash_wait', { id: 'sh-1', timeout: 0.1 }))).toMatch(/^sh-1 is running\./)
-    expect(textOf(await session.run('bash_wait', { id: 'sh-1', timeout: 5 }))).toBe('sh-1 exited with code 0. Last 1 lines:\nfinished')
+    expect(textOf(await session.run('wait_bash', { id: 'sh-1', timeout: 0.1 }))).toMatch(/^sh-1 is running\./)
+    expect(textOf(await session.run('wait_bash', { id: 'sh-1', timeout: 5 }))).toBe('sh-1 exited with code 0. Last 1 lines:\nfinished')
   })
 
   it('applies a model-given timeout in the background and reports only its status line', async () => {
@@ -254,7 +254,7 @@ describe('background bash: background processes', () => {
     await vi.waitFor(() => expect(session.messages).toHaveLength(1), WAIT)
     expect(session.entries[0]?.data).toMatchObject({ exitCode: null, killed: false })
     expect(session.messages[0]?.message.content).toMatch(/^Background command sh-1 \(.+\) exited \(Command timed out after 1 seconds\) after /)
-    expect(textOf(await session.run('bash_wait', { id: 'sh-1' }))).toMatch(/^sh-1 exited \(Command timed out after 1 seconds\)\./)
+    expect(textOf(await session.run('wait_bash', { id: 'sh-1' }))).toMatch(/^sh-1 exited \(Command timed out after 1 seconds\)\./)
     expect(logged.mock.calls).toEqual([[expect.stringMatching(/background bash: sh-1: Command timed out after 1 seconds$/)]])
     logged.mockRestore()
   })
@@ -263,7 +263,7 @@ describe('background bash: background processes', () => {
     const session = await startSession()
     await session.run('bash', { command: 'sleep 60', background: true })
     await session.shutdown()
-    expect(textOf(await session.run('bash_list', {}))).toMatch(/^sh-1 {2}killed {2}/)
+    expect(textOf(await session.run('list_bash', {}))).toMatch(/^sh-1 {2}killed {2}/)
     expect(session.calls).toEqual([])
     expect(session.statuses).toEqual(['1 running', undefined])
     expect(textOf(await session.run('bash', { command: 'echo late' }))).toBe('bash: the session is shutting down')
@@ -291,7 +291,7 @@ describe('background bash: log limits and relaunch', () => {
     await session.run('bash', { command: 'echo next' })
     expect(existsSync(session.logPath('sh-1'))).toBe(false)
     expect(existsSync(session.logPath('sh-2'))).toBe(true)
-    expect(textOf(await session.run('bash_output', { id: 'sh-1' }))).toBe('bash_output: no process sh-1 in this session')
+    expect(textOf(await session.run('read_bash', { id: 'sh-1' }))).toBe('read_bash: no process sh-1 in this session')
   })
 
   it('continues ids after a relaunch and serves the earlier logs as ended', async () => {
@@ -300,9 +300,9 @@ describe('background bash: log limits and relaunch', () => {
     await first.shutdown()
     const second = await startSession()
     expect((await second.run('bash', { command: 'echo after' })).details).toMatchObject({ processId: 'sh-2' })
-    expect(textOf(await second.run('bash_output', { id: 'sh-1' }))).toBe('Lines 1-1 of 1 for sh-1, ended\nbefore')
-    expect(textOf(await second.run('bash_list', {}))).toMatch(/^sh-2 {2}exited 0 {2}.+ {2}1 lines {2}echo after\nsh-1 {2}ended$/)
-    const traversal = await second.run('bash_output', { id: '../x' })
-    expect({ isError: traversal.isError, text: textOf(traversal) }).toEqual({ isError: true, text: 'bash_output: no process ../x in this session' })
+    expect(textOf(await second.run('read_bash', { id: 'sh-1' }))).toBe('Lines 1-1 of 1 for sh-1, ended\nbefore')
+    expect(textOf(await second.run('list_bash', {}))).toMatch(/^sh-2 {2}exited 0 {2}.+ {2}1 lines {2}echo after\nsh-1 {2}ended$/)
+    const traversal = await second.run('read_bash', { id: '../x' })
+    expect({ isError: traversal.isError, text: textOf(traversal) }).toEqual({ isError: true, text: 'read_bash: no process ../x in this session' })
   })
 })

@@ -89,7 +89,7 @@ describeE2E('pi live background bash', () => {
   }
 
   it(
-    'keeps a backgrounded terminal streaming across turns and ends it with a null exit once bash_kill stops it',
+    'keeps a backgrounded terminal streaming across turns and ends it with a null exit once kill_bash stops it',
     async () => {
       fixture = await createSpawnedAgent({ onPermission: ALLOW_ONCE, env: AGENT_ENV })
       const agent = fixture

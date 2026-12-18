@@ -52,7 +52,7 @@ When a background shell process ends during a run, the message that tells the ag
 
 - The agent is not told that the process ended.
 - The client still gets the exit as a `terminal_update` with `exitStatus`, from the session entry the extension wrote first.
-- `bash_list` shows the process's final state.
+- `list_bash` shows the process's final state.
 - Pi's queue holds no ids, so the adapter cannot clear only its own prompts.
 
 ## Warm spare sessions start early
