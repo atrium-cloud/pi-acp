@@ -47,9 +47,11 @@ import {
   ENV_TERMINAL_REPLAY,
   ENV_TERMINAL_REPLAY_BYTES,
   ENV_TERMINAL_REPLAY_LINES,
+  FORK_CWD_ENTRY_TYPE,
   FORK_INSTRUCTIONS_ENTRY_TYPE,
   FORK_INSTRUCTIONS_MAX_BYTES,
   FORK_TRIM_NOTICE_ENTRY_TYPE,
+  forkCwdNotice,
   forkTrimNotice,
   JSONRPC_INTERNAL_ERROR,
   JSONRPC_INVALID_PARAMS,
@@ -90,6 +92,7 @@ import {
   type AppendedEntry,
   findSessionFile,
   hiddenMessage,
+  keptHistoryCwd,
   listSessions as listStoredSessions,
   readSessionEntries,
   readSessionInfo,
@@ -524,8 +527,11 @@ export class PiAcpServer {
           ? throughCursorCut(settledEntries(parentEntries, parentUnsettledTurn), throughCursorId, request.sessionId)
           : settledEntries(parentEntries, parentUnsettledTurn)
     const trimmed = trim ? trimForkEntries(kept) : { entries: kept, appended: [], removed: false }
+    const from = keptHistoryCwd(kept, parentEntries)
+    const to = resolve(request.cwd)
     const appended: AppendedEntry[] = [
       ...trimmed.appended,
+      ...(from === undefined || from === to ? [] : [hiddenMessage(FORK_CWD_ENTRY_TYPE, forkCwdNotice(from, to), { from, to })]),
       ...(trimmed.removed ? [hiddenMessage(FORK_TRIM_NOTICE_ENTRY_TYPE, forkTrimNotice(resolve(parentPath)))] : []),
       ...(instructions === undefined ? [] : [hiddenMessage(FORK_INSTRUCTIONS_ENTRY_TYPE, instructions)]),
     ]

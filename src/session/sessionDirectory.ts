@@ -8,6 +8,7 @@ import {
   DEFAULT_PI_AGENT_DIR_SEGMENTS,
   ENV_PI_AGENT_DIR,
   ENV_PI_SESSION_DIR,
+  FORK_CWD_ENTRY_TYPE,
   PI_SESSIONS_DIR_NAME,
   PI_SETTINGS_FILE_NAME,
   PROMPT_KEY_ENTRY_TYPE,
@@ -20,6 +21,7 @@ import {
   SESSION_FILE_EXTENSION,
   SESSION_FILE_VERSION,
   SESSION_INFO_LOAD_CONCURRENCY,
+  WINDOWS_PLATFORM,
 } from '../constants.js'
 import type { ReplayMessage } from './replay.js'
 import { uuidv7 } from './uuidv7.js'
@@ -37,7 +39,6 @@ const BOM_CODE_POINT = 0xfe_ff
 const TILDE = '~'
 const TILDE_SLASH = '~/'
 const TILDE_BACKSLASH = '~\\'
-const WINDOWS_PLATFORM = 'win32'
 const LEADING_SEPARATOR = /^[/\\]/
 const SEPARATOR_OR_COLON = /[/\\:]/g
 /** File name is `<timestamp>_<id>.jsonl`; an id may itself contain `_`. */
@@ -97,6 +98,7 @@ export interface SessionFileEntry {
   readonly customType?: unknown
   readonly data?: unknown
   readonly content?: unknown
+  readonly details?: unknown
   readonly targetId?: unknown
   readonly replacement?: unknown
 }
@@ -177,7 +179,8 @@ function resolveUserPath(input: string, homedir: string): string {
   return resolve(expandTilde(input, homedir))
 }
 
-function expandTilde(input: string, homedir: string): string {
+/** Pi's `~` expansion, which its path arguments and session directories share. */
+export function expandTilde(input: string, homedir: string): string {
   if (input === TILDE) return homedir
   if (input.startsWith(TILDE_SLASH) || (process.platform === WINDOWS_PLATFORM && input.startsWith(TILDE_BACKSLASH))) {
     return join(homedir, input.slice(TILDE_SLASH.length))
@@ -434,10 +437,31 @@ export function writeForkFile(options: WriteForkFileOptions): ForkFile {
   return { path, id }
 }
 
+/** The cwd the last of `kept` ran in, resolved: the `to` of the last fork cwd marker
+ * kept, else the `from` of the parent's first marker, which the cut dropped, else the
+ * parent header's cwd. Undefined when `kept` holds no conversation to place. */
+export function keptHistoryCwd(kept: readonly SessionFileEntry[], parentEntries: readonly SessionFileEntry[]): string | undefined {
+  if (!kept.some((entry) => entry.type === SESSION_ENTRY_TYPE_MESSAGE)) return undefined
+  const isMarker = (entry: SessionFileEntry): boolean => entry.type === SESSION_ENTRY_TYPE_CUSTOM_MESSAGE && entry.customType === FORK_CWD_ENTRY_TYPE
+  const keptMarker = kept.filter(isMarker).at(-1)
+  const droppedMarker = parentEntries.find(isMarker)
+  const cwd =
+    keptMarker !== undefined
+      ? markerCwd(keptMarker, 'to')
+      : droppedMarker !== undefined
+        ? markerCwd(droppedMarker, 'from')
+        : parentEntries.find((entry) => entry.type === SESSION_ENTRY_TYPE_HEADER)?.cwd
+  return typeof cwd === 'string' ? resolve(cwd) : undefined
+}
+
+function markerCwd(marker: SessionFileEntry, side: 'from' | 'to'): unknown {
+  return typeof marker.details === 'object' && marker.details !== null ? (marker.details as Record<string, unknown>)[side] : undefined
+}
+
 /** A Pi `custom_message` the model reads and no client sees, shaped as Pi's own
  * `appendCustomMessageEntry` writes it. */
-export function hiddenMessage(customType: string, content: string): AppendedEntry {
-  return { type: SESSION_ENTRY_TYPE_CUSTOM_MESSAGE, customType, content, display: false }
+export function hiddenMessage(customType: string, content: string, details?: Readonly<Record<string, unknown>>): AppendedEntry {
+  return { type: SESSION_ENTRY_TYPE_CUSTOM_MESSAGE, customType, content, display: false, ...(details === undefined ? {} : { details }) }
 }
 
 /** The parent's entries up to its last settled turn. Pi appends a turn's user

@@ -58,7 +58,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
 
 ## Planned
 
-- [ ] `session/set_title` (unstable), applied with Pi's `set_session_name`.
+- [ ] `session/set_title` (stable since schema v1.37.0 and v2.0.0-beta.6), applied with Pi's `set_session_name`.
 - [ ] `configOptions` on `session/fork` (unstable), applied in list order after the fork opens.
 - [ ] ACP v2 (Preview) alongside v1, through the SDK's protocol router on `/experimental/v2`.
     - Design
@@ -74,8 +74,19 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - [x] `session/resume` with `replayFrom`, `replay_complete` and the state snapshot.
         - [x] Prompts during active work, and `idempotencyKey`.
         - [x] `terminal_update` / `terminal_output_chunk`, the `background` list and `terminal/cancel` (the Background bash entry under Delivered).
-        - [ ] v2 diffs.
-        - [ ] Unstable v2: `session/fork`, cursors, `session/set_title`.
+        - [x] v2 diffs.
+            - A successful `edit` is one diff: `changes` holds one `modify` of the file, and `patch` is a `git_patch` built from Pi's `details.patch`.
+                - The patch keeps Pi's hunks under a `diff --git` header naming the absolute path, quoted as Git quotes it.
+                - A result without `details.patch`, such as another extension's `edit`, sends no diff.
+            - The path is resolved as Pi's `resolveToCwd` resolves it: Unicode spaces normalized, a leading `@` stripped, `~` expanded, a `file://` URL converted, then against the session cwd.
+                - A file URL Node cannot convert gives no location and no diff; Pi fails that call.
+                - v1 diff and location paths take the same absolute path, which ACP requires.
+                - Pi's `edit` arguments are read as its `prepareEditArguments` reads them (JSON text, a single object, top-level `oldText`/`newText`), since Pi reports a call before preparing it.
+                - A `read` location names that first resolution; Pi's later macOS variants (narrow no-break space before AM/PM, NFD, curly apostrophe) depend on which file exists, and Pi's result does not name the one it read.
+                - A replayed fork's copied history resolves against the cwd it ran in, from the fork's cwd marker.
+            - A `write` keeps its text result: Pi reports neither the old content nor whether the file existed.
+            - A replay builds the same diff from the stored result.
+        - [ ] Unstable v2: `session/fork`, cursors; `session/set_title`, now stable.
         - [ ] A v2 live tier, docs, and `auto` as the `PI_ACP_PROTOCOL` default.
             - [ ] Validate every v2 frame in tests against the SDK's v2 JSON schema.
             - [ ] Settle when a parent process sends `_acpStack/launch_env`: through the router, a request ahead of `initialize` is answered `-32600`.
@@ -104,6 +115,31 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - A steered message acks `queued` and lands as its own user message at a turn boundary, in the order sent.
         - `abort` alone still inserts a queued steer; `clear_queue` before `abort` drops it.
         - RPC mode reports a user message through `message_end`, with no entry id; `get_entries` supplies it.
+- [ ] Token usage (unstable, schema v1.39.0 and v2.0.0-beta.8, Token Usage RFD), landing with the first SDK release that carries them.
+    - The schemas drop the unstable `usage` the adapter sends today.
+        - On the v1 `session/prompt` response (`toPromptResponse` in `src/server/PiAcpServer.ts`).
+        - On the v2 idle `state_update` (`src/server/PiAcpV2Agent.ts`).
+        - On a subagent's idle state, v1 `subagent_update` and its v2 translation (`toV2State` in `src/turn/v2Mappers.ts`).
+        - `turnUsage`, `addUsage` and the held prompt's summed usage go with them.
+    - `token_usage`: one update per Pi model call.
+        - Source: each assistant `message_end`, its `usage` and its `responseModel`, else `model`.
+        - Pi's `input` excludes cached input, so `inputTokens` is `input + cacheRead + cacheWrite`.
+        - `outputTokens` is `output`, `thoughtTokens` is `reasoning` when Pi has it, and `totalTokens` is input plus output.
+        - The cache fields map one to one.
+        - It goes out on the session that made the call: a subagent's on its own id.
+        - For a v1 client without `subagents`, a subagent's calls go on the main session, the closest session it can see.
+        - v1: sent only to a client advertising `clientCapabilities.session.tokenUsage`. v2: always sent.
+        - A turn's updates precede its prompt response on v1 and its idle `state_update` on v2.
+        - Never replayed.
+        - A call Pi reports in no assistant message, such as a compaction summary, gets no update and counts in the cumulative total only.
+    - `cumulativeUsage` on every `usage_update`.
+        - Source: `get_session_stats.tokens`, already read at turn end, with the same field mapping.
+        - It includes the subagents' usage, which the subagent extension records with `pi.appendUsage`.
+        - A fork's total starts from its parent's history, which the fork trim's usage entries keep.
+        - No `models` split, since the RPC stats have none.
+    - `cost` and `_meta.acpStack.turnCost` stay as they are.
+    - Today's `PromptResponse.usage.inputTokens` excludes cached input, which the Usage field docs count; the rework corrects it.
+    - Verify live: per-call usage on `message_end` for a tool loop, a subagent's calls on its own id, and the totals after a `/compact`.
 - [ ] Subagents: a main session delegates work to subagents, each its own Pi subprocess, exposed as ACP subagent sessions.
     - Tools
         - A pi-acp-owned Pi extension registers four tools on a main session.
@@ -469,6 +505,11 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
     - The copy is the whole tree (abandoned branches, summaries, labels, the `session_info` name included), so the fork inherits the parent's title until it is renamed.
     - The fork's file exists before its first turn, so unlike a `session/new` session it is immediately listable, resumable and deletable.
     - Forking into another `cwd` is supported and lands the file under that cwd's session directory; the parent's own cwd is never checked, since cross-project forking is the point of the method.
+        - Where the kept history ran in another cwd, it ends with a hidden `pi-acp-fork-cwd` message whose details name that cwd (`from`) and the fork's (`to`).
+        - Its text tells the model that relative paths now resolve against the new cwd.
+        - `from` is the last kept marker's `to`, else the `from` of the parent's first marker, which the cut dropped, else the parent header's cwd.
+        - A fork with no conversation kept gets no marker.
+        - A replay resolves each tool path against the cwd its message ran in: the first marker's `from` until that marker, then each marker's `to`.
     - A parent Pi never flushed (no turn ever started) has no file and is `resource_not_found`, the same reading `session/resume` takes.
     - The fork is returned live and promptable (`{ sessionId, configOptions }`, commands announced after the response, as on `session/new`); history is not replayed, since replay is `session/load`'s contract.
     - `sessionCapabilities.fork` is advertised; the method is in the SDK's unstable v1 profile, which the adapter imports.

@@ -178,9 +178,8 @@ export const SESSION_INFO_LABELS = {
 // ── Tool calls ────────────────────────────────────────────────────────────────
 //
 // Pi tool names → ACP ToolKind (a closed union; an unknown tool maps to `other`).
-// The edit tool's diff is built from its INPUT (`{path, edits:[{oldText,newText}]}`),
-// not `result.details.patch` (a unified string that doesn't decompose into ACP's
-// oldText/newText).
+// The edit tool's v1 diff is built from its INPUT (`{path, edits:[{oldText,newText}]}`);
+// its v2 diff carries Pi's `result.details.patch`, which has no v1 oldText/newText form.
 
 export const TOOL_KIND_DEFAULT: ToolKind = 'other'
 export const TOOL_KIND_MAP: Readonly<Record<string, ToolKind>> = {
@@ -194,6 +193,22 @@ export const TOOL_KIND_MAP: Readonly<Record<string, ToolKind>> = {
   find: 'search',
 }
 export const TOOL_NAME_EDIT = 'edit'
+
+// ── Tool path arguments ───────────────────────────────────────────────────────
+//
+// A path argument resolves as Pi's `resolveToCwd` resolves it, so diffs and
+// locations name the file Pi touched. The bundle may not import Pi, so its rules
+// are restated here.
+
+export const WINDOWS_PLATFORM = 'win32'
+export const PI_PATH_UNICODE_SPACES = /[  -   　]/g
+export const PI_PATH_UNICODE_SPACE_REPLACEMENT = ' '
+export const PI_PATH_MENTION_PREFIX = '@'
+export const FILE_URL_PATTERN = /^file:\/\//
+/** A Git Bash, MSYS, Cygwin or WSL drive path, such as `/c/x` or `/mnt/c/x`. */
+export const WINDOWS_SHELL_DRIVE_PATH = /^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i
+export const POSIX_SEPARATOR = '/'
+export const WINDOWS_SEPARATOR = '\\'
 
 // ── Shell tool → terminal entry ──────────────────────────────────────────────
 //
@@ -260,6 +275,25 @@ export const terminalLogLine = (sessionId: string, message: string): string =>
 export const ZED_TERMINAL_META_KEYS: readonly string[] = ['terminal_info', 'terminal_output_delta', 'terminal_output', 'terminal_exit']
 export const V2_FIRST_LINE = 1
 export const PERMISSION_TITLE_FALLBACK = 'Allow tool call'
+/** Where Pi's edit patch starts its hunks, after its `---`/`+++` lines. */
+export const PI_PATCH_FIRST_HUNK = /^@@ /m
+// Git's path quoting with `core.quotePath` on (quote.c `cq_lookup`): a path with a
+// byte outside the printable range, `"` or `\` is C-quoted, with named escapes where
+// Git has them and 3-digit octal for any other quoted byte.
+export const GIT_QUOTE_PRINTABLE_FIRST = 0x20
+export const GIT_QUOTE_PRINTABLE_LAST = 0x7e
+export const GIT_QUOTE_OCTAL_WIDTH = 3
+export const GIT_QUOTE_NAMED_ESCAPES: ReadonlyMap<number, string> = new Map([
+  [0x07, 'a'],
+  [0x08, 'b'],
+  [0x09, 't'],
+  [0x0a, 'n'],
+  [0x0b, 'v'],
+  [0x0c, 'f'],
+  [0x0d, 'r'],
+  [0x22, '"'],
+  [0x5c, '\\'],
+])
 
 // ── ACP protocol selection ────────────────────────────────────────────────────
 //
@@ -602,6 +636,16 @@ export const META_KEY_FORK_INSTRUCTIONS = 'forkInstructions'
 export const FORK_INSTRUCTIONS_ENTRY_TYPE = 'pi-acp-fork-instructions'
 /** UTF-8 bytes. */
 export const FORK_INSTRUCTIONS_MAX_BYTES = 8_192
+
+// ── Fork into another cwd ─────────────────────────────────────────────────────
+//
+// A fork into a cwd other than its parent's ends the copied history with a hidden
+// `custom_message` whose details name both cwds, so the model and the replay
+// resolve each relative path in the history against the cwd it ran in.
+
+export const FORK_CWD_ENTRY_TYPE = 'pi-acp-fork-cwd'
+export const forkCwdNotice = (from: string, to: string): string =>
+  `The conversation above ran in ${from}. The working directory is now ${to}, and relative paths resolve against it.`
 
 // ── Fork trim (`session/fork` extension field) ────────────────────────────────
 //

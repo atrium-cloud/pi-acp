@@ -23,6 +23,7 @@ import {
   BUILTIN_COMMANDS,
   CURSOR_ID_PREFIX,
   ENV_TERMINAL_REPLAY,
+  FORK_CWD_ENTRY_TYPE,
   FORK_INSTRUCTIONS_ENTRY_TYPE,
   FORK_INSTRUCTIONS_MAX_BYTES,
   FORK_TRIM_ARGUMENT_MARKER,
@@ -30,6 +31,7 @@ import {
   FORK_TRIM_NOTICE_ENTRY_TYPE,
   FORK_TRIM_TOOL_RESULT_STUB,
   FORK_TRIM_USAGE_KIND,
+  forkCwdNotice,
   forkTrimNotice,
   JSONRPC_INTERNAL_ERROR,
   JSONRPC_INVALID_PARAMS,
@@ -67,6 +69,7 @@ const HEADER_TIME = '2026-01-01T00:00:00.000Z'
 const FILE_TIMESTAMP = '2026-01-01T00-00-00-000Z'
 const CWD = '/workspace/project'
 const OTHER_CWD = '/workspace/other'
+const THIRD_CWD = '/workspace/third'
 const SESSION_ID = 'sess-1'
 const MODEL = { provider: 'anthropic', id: 'claude-sonnet-5', name: 'Claude Sonnet 5' }
 const COMMANDS = [{ name: 'review', description: 'Review code', source: 'prompt', sourceInfo: { path: REVIEW_TEMPLATE_PATH } }]
@@ -702,6 +705,9 @@ describe('session/fork', () => {
       cwd: OTHER_CWD,
       parentSession: parentPath,
     })
+    // Pi projects the marker into the context `get_messages` returns, where the replay reads its cwds.
+    const marker = { role: 'custom', customType: FORK_CWD_ENTRY_TYPE, content: forkCwdNotice(CWD, OTHER_CWD), details: { from: CWD, to: OTHER_CWD } }
+    expect(SessionManager.open(spawn.path, sessionDirForCwd(root, OTHER_CWD)).buildSessionContext().messages.at(-1)).toMatchObject(marker)
   })
 
   it('forks a live parent from its last settled turn, leaving the in-flight one out', async () => {
@@ -944,6 +950,18 @@ describe('session/fork', () => {
     await server.forkSession({ params: { sessionId: child.sessionId, cwd: CWD, cursorId: `${CURSOR_ID_PREFIX}u3` }, sink })
 
     expect(readEntries(forkSpawn(fake, 1).path).slice(1)).toEqual([FIRST_PROMPT, FIRST_ANSWER])
+  })
+
+  it("places a cursor fork of a cross-cwd fork by the cwd its kept history ran in, cut before the child's marker", async () => {
+    writeSession(CWD, SESSION_ID, PARENT_TREE)
+    const { fake, server, sink } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
+    const child = await server.forkSession({ params: { sessionId: SESSION_ID, cwd: OTHER_CWD, cursorId: null }, sink })
+    const forkChildAt = (cwd: string) => server.forkSession({ params: { sessionId: child.sessionId, cwd, cursorId: `${CURSOR_ID_PREFIX}u3` }, sink })
+
+    await forkChildAt(CWD)
+    expect(readEntries(forkSpawn(fake, 1).path).slice(1)).toEqual([FIRST_PROMPT, FIRST_ANSWER])
+    await forkChildAt(THIRD_CWD)
+    expect(readEntries(forkSpawn(fake, 2).path).at(-1)).toMatchObject({ customType: FORK_CWD_ENTRY_TYPE, details: { from: CWD, to: THIRD_CWD } })
   })
 
   it.each([

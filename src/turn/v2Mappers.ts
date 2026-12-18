@@ -20,10 +20,15 @@ import type {
 import * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable'
 
 import {
+  GIT_QUOTE_NAMED_ESCAPES,
+  GIT_QUOTE_OCTAL_WIDTH,
+  GIT_QUOTE_PRINTABLE_FIRST,
+  GIT_QUOTE_PRINTABLE_LAST,
   JSONRPC_INVALID_PARAMS,
   META_KEY_ACP_STACK_NAMESPACE,
   META_KEY_BACKGROUNDED,
   PERMISSION_TITLE_FALLBACK,
+  PI_PATCH_FIRST_HUNK,
   V2_FIRST_LINE,
   V2_PLAN_ID,
   ZED_TERMINAL_META_KEYS,
@@ -499,30 +504,62 @@ function toV2ToolCall(toolCall: ToolCall | ToolCallUpdate): acpV2.ToolCallUpdate
     ...present('locations', toolCall.locations?.map(toV2Location)),
     ...present('rawInput', toolCall.rawInput),
     ...present('rawOutput', toolCall.rawOutput),
-    ...present('content', toolCall.content === null || toolCall.content === undefined ? undefined : toV2ToolContent(toolCall.content)),
+    ...present('content', toolCall.content === null || toolCall.content === undefined ? undefined : toV2ToolContent(toolCall.content, toolCall.rawOutput)),
     ...present('_meta', toolCall._meta === null || toolCall._meta === undefined ? undefined : withoutZedTerminalMeta(toolCall._meta)),
   }
 }
 
-/** Diffs have no v2 form yet and are left out. A v1 `[]` still replaces with
- * nothing, while a list the filter empties is omitted, since a v2 `[]` would
- * clear what the client holds. */
-function toV2ToolContent(items: readonly ToolCallContent[]): acpV2.ToolCallContent[] | undefined {
-  const kept = items.flatMap(toV2ToolContentItem)
+/** An edit's v1 diff items, one per edit entry of its one file, become one v2 diff
+ * in place of the first. A v1 `[]` still replaces with nothing, while a list the
+ * filter empties is omitted, since a v2 `[]` would clear what the client holds. */
+function toV2ToolContent(items: readonly ToolCallContent[], rawOutput: unknown): acpV2.ToolCallContent[] | undefined {
+  const firstDiff = items.find((item) => item.type === 'diff')
+  const kept = items.flatMap((item): acpV2.ToolCallContent[] => {
+    switch (item.type) {
+      case 'content':
+        return [{ type: 'content', content: item.content, ...present('_meta', item._meta) }]
+      case 'session':
+        return [{ type: 'session', sessionId: item.sessionId, ...present('_meta', item._meta) }]
+      case 'terminal':
+        return [{ type: 'terminal', terminalId: item.terminalId, ...present('_meta', item._meta) }]
+      case 'diff':
+        return item === firstDiff ? toV2Diff(item.path, rawOutput) : []
+    }
+  })
   return items.length > 0 && kept.length === 0 ? undefined : kept
 }
 
-function toV2ToolContentItem(item: ToolCallContent): acpV2.ToolCallContent[] {
-  switch (item.type) {
-    case 'content':
-      return [{ type: 'content', content: item.content, ...present('_meta', item._meta) }]
-    case 'session':
-      return [{ type: 'session', sessionId: item.sessionId, ...present('_meta', item._meta) }]
-    case 'terminal':
-      return [{ type: 'terminal', terminalId: item.terminalId, ...present('_meta', item._meta) }]
-    case 'diff':
-      return []
-  }
+/** The file an edit modified, with Pi's hunks under a Git header naming its absolute
+ * path. A result without Pi's patch, such as another extension's `edit`, sends none. */
+function toV2Diff(path: string, rawOutput: unknown): acpV2.ToolCallContent[] {
+  const piPatch = recordOf(recordOf(rawOutput)?.['details'])?.['patch']
+  if (typeof piPatch !== 'string') return []
+  const hunks = PI_PATCH_FIRST_HUNK.exec(piPatch)
+  if (hunks === null) return []
+  const quoted = gitQuotedPath(path)
+  return [
+    {
+      type: 'diff',
+      changes: [{ operation: 'modify', path, fileType: 'text' }],
+      patch: { format: 'git_patch', text: `diff --git ${quoted} ${quoted}\n--- ${quoted}\n+++ ${quoted}\n${piPatch.slice(hunks.index)}` },
+    },
+  ]
+}
+
+/** A path as Git writes it in a patch, each quoted byte of its UTF-8 escaped. */
+function gitQuotedPath(path: string): string {
+  const bytes = Buffer.from(path, 'utf8')
+  if (!bytes.some(gitQuotes)) return path
+  const escaped = Array.from(bytes, (byte) => {
+    const named = GIT_QUOTE_NAMED_ESCAPES.get(byte)
+    if (named !== undefined) return `\\${named}`
+    return gitQuotes(byte) ? `\\${byte.toString(8).padStart(GIT_QUOTE_OCTAL_WIDTH, '0')}` : String.fromCharCode(byte)
+  })
+  return `"${escaped.join('')}"`
+}
+
+function gitQuotes(byte: number): boolean {
+  return byte < GIT_QUOTE_PRINTABLE_FIRST || byte > GIT_QUOTE_PRINTABLE_LAST || GIT_QUOTE_NAMED_ESCAPES.has(byte)
 }
 
 function withoutZedTerminalMeta(meta: Record<string, unknown>): Record<string, unknown> | undefined {

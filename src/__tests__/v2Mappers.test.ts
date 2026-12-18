@@ -55,6 +55,26 @@ function translate(update: SessionUpdate): acpV2.SessionUpdate {
 
 const base64 = (text: string): string => Buffer.from(text, 'utf8').toString('base64')
 
+// An edit as Pi's edit tool reports it, its patch from Pi's own `generateEditDiff`.
+const EDIT_ARGS = { path: 'src/a.ts', edits: [{ oldText: 'a = 1', newText: 'a = 10' }, { oldText: 'c = 3', newText: 'c = 30' }] }
+const PI_HUNKS = '@@ -1,3 +1,3 @@\n-export const a = 1\n+export const a = 10\n export const b = 2\n-export const c = 3\n+export const c = 30\n'
+const EDIT_RESULT = {
+  content: [{ type: 'text', text: 'Successfully replaced 2 block(s) in src/a.ts.' }],
+  details: {
+    diff: '-1 export const a = 1\n+1 export const a = 10\n 2 export const b = 2\n-3 export const c = 3\n+3 export const c = 30',
+    patch: `--- src/a.ts\n+++ src/a.ts\n${PI_HUNKS}`,
+    firstChangedLine: 1,
+  },
+}
+const EDIT_DIFF: acpV2.ToolCallContent = {
+  type: 'diff',
+  changes: [{ operation: 'modify', path: '/repo/src/a.ts', fileType: 'text' }],
+  patch: {
+    format: 'git_patch',
+    text: `diff --git /repo/src/a.ts /repo/src/a.ts\n--- /repo/src/a.ts\n+++ /repo/src/a.ts\n${PI_HUNKS}`,
+  },
+}
+
 describe('toV2Updates tool calls', () => {
   it('turns a read tool_call into the tool_call_update that creates it, and keeps its text result', () => {
     const args = { path: '/repo/a.ts' }
@@ -69,7 +89,7 @@ describe('toV2Updates tool calls', () => {
       locations: [{ path: '/repo/a.ts' }],
     })
     const result = { content: [{ type: 'text', text: 'body' }] }
-    expect(translate(toolCallEnded({ toolCallId: 'r1', toolName: 'read', result, isError: false, args }))).toEqual({
+    expect(translate(toolCallEnded({ toolCallId: 'r1', toolName: 'read', result, isError: false, args, cwd: CWD }))).toEqual({
       sessionUpdate: 'tool_call_update',
       toolCallId: 'r1',
       status: 'completed',
@@ -78,12 +98,38 @@ describe('toV2Updates tool calls', () => {
     })
   })
 
-  it("drops an edit's v1 diff and omits the emptied content rather than clearing", () => {
-    const args = { path: '/repo/a.ts', edits: [{ oldText: 'a', newText: 'b' }] }
+  it("sends an edit as one diff of its file, with Pi's hunks under a Git header naming the absolute path", () => {
+    const ended = toolCallEnded({ toolCallId: 'e1', toolName: 'edit', result: EDIT_RESULT, isError: false, args: EDIT_ARGS, cwd: CWD })
+    expect(ended).toMatchObject({ content: [{ type: 'diff' }, { type: 'diff' }] })
+    const translated = translate(ended)
+    expect(translated).toEqual({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'e1',
+      status: 'completed',
+      rawOutput: EDIT_RESULT,
+      content: [EDIT_DIFF],
+    })
+    expect(acpV2.ToolCallContent.isDiff(EDIT_DIFF) && EDIT_DIFF.changes.every(acpV2.DiffChange.isModify)).toBe(true)
+    // Some models send `edits` as JSON text, which Pi parses after reporting the call.
+    const encoded = { ...EDIT_ARGS, edits: JSON.stringify(EDIT_ARGS.edits) }
+    expect(translate(toolCallEnded({ toolCallId: 'e1', toolName: 'edit', result: EDIT_RESULT, isError: false, args: encoded, cwd: CWD }))).toEqual(translated)
+  })
+
+  it('quotes a path with unusual characters as Git does, leaving the changes path as is', () => {
+    const path = '/repo/a b\té"q.ts'
+    const quoted = '"/repo/a b\\t\\303\\251\\"q.ts"'
+    const result = { ...EDIT_RESULT, details: { ...EDIT_RESULT.details, patch: `--- ${path}\n+++ ${path}\n${PI_HUNKS}` } }
+    const translated = translate(toolCallEnded({ toolCallId: 'e2', toolName: 'edit', result, isError: false, args: { ...EDIT_ARGS, path }, cwd: CWD }))
+    expect(translated).toMatchObject({
+      content: [{ changes: [{ path }], patch: { text: `diff --git ${quoted} ${quoted}\n--- ${quoted}\n+++ ${quoted}\n${PI_HUNKS}` } }],
+    })
+  })
+
+  it("sends no diff for an edit result without Pi's patch, omitting the emptied content rather than clearing", () => {
     const result = { content: [{ type: 'text', text: 'edited' }] }
-    const ended = toolCallEnded({ toolCallId: 'e1', toolName: 'edit', result, isError: false, args })
-    expect(ended).toMatchObject({ content: [{ type: 'diff' }] })
-    expect(translate(ended)).toEqual({ sessionUpdate: 'tool_call_update', toolCallId: 'e1', status: 'completed', rawOutput: result })
+    const ended = toolCallEnded({ toolCallId: 'e3', toolName: 'edit', result, isError: false, args: EDIT_ARGS, cwd: CWD })
+    expect(ended).toMatchObject({ content: [{ type: 'diff' }, { type: 'diff' }] })
+    expect(translate(ended)).toEqual({ sessionUpdate: 'tool_call_update', toolCallId: 'e3', status: 'completed', rawOutput: result })
   })
 
   it("announces a shell call's terminal ahead of the tool call, then sends its output and exit as terminal updates", () => {
@@ -107,7 +153,7 @@ describe('toV2Updates tool calls', () => {
     expect(replace.update && translateAll(replace.update)).toEqual([{ sessionUpdate: 'terminal_update', terminalId: 's1', output: { data: base64('c') } }])
 
     const result = { content: [{ type: 'text', text: 'out\n\nCommand exited with code 2' }] }
-    expect(translateAll(toolCallEnded({ toolCallId: 's1', toolName: 'bash', result, isError: true, args: {} }))).toEqual([
+    expect(translateAll(toolCallEnded({ toolCallId: 's1', toolName: 'bash', result, isError: true, args: {}, cwd: CWD }))).toEqual([
       { sessionUpdate: 'tool_call_update', toolCallId: 's1', status: 'failed', rawOutput: result },
       { sessionUpdate: 'terminal_update', terminalId: 's1', output: { data: base64('out') }, exitStatus: { exitCode: 2 }, capabilities: null },
     ])
@@ -115,7 +161,7 @@ describe('toV2Updates tool calls', () => {
 
   it('makes a backgrounded terminal cancellable until its exit, keeping the flag on the tool call', () => {
     const result = { content: [{ type: 'text', text: 'Running in the background as sh-1' }], details: { logPath: '/l', processId: 'sh-1', background: true } }
-    expect(translateAll(toolCallEnded({ toolCallId: 's2', toolName: 'bash', result, isError: false, args: {}, logStreamed: true }))).toEqual([
+    expect(translateAll(toolCallEnded({ toolCallId: 's2', toolName: 'bash', result, isError: false, args: {}, cwd: CWD, logStreamed: true }))).toEqual([
       { sessionUpdate: 'tool_call_update', toolCallId: 's2', status: 'completed', rawOutput: result, _meta: { acpStack: { backgrounded: true } } },
       { sessionUpdate: 'terminal_update', terminalId: 's2', capabilities: { cancel: {} } },
     ])
@@ -211,7 +257,6 @@ describe('toV2Replay', () => {
     ],
     timestamp: 4,
   })
-  const editArgs = { path: '/repo/a.ts', edits: [{ oldText: 'a', newText: 'b' }] }
   const TRANSCRIPT = [
     prompt,
     stored({
@@ -226,8 +271,8 @@ describe('toV2Replay', () => {
     }),
     stored({ role: 'toolResult', toolCallId: 't1', toolName: 'read', content: [{ type: 'text', text: 'body' }], isError: false, timestamp: 3 }),
     rewritten,
-    stored({ role: 'assistant', content: [{ type: 'toolCall', id: 'e1', name: 'edit', arguments: editArgs }], timestamp: 5 }),
-    stored({ role: 'toolResult', toolCallId: 'e1', toolName: 'edit', content: [{ type: 'text', text: 'edited' }], isError: false, timestamp: 6 }),
+    stored({ role: 'assistant', content: [{ type: 'toolCall', id: 'e1', name: 'edit', arguments: EDIT_ARGS }], timestamp: 5 }),
+    stored({ role: 'toolResult', toolCallId: 'e1', toolName: 'edit', ...EDIT_RESULT, isError: false, timestamp: 6 }),
   ]
 
   /** The v1 replay of TRANSCRIPT as a client with message ids gets it: only `prompt` has a Pi entry. */
@@ -278,9 +323,9 @@ describe('toV2Replay', () => {
           { type: 'image', data: 'YmFzZTY0', mimeType: 'image/png' },
         ],
       },
-      ...toV2Updates(toolCallStarted({ toolCallId: 'e1', toolName: 'edit', args: editArgs }, CWD)),
-      // The edit's diff has no v2 form, as live.
-      { sessionUpdate: 'tool_call_update', toolCallId: 'e1', status: 'completed', rawOutput: { content: [{ type: 'text', text: 'edited' }] } },
+      ...toV2Updates(toolCallStarted({ toolCallId: 'e1', toolName: 'edit', args: EDIT_ARGS }, CWD)),
+      // The same diff as live, from the stored result.
+      { sessionUpdate: 'tool_call_update', toolCallId: 'e1', status: 'completed', rawOutput: EDIT_RESULT, content: [EDIT_DIFF] },
     ])
   })
 

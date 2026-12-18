@@ -1,16 +1,25 @@
+import { homedir } from 'node:os'
+import { isAbsolute, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
 import type { SessionConfigOption, SessionUpdate, ToolCallContent, ToolCallLocation, ToolKind, Usage } from '@agentclientprotocol/sdk/unstable'
 
 import {
   type AgentTurnState,
+  FILE_URL_PATTERN,
   META_KEY_ACP_STACK_NAMESPACE,
   META_KEY_AGENT_TURN,
   META_KEY_BACKGROUNDED,
   META_KEY_TURN_COST,
+  PI_PATH_MENTION_PREFIX,
+  PI_PATH_UNICODE_SPACE_REPLACEMENT,
+  PI_PATH_UNICODE_SPACES,
   PI_REDACTED_THINKING_PLACEHOLDER,
   PLAN_ENTRY_PRIORITY,
   PLAN_ENTRY_STATUSES,
   PLAN_RESULT_MARKER,
   type PlanEntryStatus,
+  POSIX_SEPARATOR,
   SHELL_EMPTY_OUTPUT_PLACEHOLDER,
   SHELL_EXIT_STATUS_PATTERN,
   SHELL_FAILURE_EXIT_CODE,
@@ -24,8 +33,12 @@ import {
   TOOL_KIND_MAP,
   TOOL_NAME_EDIT,
   USAGE_COST_CURRENCY,
+  WINDOWS_PLATFORM,
+  WINDOWS_SEPARATOR,
+  WINDOWS_SHELL_DRIVE_PATH,
 } from '../constants.js'
 import type { SessionStats } from '../pi/types.js'
+import { expandTilde } from '../session/sessionDirectory.js'
 
 // Pi tool events carry `args`/`result`/`partialResult` as `any` (emitted before
 // schema validation), so every field is read defensively.
@@ -43,6 +56,8 @@ export interface ToolEnd {
   readonly isError: boolean
   /** The input cached from `tool_execution_start`; `tool_execution_end` omits it. */
   readonly args: unknown
+  /** The session cwd, which a relative path argument resolves against. */
+  readonly cwd: string
   /** Which of the subagents a subagent tool's result names it may reference as
    * `session` content: those its client was announced. Absent references none. */
   readonly sessionReferences?: ((sessionId: string) => boolean) | undefined
@@ -83,7 +98,7 @@ export function isShellTool(toolName: string): boolean {
 /** The `tool_call` sent when a tool first appears. A shell tool is announced as a
  * terminal entry rooted at the session cwd, where Pi runs every command. */
 export function toolCallStarted(start: ToolStart, cwd: string): SessionUpdate {
-  const locations = toolLocations(start.args)
+  const locations = toolLocations(start.args, cwd)
   const base: SessionUpdate = {
     sessionUpdate: 'tool_call',
     toolCallId: start.toolCallId,
@@ -131,7 +146,7 @@ export function toolCallEnded(end: ToolEnd): SessionUpdate {
   if (isShellTool(end.toolName)) return shellEnded(end)
   const ended =
     end.toolName === TOOL_NAME_EDIT && !end.isError
-      ? (editDiffContent(end.args) ?? resultContent(end.result))
+      ? (editDiffContent(end.args, end.cwd) ?? resultContent(end.result))
       : resultContent(end.result)
   const referable = end.sessionReferences
   const references = referable === undefined || end.isError ? [] : subagentReferences(end.toolName, fieldOf(end.result, 'details'), referable)
@@ -326,9 +341,41 @@ function subagentReferences(toolName: string, details: unknown, referable: (sess
   }
 }
 
-function toolLocations(args: unknown): ToolCallLocation[] | undefined {
-  const path = stringField(args, 'path')
+function toolLocations(args: unknown, cwd: string): ToolCallLocation[] | undefined {
+  const rawPath = stringField(args, 'path')
+  const path = rawPath === undefined ? undefined : resolveToolPath(rawPath, cwd)
   return path === undefined ? undefined : [{ path }]
+}
+
+/** A path argument as Pi's tools resolve it (`resolveToCwd`), since ACP wants it
+ * absolute; undefined for a file URL Pi fails the call on. */
+function resolveToolPath(path: string, cwd: string): string | undefined {
+  const spaced = path.replace(PI_PATH_UNICODE_SPACES, PI_PATH_UNICODE_SPACE_REPLACEMENT)
+  const normalized = normalizePiPath(spaced.startsWith(PI_PATH_MENTION_PREFIX) ? spaced.slice(PI_PATH_MENTION_PREFIX.length) : spaced)
+  const base = normalizePiPath(cwd)
+  if (normalized === undefined || base === undefined) return undefined
+  return isAbsolute(normalized) ? resolve(normalized) : resolve(base, normalized)
+}
+
+/** The steps of Pi's `normalizePath` that apply to every path, the cwd included. */
+function normalizePiPath(path: string): string | undefined {
+  const native = process.platform === WINDOWS_PLATFORM ? windowsShellPath(path) : path
+  const expanded = expandTilde(native, homedir())
+  if (!FILE_URL_PATTERN.test(expanded)) return expanded
+  try {
+    return fileURLToPath(expanded)
+  } catch {
+    // Pi throws the same error as the call's failed result, which reports it.
+    return undefined
+  }
+}
+
+/** Pi's `normalizeWindowsShellPath`: a shell's drive path in the form Windows APIs take. */
+function windowsShellPath(path: string): string {
+  const match = path.includes(WINDOWS_SEPARATOR) ? null : WINDOWS_SHELL_DRIVE_PATH.exec(path)
+  if (match === null) return path
+  const [, drive = '', rest = ''] = match
+  return `${drive.toUpperCase()}:${WINDOWS_SEPARATOR}${rest.replaceAll(POSIX_SEPARATOR, WINDOWS_SEPARATOR)}`
 }
 
 function resultContent(result: unknown): ToolCallContent[] | undefined {
@@ -357,18 +404,41 @@ function resultTextParts(result: unknown): string[] | undefined {
   return texts
 }
 
-function editDiffContent(args: unknown): ToolCallContent[] | undefined {
-  const path = stringField(args, 'path')
-  const edits = fieldOf(args, 'edits')
-  if (path === undefined || !Array.isArray(edits)) return undefined
+function editDiffContent(args: unknown, cwd: string): ToolCallContent[] | undefined {
+  const rawPath = stringField(args, 'path')
+  const path = rawPath === undefined ? undefined : resolveToolPath(rawPath, cwd)
+  if (path === undefined) return undefined
   const blocks: ToolCallContent[] = []
-  for (const edit of edits) {
+  for (const edit of preparedEdits(args)) {
     const newText = stringField(edit, 'newText')
     if (newText === undefined) continue
     const oldText = stringField(edit, 'oldText')
     blocks.push({ type: 'diff', path, ...(oldText !== undefined ? { oldText } : {}), newText })
   }
   return blocks.length > 0 ? blocks : undefined
+}
+
+/** An edit's replacements as Pi's `prepareEditArguments` reads them, since Pi
+ * reports the arguments before preparing them: `edits` as JSON text or a single
+ * object, and a top-level `oldText`/`newText` appended last. */
+function preparedEdits(args: unknown): unknown[] {
+  const raw = fieldOf(args, 'edits')
+  const decoded = typeof raw === 'string' ? parsedJson(raw) : raw
+  const edits = Array.isArray(decoded) ? decoded : isSingleEdit(decoded) ? [decoded] : []
+  return isSingleEdit(args) ? [...edits, { oldText: fieldOf(args, 'oldText'), newText: fieldOf(args, 'newText') }] : edits
+}
+
+function isSingleEdit(value: unknown): boolean {
+  return !Array.isArray(value) && stringField(value, 'oldText') !== undefined && stringField(value, 'newText') !== undefined
+}
+
+function parsedJson(text: string): unknown {
+  try {
+    return JSON.parse(text)
+  } catch {
+    // Pi keeps unparseable text as it is and fails the call on it, which the result reports.
+    return undefined
+  }
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {

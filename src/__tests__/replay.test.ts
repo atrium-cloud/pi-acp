@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { BASH_EXIT_CUSTOM_TYPE, CURSOR_ID_PREFIX, PI_REDACTED_THINKING_PLACEHOLDER, PLAN_RESULT_MARKER, PLAN_TOOL, SUBAGENT_TOOL_START } from '../constants.js'
+import { BASH_EXIT_CUSTOM_TYPE, CURSOR_ID_PREFIX, FORK_CWD_ENTRY_TYPE, PI_REDACTED_THINKING_PLACEHOLDER, PLAN_RESULT_MARKER, PLAN_TOOL, SUBAGENT_TOOL_START } from '../constants.js'
 import { pendingSteps, seededTask } from '../plan/extension.js'
 import type { ReplayMessage, SubagentReplay } from '../session/replay.js'
 import { replayFrames, replayUpdates as replayUpdatesIn, startedSubagentIds } from '../session/replay.js'
@@ -93,15 +93,26 @@ describe('replayUpdates', () => {
   })
 
   it('rebuilds an edit into the same diff blocks the live path produces', () => {
-    const args = { path: '/repo/a.ts', edits: [{ oldText: 'a', newText: 'b' }] }
+    const args = { path: 'a.ts', edits: [{ oldText: 'a', newText: 'b' }] }
     const result = { content: [{ type: 'text', text: 'edited' }], details: { patch: 'IGNORED' } }
     const updates = replayUpdates([
       assistant([{ type: 'toolCall', id: 't2', name: 'edit', arguments: args }]),
       toolResult({ toolCallId: 't2', toolName: 'edit', ...result }),
     ])
     expect(updates[1]).toEqual(
-      toolCallEnded({ toolCallId: 't2', toolName: 'edit', result, isError: false, args }),
+      toolCallEnded({ toolCallId: 't2', toolName: 'edit', result, isError: false, args, cwd: CWD }),
     )
+    expect(updates[1]).toMatchObject({ content: [{ type: 'diff', path: '/repo/a.ts' }] })
+  })
+
+  it("resolves a fork's copied history against each cwd it ran in, as its cwd markers name them", () => {
+    const read = (id: string): ReplayMessage[] => [
+      assistant([{ type: 'toolCall', id, name: 'read', arguments: { path: 'a.ts' } }]),
+      toolResult({ toolCallId: id, toolName: 'read', content: [] }),
+    ]
+    const marker = (from: string, to: string): ReplayMessage => msg({ role: 'custom', customType: FORK_CWD_ENTRY_TYPE, content: '', display: false, details: { from, to }, timestamp: 4 })
+    const updates = replayUpdates([...read('r1'), marker('/first', '/second'), ...read('r2'), marker('/second', CWD), ...read('r3')])
+    expect(updates.flatMap((update) => ('locations' in update ? update.locations : []))).toEqual([{ path: '/first/a.ts' }, { path: '/second/a.ts' }, { path: '/repo/a.ts' }])
   })
 
   it('replays a shell call as the same terminal entry the live turn sends', () => {

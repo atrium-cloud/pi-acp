@@ -279,6 +279,7 @@ export class TurnHandler implements TurnEventSink {
             result: event.result,
             isError: event.isError,
             args: cached?.args,
+            cwd: this.cwd,
             sessionReferences: this.sessionReferences,
             logStreamed: finished?.streamed === true,
           }),

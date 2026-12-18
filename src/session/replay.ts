@@ -1,6 +1,6 @@
 import type { ContentBlock, SessionUpdate } from '@agentclientprotocol/sdk/unstable'
 
-import { PLAN_TOOL, SUBAGENT_RESULT_MESSAGE_TYPE, SUBAGENT_TOOL_START } from '../constants.js'
+import { FORK_CWD_ENTRY_TYPE, PLAN_TOOL, SUBAGENT_RESULT_MESSAGE_TYPE, SUBAGENT_TOOL_START } from '../constants.js'
 import type { RpcResponse } from '../pi/types.js'
 import { pendingSteps, seededTask } from '../plan/extension.js'
 import { decodeSeededSteps } from '../subagents/extension.js'
@@ -129,7 +129,7 @@ export function replayFrames(
       if (subagentId !== undefined && owned !== undefined) {
         announced.add(subagentId)
         const running = runningToolCallIds === undefined ? new Set<string>() : owned.runningToolCallIds
-        frames.push(...subagentFrames(subagentId, owned, end, cwd, subagents, running))
+        frames.push(...subagentFrames(subagentId, owned, end, end.cwd, subagents, running))
       }
       frames.push({ sessionId: mainId, update: toolCallEnded({ ...end, sessionReferences: (sessionId) => announced.has(sessionId) }) })
     },
@@ -179,6 +179,11 @@ function replayInto(
     if (plan !== undefined) plans.set(message.toolCallId, plan)
   }
 
+  // A fork into another cwd marks where its copied history ends; paths before it
+  // resolve against the cwd that history ran in.
+  const firstForkCwd = messages.find((message) => message.role === 'custom' && message.customType === FORK_CWD_ENTRY_TYPE)
+  let toolCwd = firstForkCwd === undefined ? cwd : (stringField(firstForkCwd, 'details', 'from') ?? cwd)
+
   // The tool input, cached by id for the end update: an edit's diff is built from
   // its input and the toolResult message carries only the output.
   const toolCallArgs = new Map<string, unknown>()
@@ -218,7 +223,7 @@ function replayInto(
               // A call with no result in the history that is not running never
               // finished, and ACP has no terminal state for that, so it is left out.
               if (!plans.has(block.id) && (resultIds.has(block.id) || runningToolCallIds.has(block.id))) {
-                emit(toolCallStarted({ toolCallId: block.id, toolName: block.name, args: block.arguments }, cwd))
+                emit(toolCallStarted({ toolCallId: block.id, toolName: block.name, args: block.arguments }, toolCwd))
               }
               break
             default:
@@ -249,6 +254,7 @@ function replayInto(
           result,
           isError: message.isError,
           args: toolCallArgs.get(message.toolCallId),
+          cwd: toolCwd,
           logStreamed: logChunks !== undefined,
         }
         if (hooks.toolEnded === undefined) emit(toolCallEnded(end))
@@ -261,6 +267,7 @@ function replayInto(
         break
       }
       case 'custom':
+        if (message.customType === FORK_CWD_ENTRY_TYPE) toolCwd = stringField(message, 'details', 'to') ?? toolCwd
         hooks.customMessage?.(message)
         break
       // Pi-side history entries with no ACP session update: the prompt and tool
