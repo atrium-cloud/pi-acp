@@ -57,6 +57,7 @@ const INHERITED_LAUNCH_ENVIRONMENT: LaunchEnvironment = {
   subagentLimit: DEFAULT_SUBAGENT_LIMIT,
   subagentModelRequired: false,
   planTool: false,
+  declaresProviders: false,
   terminalReplay: DEFAULT_TERMINAL_REPLAY,
 }
 
@@ -124,6 +125,9 @@ export interface SessionSetupDeps {
   /** Absolute path to the materialized plan extension, loaded with `-e` by every
    * session while its launch env turns the plan tool on. */
   readonly planExtensionPath?: string | undefined
+  /** Absolute path to the materialized providers extension, loaded with `-e` by every
+   * session while its launch env declares providers. */
+  readonly providersExtensionPath?: string | undefined
   /** Answers the subagent extension's dialogs; absent cancels them. */
   readonly subagentHost?: SubagentHost | undefined
   /** Set for a subagent: every launch files its session in this directory and
@@ -221,6 +225,7 @@ async function launchPi(
   }
   const planExtensionPath = environment.planTool ? deps.planExtensionPath : undefined
   if (planExtensionPath !== undefined) args.push('-e', planExtensionPath)
+  if (environment.declaresProviders && deps.providersExtensionPath !== undefined) args.push('-e', deps.providersExtensionPath)
   // Only a session that asked for servers loads the MCP extension; it reads the
   // list from the environment and deletes it before anything can inherit it.
   if (mcpServers.length > 0) args.push('-e', deps.mcpExtensionPath)

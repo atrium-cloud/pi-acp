@@ -80,6 +80,11 @@ export const ENV_HIDE_PROVIDERS = 'PI_ACP_HIDE_PROVIDERS'
 // provider offers only those models, plus the session's current one.
 export const ENV_PROVIDER_MODELS = 'PI_ACP_PROVIDER_MODELS'
 const PROVIDER_MODELS_SHAPE ='a JSON object mapping provider ids to non-empty arrays of model ids'
+// A JSON object of provider id to the config Pi's `registerProvider` takes, for a
+// provider Pi does not ship.
+export const ENV_PROVIDERS = 'PI_ACP_PROVIDERS'
+const PROVIDERS_SHAPE = 'a JSON object mapping provider ids to provider configs'
+export const PROVIDERS_EXTENSION_FILENAME = 'providers.mjs'
 
 // ── Prompt content ─────────────────────────────────────────────────────────────
 //
@@ -880,20 +885,40 @@ export function parseProviderModels(
 ): ProviderModels | undefined {
   if (raw === undefined || raw === '') return undefined
   const malformed = (): Error => fail(`${ENV_PROVIDER_MODELS} must be ${PROVIDER_MODELS_SHAPE}`)
+  const providerModels = new Map<string, ReadonlySet<string>>()
+  for (const [provider, ids] of parseJsonObject(raw, malformed)) {
+    if (!isModelIdList(ids)) throw malformed()
+    providerModels.set(provider, new Set(ids))
+  }
+  return providerModels
+}
+
+export function resolveDeclaresProviders(env: NodeJS.ProcessEnv): boolean {
+  return parseDeclaresProviders(env[ENV_PROVIDERS], (message) => new Error(message))
+}
+
+/** Whether the value declares any provider. Pi checks each config as it registers it. */
+export function parseDeclaresProviders(raw: string | undefined, fail: (message: string) => Error): boolean {
+  if (raw === undefined || raw === '') return false
+  const malformed = (): Error => fail(`${ENV_PROVIDERS} must be ${PROVIDERS_SHAPE}`)
+  const entries = parseJsonObject(raw, malformed)
+  if (!entries.every(([, config]) => isJsonObject(config))) throw malformed()
+  return entries.length > 0
+}
+
+function parseJsonObject(raw: string, malformed: () => Error): [string, unknown][] {
   let parsed: unknown
   try {
     parsed = JSON.parse(raw)
   } catch {
     throw malformed()
   }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw malformed()
-  const providerModels = new Map<string, ReadonlySet<string>>()
-  const entries: [string, unknown][] = Object.entries(parsed)
-  for (const [provider, ids] of entries) {
-    if (!isModelIdList(ids)) throw malformed()
-    providerModels.set(provider, new Set(ids))
-  }
-  return providerModels
+  if (!isJsonObject(parsed)) throw malformed()
+  return Object.entries(parsed)
+}
+
+function isJsonObject(value: unknown): value is object {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function isModelIdList(value: unknown): value is string[] {

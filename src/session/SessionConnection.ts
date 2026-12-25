@@ -138,6 +138,8 @@ export interface LaunchEnvironment {
   readonly subagentModelRequired: boolean
   /** `PI_ACP_PLAN_TOOL` as this env leaves it: whether every session loads the plan extension. */
   readonly planTool: boolean
+  /** Whether `PI_ACP_PROVIDERS` as this env leaves it declares any provider. */
+  readonly declaresProviders: boolean
   /** `PI_ACP_TERMINAL_REPLAY` and its caps as this env leaves them, read at each replay. */
   readonly terminalReplay: TerminalReplay
 }

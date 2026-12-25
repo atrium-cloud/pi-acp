@@ -40,6 +40,7 @@ const MISSING_FILE_NAME = 'missing.md'
 const HINTED_TEMPLATE = '---\ndescription: Review code\nargument-hint: "[focus]"\n---\nReview $1\n'
 const BOM = String.fromCodePoint(0xfe_ff)
 const PLAN_EXTENSION_PATH = '/tmp/pi-acp-gate-test/plan.mjs'
+const PROVIDERS_EXTENSION_PATH = '/tmp/pi-acp-gate-test/providers.mjs'
 const LAUNCH_ENVIRONMENT: LaunchEnvironment = {
   env: {},
   unset: [],
@@ -50,6 +51,7 @@ const LAUNCH_ENVIRONMENT: LaunchEnvironment = {
   subagentLimit: DEFAULT_SUBAGENT_LIMIT,
   subagentModelRequired: false,
   planTool: false,
+  declaresProviders: false,
   terminalReplay: DEFAULT_TERMINAL_REPLAY,
 }
 
@@ -278,6 +280,16 @@ describe('establishSession', () => {
     environment = { ...LAUNCH_ENVIRONMENT, planTool: true }
     await establishSession({ cwd: ABS_CWD, mcpServers: [] }, deps)
     expect(fake.spawns.map((spawn) => spawn.args)).toEqual([[], ['-e', PLAN_EXTENSION_PATH]])
+  })
+
+  it('loads the providers extension only while the launch env declares providers', async () => {
+    let environment = LAUNCH_ENVIRONMENT
+    const fake = makeFakePiClient(makeSpec())
+    const deps = { ...makeDeps(fake), providersExtensionPath: PROVIDERS_EXTENSION_PATH, launchEnvironment: () => environment }
+    await establishSession({ cwd: ABS_CWD, mcpServers: [] }, deps)
+    environment = { ...LAUNCH_ENVIRONMENT, declaresProviders: true }
+    await establishSession({ cwd: ABS_CWD, mcpServers: [] }, deps)
+    expect(fake.spawns.map((spawn) => spawn.args)).toEqual([[], ['-e', PROVIDERS_EXTENSION_PATH]])
   })
 
   it('never advertises the prompt key command, whatever the hidden commands', async () => {

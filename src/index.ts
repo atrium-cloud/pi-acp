@@ -10,6 +10,7 @@ import {
   AGENT_VERSION,
   type ProtocolSetting,
   resolveBashAutoBackgroundSeconds,
+  resolveDeclaresProviders,
   resolveHiddenCommands,
   resolveHiddenProviders,
   resolveIdleTimeoutMs,
@@ -34,6 +35,7 @@ import { PiAcpServer } from './server/PiAcpServer.js'
 import { PiAcpV2Agent } from './server/PiAcpV2Agent.js'
 import { materializeCatalogRefreshExtension } from './session/catalogRefresh.js'
 import { materializePromptKeyExtension } from './session/promptKeyExtension.js'
+import { materializeProvidersExtension } from './session/providersExtension.js'
 import { resolveAgentDir, resolveSessionDirs } from './session/sessionDirectory.js'
 import { materializeSubagentExtension } from './subagents/extension.js'
 
@@ -104,6 +106,7 @@ async function main(): Promise<void> {
     subagentLimit: resolveSubagentLimit(process.env),
     subagentModelRequired: resolveSubagentModelRequired(process.env),
     planTool: resolvePlanTool(process.env),
+    declaresProviders: resolveDeclaresProviders(process.env),
     terminalReplay: resolveTerminalReplay(process.env),
     // The subprocess inherits this environment, so both sides resolve the same
     // store; a later env change does not move it under a running adapter.
@@ -122,6 +125,7 @@ async function main(): Promise<void> {
     subagentRuntime: { extensionPath: materializeSubagentExtension(), agentDir: resolveAgentDir(process.env) },
     // Written even while the plan tool is off, for the same reason.
     planExtensionPath: materializePlanExtension(),
+    providersExtensionPath: materializeProvidersExtension(),
     hiddenCommands: resolveHiddenCommands(process.env),
     hiddenProviders: resolveHiddenProviders(process.env),
     logStartupTiming,

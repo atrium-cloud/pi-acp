@@ -9,6 +9,7 @@ import {
   ENV_IDLE_TIMEOUT_MS,
   ENV_PI_TIMING,
   ENV_PLAN_TOOL,
+  ENV_PROVIDERS,
   ENV_RPC_TIMEOUT_MS,
   ENV_SUBAGENT_LIMIT,
   ENV_SUBAGENT_MODEL_REQUIRED,
@@ -18,6 +19,7 @@ import {
   ENV_TERMINAL_REPLAY_LINES,
   ENV_WARM_SPARE_MAX_AGE_MS,
   resolveBashAutoBackgroundSeconds,
+  resolveDeclaresProviders,
   resolveHiddenCommands,
   resolveIdleTimeoutMs,
   resolvePlanTool,
@@ -202,6 +204,18 @@ describe('resolvePlanTool', () => {
     expect(resolvePlanTool({ [ENV_PLAN_TOOL]: '0' })).toBe(false)
     expect(resolvePlanTool({ [ENV_PLAN_TOOL]: '1' })).toBe(true)
     expect(() => resolvePlanTool({ [ENV_PLAN_TOOL]: 'on' })).toThrow(`${ENV_PLAN_TOOL} must be 0, 1 or unset`)
+  })
+})
+
+describe('resolveDeclaresProviders', () => {
+  it('is false when unset, empty or an empty object, true for a provider, and refuses any other shape', () => {
+    expect(resolveDeclaresProviders({})).toBe(false)
+    expect(resolveDeclaresProviders({ [ENV_PROVIDERS]: '' })).toBe(false)
+    expect(resolveDeclaresProviders({ [ENV_PROVIDERS]: '{}' })).toBe(false)
+    expect(resolveDeclaresProviders({ [ENV_PROVIDERS]: '{"gateway":{"baseUrl":"https://gateway.example/v1"}}' })).toBe(true)
+    for (const malformed of ['gateway', '[]', '{"gateway":"https://gateway.example/v1"}']) {
+      expect(() => resolveDeclaresProviders({ [ENV_PROVIDERS]: malformed })).toThrow(`${ENV_PROVIDERS} must be a JSON object`)
+    }
   })
 })
 
