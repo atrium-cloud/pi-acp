@@ -1093,7 +1093,8 @@ export class SubagentRuntime implements SubagentHost {
     main.announced.add(subagent.id)
     subagent.announced = true
     this.reportTask(subagent, prompt)
-    this.awaitTurn(subagent, subagent.connection.runPrompt({ message: prompt, images: [], firstText: subagent.title }, new AbortController().signal))
+    const message = { message: prompt, images: [], firstText: subagent.title, turnStartedAt: main.connection.turnStartedAt }
+    this.awaitTurn(subagent, subagent.connection.runPrompt(message, new AbortController().signal))
   }
 
   /** A turn the subagent's Pi starts on its own, as a background exit message does,

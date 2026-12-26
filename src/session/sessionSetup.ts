@@ -26,6 +26,7 @@ import {
   PI_SESSION_DIR_ARG,
   PI_SESSION_ID_ARG,
   PROMPT_KEY_COMMAND,
+  TURN_START_COMMAND,
 } from '../constants.js'
 import type { McpServerSpec } from '../mcp/servers.js'
 import { translateMcpServers } from '../mcp/servers.js'
@@ -275,6 +276,7 @@ async function launchPi(
     const availableCommands = await mapCommands(commands.data.commands, deps.hiddenCommands)
     const promptKeyCommandListed = commands.data.commands.some((command) => command.name === PROMPT_KEY_COMMAND)
     const bashKillCommandListed = commands.data.commands.some((command) => command.name === BASH_KILL_COMMAND)
+    const turnStartCommandListed = commands.data.commands.some((command) => command.name === TURN_START_COMMAND)
     const metadataDoneAt = performance.now()
     // Pi prints its blocks before it answers get_state, but on stderr, a separate
     // pipe that can lag stdout, so the tail is read only after these round-trips.
@@ -299,6 +301,7 @@ async function launchPi(
       commands: availableCommands,
       promptKeyCommandListed,
       bashKillCommandListed,
+      turnStartCommandListed,
       environment,
       planTool: planExtensionPath !== undefined,
       mcpServers,

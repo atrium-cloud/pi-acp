@@ -16,6 +16,8 @@ export interface FlattenedPrompt {
   /** The first `text` block verbatim ('' when there is none); the session title
    * derives from it so an inlined resource header never becomes the name. */
   readonly firstText: string
+  /** When the main session's turn that sent it began, for a subagent's prompt. */
+  readonly turnStartedAt?: number | undefined
 }
 
 /** ACP prompt `ContentBlock[]` → Pi's flat `{ message, images }`. Text is joined;

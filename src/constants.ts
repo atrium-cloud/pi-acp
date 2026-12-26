@@ -85,6 +85,14 @@ const PROVIDER_MODELS_SHAPE ='a JSON object mapping provider ids to non-empty ar
 export const ENV_PROVIDERS = 'PI_ACP_PROVIDERS'
 const PROVIDERS_SHAPE = 'a JSON object mapping provider ids to provider configs'
 export const PROVIDERS_EXTENSION_FILENAME = 'providers.mjs'
+export const ROAM_PROVIDER_ID = 'roam'
+/** When the turn a Roam request belongs to began, in Unix milliseconds. Roam takes
+ * a request without it, or with the unset value, as a turn beginning now. */
+export const ROAM_TURN_STARTED_HEADER = 'Roam-Turn-Started-At'
+export const ROAM_TURN_STARTED_UNSET = '0'
+/** The providers extension's hidden command, sent before a subagent's prompt with
+ * when the turn that gave it the work began, in Unix milliseconds. */
+export const TURN_START_COMMAND = 'pi-acp-turn-start'
 
 // ── Prompt content ─────────────────────────────────────────────────────────────
 //
@@ -509,7 +517,7 @@ export const BASH_STATUS_KEY = 'bash'
 /** The extension's hidden command an ACP v2 `terminal/cancel` sends, with JSON `{ toolCallId }`. */
 export const BASH_KILL_COMMAND = 'pi-acp-bash-kill'
 /** Commands of the adapter's own extensions: Pi lists them, the client never sees them. */
-export const ADAPTER_COMMANDS: readonly string[] = [PROMPT_KEY_COMMAND, BASH_KILL_COMMAND]
+export const ADAPTER_COMMANDS: readonly string[] = [PROMPT_KEY_COMMAND, BASH_KILL_COMMAND, TURN_START_COMMAND]
 /** The status Pi's bash tool appends to the error message of an aborted command. */
 export const PI_BASH_ABORTED_STATUS = 'Command aborted'
 export const bashLogLine = (message: string): string => `[${AGENT_NAME}] background bash: ${message}`

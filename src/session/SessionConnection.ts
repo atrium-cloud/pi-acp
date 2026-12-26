@@ -44,6 +44,7 @@ import {
   SUBAGENT_SENTINEL_PREFIX,
   SESSION_ENTRY_TYPE_CUSTOM,
   SESSION_ENTRY_TYPE_MESSAGE,
+  TURN_START_COMMAND,
   subagentLogLine,
   terminalLogLine,
   type TerminalReplay,
@@ -176,6 +177,8 @@ export interface LaunchedPi {
   readonly promptKeyCommandListed: boolean
   /** Whether Pi listed the background bash kill command, which `commands` never advertises. */
   readonly bashKillCommandListed: boolean
+  /** Whether Pi listed the turn start command, which `commands` never advertises. */
+  readonly turnStartCommandListed: boolean
   readonly environment: LaunchEnvironment
   /** Whether Pi loaded the plan extension, which makes every `update_plan` call the adapter's. */
   readonly planTool: boolean
@@ -282,6 +285,7 @@ export class SessionConnection {
   private commands: readonly AvailableCommand[] = []
   private promptKeyCommandListed = false
   private bashKillCommandListed = false
+  private turnStartCommandListed = false
   /** Pi's name for the session, kept so a wake can give it back to a Pi that lost it. */
   private sessionName: string | undefined
   /** Which `set_*` may have applied before its follow-up re-read landed; when that
@@ -424,6 +428,7 @@ export class SessionConnection {
     this.commands = launched.commands
     this.promptKeyCommandListed = launched.promptKeyCommandListed
     this.bashKillCommandListed = launched.bashKillCommandListed
+    this.turnStartCommandListed = launched.turnStartCommandListed
     this.sessionName = state.sessionName
     this.needsTitle = isUnnamed(state.sessionName)
     this.sessionFile = state.sessionFile
@@ -469,6 +474,11 @@ export class SessionConnection {
    * a message an extension sends now behind it. */
   get turnInFlight(): boolean {
     return this.activeTurn !== null || this.prompts > 0
+  }
+
+  /** When the live turn began, in Unix milliseconds. */
+  get turnStartedAt(): number | undefined {
+    return this.activeTurn instanceof TurnHandler ? this.activeTurn.startedAt : undefined
   }
 
   /** A tool call the active turn announced and has not ended. */
@@ -1016,6 +1026,10 @@ export class SessionConnection {
       }
       this.promptAckPending = true
       try {
+        if (prompt.turnStartedAt !== undefined && this.turnStartCommandListed) {
+          const message = `${COMMAND_PREFIX}${TURN_START_COMMAND}${COMMAND_ARG_SEPARATOR}${prompt.turnStartedAt}`
+          await client.request({ type: 'prompt', message })
+        }
         // The ack returns only after preflight (which can run a compaction), so it
         // gets a far more generous bound than a metadata round-trip. Its
         // disposition says whether a run started or an extension command handled

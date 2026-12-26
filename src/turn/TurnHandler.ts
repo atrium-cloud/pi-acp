@@ -90,6 +90,7 @@ export interface TurnHandlerOptions {
  * message decides — or a `RequestError`, since ACP has no errored `StopReason`. */
 export class TurnHandler implements TurnEventSink {
   readonly settled: Promise<StopReason>
+  readonly startedAt = Date.now()
   private resolve!: (reason: StopReason) => void
   private reject!: (error: Error) => void
 

@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
   BASH_EXIT_CUSTOM_TYPE,
+  COMMAND_ARG_SEPARATOR,
+  COMMAND_PREFIX,
   CONFIG_ID_THOUGHT_LEVEL,
   ENV_SUBAGENT_LIMIT,
   ENV_SUBAGENT_MODEL_REQUIRED,
@@ -32,6 +34,7 @@ import {
   SUBAGENT_TOOL_START,
   SUBAGENT_TOOL_WAIT,
   SUBAGENT_WAIT_INTERVAL_FLOOR_SECONDS,
+  TURN_START_COMMAND,
   USAGE_COST_CURRENCY,
 } from '../constants.js'
 import { encodeSentinelTitle } from '../permissions/gate.js'
@@ -72,6 +75,8 @@ const DEFAULT_LIMIT_PLUS_ONE = 6
 const CHANGED_ENV_NAME = 'PI_ACP_TEST_PROVIDER_KEY'
 const CHANGED_ENV_VALUE = 'test-key-not-real'
 const FOLLOW_UP = 'Also check the test files'
+const MAIN_TURN_START = 1_766_700_000_000
+const TURN_START_PREFIX = `${COMMAND_PREFIX}${TURN_START_COMMAND}${COMMAND_ARG_SEPARATOR}`
 const ACTIVITY = 'Reading src/config.ts'
 const SHORT_INTERVAL_SECONDS = 5
 /** Long enough for the main session to start its turn before it would idle out. */
@@ -657,6 +662,34 @@ describe('message_subagent', () => {
 
     expect(valueOf(await next)).toMatchObject(finishOf('sub-1', 'Found one more in the tests'))
     expect(subagents).toHaveLength(1)
+  })
+
+  it("hands a subagent's Pi the start of the main turn behind each prompt, once it lists the command", async () => {
+    vi.useFakeTimers({ now: MAIN_TURN_START, toFake: ['Date'] })
+    const { main, subagents } = await startScenario({
+      subagentSpec: {
+        commands: [{ name: TURN_START_COMMAND, source: 'extension', sourceInfo: UNREAD_SOURCE_INFO }],
+        promptDisposition: (text) => (text.startsWith(TURN_START_PREFIX) ? 'handled' : 'started'),
+      },
+    })
+    const channel = dialog(main, EVENTS_TITLE)
+    announceStarts(main, ['tc-1'])
+    vi.setSystemTime(MAIN_TURN_START + MS_PER_SECOND)
+    await start(main, 'tc-1')
+    settleMainTurn(main, ['tc-1'])
+    const subagent = subagents[0]
+    if (subagent === undefined) throw new Error('no subagent was launched')
+    await vi.waitFor(() => expect(prompts(subagent)).toEqual([`${TURN_START_PREFIX}${MAIN_TURN_START}`, TASK]))
+    runTurn(subagent, FINAL_TEXT)
+    await channel
+
+    const resultTurnStart = MAIN_TURN_START + 2 * MS_PER_SECOND
+    vi.setSystemTime(resultTurnStart)
+    startResultTurn(main)
+    announceMessage(main, 'tc-m', 'sub-1')
+    vi.setSystemTime(resultTurnStart + MS_PER_SECOND)
+    await message(main, 'tc-m')
+    await vi.waitFor(() => expect(prompts(subagent).slice(2)).toEqual([`${TURN_START_PREFIX}${resultTurnStart}`, FOLLOW_UP]))
   })
 
   it("steers a message into a running subagent, and refuses with Pi's reason one Pi does not queue", async () => {
