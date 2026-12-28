@@ -1,6 +1,6 @@
 /**
- * Live-Pi turn start header: what each request of a turn, its subagent, its
- * retry and its compaction carries to Roam, and that no other provider gets it.
+ * Live-Pi Roam headers: the turn start and session each request of a turn, its
+ * subagent, its retry and its compaction carries, and that no other provider gets them.
  *
  * Hermetic: a loopback stand-in answers for both providers, which
  * `PI_ACP_PROVIDERS` declares with an obviously fake key. Skipped unless
@@ -21,6 +21,7 @@ import {
   ENV_PI_AGENT_DIR,
   ENV_PROVIDERS,
   ROAM_PROVIDER_ID,
+  ROAM_SESSION_HEADER,
   ROAM_TURN_STARTED_HEADER,
   SUBAGENT_TOOL_START,
   SUBAGENT_TOOL_WAIT,
@@ -51,6 +52,7 @@ interface Received {
   readonly provider: string
   readonly kind: Kind
   readonly turnStartedAt: string | undefined
+  readonly piSessionId: string | undefined
 }
 
 interface Reply {
@@ -98,8 +100,13 @@ describeE2E('pi turn start header', () => {
     request.on('data', (chunk: Buffer) => chunks.push(chunk))
     request.on('end', () => {
       const kind = kindOf(Buffer.concat(chunks).toString('utf8'))
-      const header = request.headers[ROAM_TURN_STARTED_HEADER.toLowerCase()]
-      received.push({ provider: request.url?.split('/')[1] ?? '', kind, turnStartedAt: Array.isArray(header) ? header.join() : header })
+      const header = (name: string) => request.headersDistinct[name.toLowerCase()]?.join()
+      received.push({
+        provider: request.url?.split('/')[1] ?? '',
+        kind,
+        turnStartedAt: header(ROAM_TURN_STARTED_HEADER),
+        piSessionId: header(ROAM_SESSION_HEADER),
+      })
       const reply = kind === 'main' ? (mainReplies.shift() ?? says('Done')) : says('Done')
       if (typeof reply === 'number') {
         response.writeHead(reply, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { message: 'service unavailable' } }))
@@ -179,6 +186,10 @@ describeE2E('pi turn start header', () => {
       const inherited = Number(first.find(({ kind }) => kind === 'subagent')?.turnStartedAt)
       expect(inherited).toBeGreaterThanOrEqual(before)
       expect(turnStartedAt).toBeGreaterThanOrEqual(inherited)
+      const sessions = (kinds: Kind[]) => new Set(first.filter(({ kind }) => kinds.includes(kind)).map(({ piSessionId }) => piSessionId))
+      expect(sessions(['main', 'compaction'])).toEqual(new Set([sessionId]))
+      expect(sessions(['subagent'])).not.toEqual(new Set([sessionId]))
+      expect(sessions(['subagent'])).not.toEqual(new Set([undefined]))
 
       const second = await prompt('And again')
       expect(second.map(({ kind }) => kind)).toEqual(['main'])
@@ -188,9 +199,10 @@ describeE2E('pi turn start header', () => {
       const compaction = await prompt('/compact')
       expect(new Set(compaction.map(({ kind }) => kind))).toEqual(new Set(['compaction']))
       expect(new Set(compaction.map(({ turnStartedAt }) => turnStartedAt))).toEqual(new Set([undefined]))
+      expect(new Set(compaction.map(({ piSessionId }) => piSessionId))).toEqual(new Set([sessionId]))
 
       await pick(OTHER_PROVIDER_ID)
-      expect(await prompt('Once more')).toEqual([{ provider: OTHER_PROVIDER_ID, kind: 'main', turnStartedAt: undefined }])
+      expect(await prompt('Once more')).toEqual([{ provider: OTHER_PROVIDER_ID, kind: 'main', turnStartedAt: undefined, piSessionId: undefined }])
     },
     E2E_SETUP_TIMEOUT_MS + E2E_TURN_TIMEOUT_MS,
   )

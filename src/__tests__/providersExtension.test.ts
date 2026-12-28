@@ -2,16 +2,19 @@ import { pathToFileURL } from 'node:url'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { ENV_PROVIDERS, ROAM_PROVIDER_ID, ROAM_TURN_STARTED_HEADER, TURN_START_COMMAND } from '../constants.js'
+import { ENV_PROVIDERS, ROAM_PROVIDER_ID, ROAM_SESSION_HEADER, ROAM_TURN_STARTED_HEADER, TURN_START_COMMAND } from '../constants.js'
 import { materializeProvidersExtension } from '../session/providersExtension.js'
 
 type Headers = Record<string, string | null>
-type Handler = (event: { reason?: string; headers?: Headers }) => void
+type Context = { sessionManager: { getSessionId: () => string } }
+type Handler = (event: { reason?: string; headers?: Headers }, ctx?: Context) => void
 
 const OTHER_PROVIDER_ID = 'gateway'
 const PROVIDER_CONFIG = { baseUrl: 'https://models.example.com/v1', headers: { 'X-Client': 'test' } }
 const TURN_START = 1_766_700_000_000
 const MAIN_TURN_START = TURN_START - 60_000
+const SESSION_ID = 'sess-1'
+const FORK_ID = 'sess-2'
 
 afterEach(() => {
   vi.unstubAllEnvs()
@@ -37,9 +40,9 @@ async function load() {
     fire: (event: string, reason?: string) => handlers.get(event)?.({ ...(reason === undefined ? {} : { reason }) }),
     inherit: (startedAt: number) => commands.get(TURN_START_COMMAND)?.(String(startedAt)),
     /** The headers a request to the provider goes out with. */
-    sent: (id: string): Headers => {
+    sent: (id: string, sessionId = SESSION_ID): Headers => {
       const headers = { ...providers.get(id)?.headers }
-      handlers.get('before_provider_headers')?.({ headers })
+      handlers.get('before_provider_headers')?.({ headers }, { sessionManager: { getSessionId: () => sessionId } })
       return headers
     },
   }
@@ -51,7 +54,11 @@ describe('the providers extension source', () => {
     pi.fire('session_before_compact', 'threshold')
     vi.advanceTimersByTime(5_000)
     pi.fire('agent_start')
-    expect(pi.sent(ROAM_PROVIDER_ID)).toEqual({ ...PROVIDER_CONFIG.headers, [ROAM_TURN_STARTED_HEADER]: String(TURN_START) })
+    expect(pi.sent(ROAM_PROVIDER_ID)).toEqual({
+      ...PROVIDER_CONFIG.headers,
+      [ROAM_TURN_STARTED_HEADER]: String(TURN_START),
+      [ROAM_SESSION_HEADER]: SESSION_ID,
+    })
     expect(pi.sent(OTHER_PROVIDER_ID)).toEqual(PROVIDER_CONFIG.headers)
 
     pi.fire('agent_settled')
@@ -59,6 +66,12 @@ describe('the providers extension source', () => {
     expect(pi.sent(ROAM_PROVIDER_ID)[ROAM_TURN_STARTED_HEADER]).toBeNull()
     pi.fire('agent_start')
     expect(pi.sent(ROAM_PROVIDER_ID)[ROAM_TURN_STARTED_HEADER]).toBe(String(TURN_START + 5_000))
+  })
+
+  it('names the session Pi is in at each Roam request, outside a turn too', async () => {
+    const pi = await load()
+    expect(pi.sent(ROAM_PROVIDER_ID)[ROAM_SESSION_HEADER]).toBe(SESSION_ID)
+    expect(pi.sent(ROAM_PROVIDER_ID, FORK_ID)[ROAM_SESSION_HEADER]).toBe(FORK_ID)
   })
 
   it('dates a subagent by the start it was given, a run its own background process starts included', async () => {

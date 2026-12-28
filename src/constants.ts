@@ -90,6 +90,8 @@ export const ROAM_PROVIDER_ID = 'roam'
  * a request without it, or with the unset value, as a turn beginning now. */
 export const ROAM_TURN_STARTED_HEADER = 'Roam-Turn-Started-At'
 export const ROAM_TURN_STARTED_UNSET = '0'
+/** Pi's own id of the session a Roam request belongs to. */
+export const ROAM_SESSION_HEADER = 'Roam-Session-Id'
 /** The providers extension's hidden command, sent before a subagent's prompt with
  * when the turn that gave it the work began, in Unix milliseconds. */
 export const TURN_START_COMMAND = 'pi-acp-turn-start'
