@@ -13,6 +13,7 @@ import {
   ENV_RPC_TIMEOUT_MS,
   ENV_SUBAGENT_LIMIT,
   ENV_SUBAGENT_MODEL_REQUIRED,
+  ENV_SUBAGENT_MODELS,
   ENV_SUBAGENTS,
   ENV_TERMINAL_REPLAY,
   ENV_TERMINAL_REPLAY_BYTES,
@@ -27,6 +28,7 @@ import {
   resolveStartupTiming,
   resolveSubagentLimit,
   resolveSubagentModelRequired,
+  resolveSubagentModels,
   resolveSubagents,
   resolveTerminalReplay,
   resolveWarmSpareMaxAgeMs,
@@ -194,6 +196,40 @@ describe('resolveSubagentModelRequired', () => {
     expect(() => resolveSubagentModelRequired({ [ENV_SUBAGENT_MODEL_REQUIRED]: 'true' })).toThrow(
       `${ENV_SUBAGENT_MODEL_REQUIRED} must be 0, 1 or unset`,
     )
+  })
+})
+
+describe('resolveSubagentModels', () => {
+  it('sets neither model when unset or empty, and takes null or a model with a level or null for each', () => {
+    expect(resolveSubagentModels({})).toEqual({ default: null, fallback: null })
+    expect(resolveSubagentModels({ [ENV_SUBAGENT_MODELS]: '' })).toEqual({ default: null, fallback: null })
+    for (const models of [
+      { default: null, fallback: { model: 'roam/glm', thinkingLevel: 'high' } },
+      { default: { model: 'openrouter/z-ai/glm', thinkingLevel: null }, fallback: null },
+    ]) {
+      expect(resolveSubagentModels({ [ENV_SUBAGENT_MODELS]: JSON.stringify(models) })).toEqual(models)
+    }
+  })
+
+  it('refuses any other shape, naming the setting and never its value', () => {
+    const glm = { model: 'roam/glm', thinkingLevel: null }
+    const malformed = [
+      'roam/glm',
+      ...[
+        [],
+        { default: glm },
+        { default: glm, fallback: null, other: null },
+        { default: 'roam/glm', fallback: null },
+        { default: { model: 'roam/glm' }, fallback: null },
+        { default: { model: 'glm', thinkingLevel: null }, fallback: null },
+        { default: { model: 'roam/glm', thinkingLevel: 3 }, fallback: null },
+      ].map((value) => JSON.stringify(value)),
+    ]
+    for (const value of malformed) {
+      const resolve = (): unknown => resolveSubagentModels({ [ENV_SUBAGENT_MODELS]: value })
+      expect(resolve).toThrow(new RegExp(`^${ENV_SUBAGENT_MODELS} must be a JSON object`))
+      expect(resolve).not.toThrow(/glm/)
+    }
   })
 })
 

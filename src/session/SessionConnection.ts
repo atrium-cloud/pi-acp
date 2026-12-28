@@ -46,6 +46,7 @@ import {
   SESSION_ENTRY_TYPE_MESSAGE,
   TURN_START_COMMAND,
   subagentLogLine,
+  type SubagentModels,
   terminalLogLine,
   type TerminalReplay,
 } from '../constants.js'
@@ -137,6 +138,8 @@ export interface LaunchEnvironment {
   readonly subagentLimit: number
   /** `PI_ACP_SUBAGENT_MODEL_REQUIRED` as this env leaves it. */
   readonly subagentModelRequired: boolean
+  /** `PI_ACP_SUBAGENT_MODELS` as this env leaves it. */
+  readonly subagentModels: SubagentModels
   /** `PI_ACP_PLAN_TOOL` as this env leaves it: whether every session loads the plan extension. */
   readonly planTool: boolean
   /** Whether `PI_ACP_PROVIDERS` as this env leaves it declares any provider. */

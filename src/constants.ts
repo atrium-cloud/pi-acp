@@ -458,6 +458,27 @@ export const SUBAGENT_LIMIT_NONE = 0
 export const ENV_SUBAGENT_MODEL_REQUIRED = 'PI_ACP_SUBAGENT_MODEL_REQUIRED'
 export const SUBAGENT_MODEL_REQUIRED_ON = '1'
 export const SUBAGENT_MODEL_REQUIRED_OFF = '0'
+/** The models a subagent takes when the agent names none, and when its own is gone or its provider fails. */
+export const ENV_SUBAGENT_MODELS = 'PI_ACP_SUBAGENT_MODELS'
+const SUBAGENT_MODELS_SHAPE =
+  'a JSON object with exactly the keys default and fallback, each null or an object with exactly the keys model (provider/id) and thinkingLevel (a level or null)'
+const SUBAGENT_MODELS_KEYS: readonly string[] = ['default', 'fallback']
+const SUBAGENT_MODEL_KEYS: readonly string[] = ['model', 'thinkingLevel']
+const MODEL_VALUE_PATTERN = /^[^/]+\/.+$/
+
+export interface SubagentModel {
+  /** As the model option values it, `provider/id`. */
+  readonly model: string
+  /** Null keeps the level Pi resolves for the model. */
+  readonly thinkingLevel: string | null
+}
+
+export interface SubagentModels {
+  readonly default: SubagentModel | null
+  readonly fallback: SubagentModel | null
+}
+
+export const NO_SUBAGENT_MODELS: SubagentModels = { default: null, fallback: null }
 export const subagentLogLine = (sessionId: string, message: string): string =>
   `[${AGENT_NAME}] [${sessionId}] subagents: ${message}`
 
@@ -870,6 +891,33 @@ export function parseSubagentModelRequired(raw: string | undefined, fail: (messa
   throw fail(`${ENV_SUBAGENT_MODEL_REQUIRED} must be ${SUBAGENT_MODEL_REQUIRED_OFF}, ${SUBAGENT_MODEL_REQUIRED_ON} or unset`)
 }
 
+export function resolveSubagentModels(env: NodeJS.ProcessEnv): SubagentModels {
+  return parseSubagentModels(env[ENV_SUBAGENT_MODELS], (message) => new Error(message))
+}
+
+/** Neither when unset or empty; any other shape is refused through `fail`, whose message never quotes the value. */
+export function parseSubagentModels(raw: string | undefined, fail: (message: string) => Error): SubagentModels {
+  if (raw === undefined || raw === '') return NO_SUBAGENT_MODELS
+  const malformed = (): Error => fail(`${ENV_SUBAGENT_MODELS} must be ${SUBAGENT_MODELS_SHAPE}`)
+  const models: unknown = Object.fromEntries(parseJsonObject(raw, malformed))
+  if (!isSubagentModels(models)) throw malformed()
+  return models
+}
+
+function isSubagentModels(value: unknown): value is SubagentModels {
+  return hasExactKeys(value, SUBAGENT_MODELS_KEYS) && Object.values(value).every((model) => model === null || isSubagentModel(model))
+}
+
+function isSubagentModel(value: unknown): value is SubagentModel {
+  if (!hasExactKeys(value, SUBAGENT_MODEL_KEYS)) return false
+  const { model, thinkingLevel } = value
+  return (
+    typeof model === 'string' &&
+    MODEL_VALUE_PATTERN.test(model) &&
+    (thinkingLevel === null || (typeof thinkingLevel === 'string' && thinkingLevel !== ''))
+  )
+}
+
 export function resolvePlanTool(env: NodeJS.ProcessEnv): boolean {
   return parsePlanTool(env[ENV_PLAN_TOOL], (message) => new Error(message))
 }
@@ -929,6 +977,10 @@ function parseJsonObject(raw: string, malformed: () => Error): [string, unknown]
 
 function isJsonObject(value: unknown): value is object {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function hasExactKeys(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
+  return isJsonObject(value) && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key))
 }
 
 function isModelIdList(value: unknown): value is string[] {

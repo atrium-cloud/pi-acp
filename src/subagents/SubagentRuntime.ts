@@ -9,6 +9,7 @@ import {
   CONFIG_ID_THOUGHT_LEVEL,
   ENV_PI_AGENT_DIR,
   ENV_SUBAGENT_LIMIT,
+  ENV_SUBAGENT_MODELS,
   JSONRPC_INTERNAL_ERROR,
   MAX_TIMER_MS,
   META_KEY_ACP_STACK_NAMESPACE,
@@ -31,12 +32,14 @@ import {
   SUBAGENT_TOOL_WAIT,
   SUBAGENT_WAIT_INTERVAL_FLOOR_SECONDS,
   subagentLogLine,
+  type SubagentModel,
+  type SubagentModels,
 } from '../constants.js'
 import { PiRpcError } from '../pi/errors.js'
 import type { RpcExtensionUIResponse } from '../pi/types.js'
 import { pendingSteps, seededTask } from '../plan/extension.js'
 import type { ClientSink } from '../server/clientSink.js'
-import { asMessage } from '../server/errors.js'
+import { asMessage, PiTurnError } from '../server/errors.js'
 import type {
   LaunchEnvironment,
   PromptOutcome,
@@ -51,6 +54,7 @@ import { uuidv7 } from '../session/uuidv7.js'
 import { planUpdate } from '../turn/mappers.js'
 import {
   type MessageParams,
+  type ModelSwitch,
   type StartAnswer,
   type StartParams,
   type WaitParams,
@@ -72,6 +76,9 @@ const NOTHING_RUNNING_TEXT = 'No subagent of this session is running, and no res
 const NO_ACTIVITY_TEXT = 'no output yet'
 const UNKNOWN_OUTCOME_TEXT = 'idle, how its last turn ended is unknown'
 const USER_STOPPED_LISTING_TEXT = 'idle, the user stopped its last turn'
+const NOT_OFFERED_REASON = 'that model is no longer offered'
+const PROVIDER_FAILED_REASON = "that model's provider failed"
+const OUTPUT_UPDATES: ReadonlySet<SessionUpdate['sessionUpdate']> = new Set(['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'plan'])
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -105,6 +112,8 @@ export interface SubagentFinish {
   readonly model: string | null
   /** Null when the turn's usage is unknown, as for a failed turn. */
   readonly usage: PiUsage | null
+  /** Set when the turn moved to the fallback model after its first request. */
+  readonly modelSwitch?: ModelSwitch
 }
 
 /** A finish as the `events` channel answers it: false `triggerTurn` adds the
@@ -260,7 +269,12 @@ interface Subagent {
   lastIdleState: SubagentState | undefined
   /** The last steer sent to it; the next one goes after it. */
   lastSteer: Promise<unknown>
+  /** Its current turn's move to the fallback model, which that turn's finish reports. */
+  modelSwitch: ModelSwitch | undefined
 }
+
+/** A subagent settled on its model, or why it cannot start. */
+type Configured = { readonly modelSwitch: ModelSwitch | undefined } | { readonly refused: string }
 
 type TurnEnding = { readonly stopReason: StopReason; readonly usage: Usage | undefined } | { readonly error: unknown }
 
@@ -278,9 +292,11 @@ export class SubagentRecorder {
   private toolTitle: string | undefined
   private cost = ZERO_COST
   private started = Date.now()
+  private output = false
 
   /** Called as each turn starts. */
   reset(): void {
+    this.output = false
     this.messageId = undefined
     this.text = ''
     this.toolTitle = undefined
@@ -289,6 +305,7 @@ export class SubagentRecorder {
   }
 
   observe(update: SessionUpdate): void {
+    this.output ||= OUTPUT_UPDATES.has(update.sessionUpdate)
     if (update.sessionUpdate === 'tool_call') {
       // Text before a tool call belongs to an assistant message the turn went on from.
       this.messageId = undefined
@@ -305,6 +322,11 @@ export class SubagentRecorder {
     } else if (update.sessionUpdate === 'usage_update') {
       this.cost += turnCostOf(update._meta)
     }
+  }
+
+  /** Whether the turn has shown any text, thinking, tool call or plan. */
+  get hasOutput(): boolean {
+    return this.output
   }
 
   get finalText(): string {
@@ -778,13 +800,10 @@ export class SubagentRuntime implements SubagentHost {
       return cancelled(requestId)
     }
     const configOptions = connection.configOptions
-    const models = selectValues(configOptions, CONFIG_ID_MODEL)
     const environment = this.options.launchEnvironment()
     if (environment.subagentModelRequired && params.model === undefined) {
+      const models = selectValues(configOptions, CONFIG_ID_MODEL)
       return answered(requestId, refusal(SUBAGENT_TOOL_START, `model is required; valid models: ${listOf(models)}`))
-    }
-    if (params.model !== undefined && !models.includes(params.model)) {
-      return answered(requestId, refusal(SUBAGENT_TOOL_START, `no model "${params.model}" in this session; valid models: ${listOf(models)}`))
     }
     if (environment.subagentModelRequired && params.thinkingLevel === undefined) {
       const ownModel = currentValue(configOptions, CONFIG_ID_MODEL) ?? NO_VALUES
@@ -825,16 +844,18 @@ export class SubagentRuntime implements SubagentHost {
     const deps = this.subagentDeps(main, recorder, holder, request.environment)
     const established = await establishSession({ cwd: main.connection.cwd, mcpServers: request.setup.mcpServers }, deps)
     const connection = established.connection
-    let refused: string | undefined
+    const models = request.environment.subagentModels
+    let configured: Configured
     try {
-      refused = await configure(connection, params, request.inherited)
+      configured = await configure(connection, params, request.inherited, models)
     } catch (error) {
-      refused = `configuring the subagent failed: ${asMessage(error)}`
+      configured = { refused: `configuring the subagent failed: ${asMessage(error)}` }
     }
-    if (refused !== undefined) {
+    if ('refused' in configured) {
       await this.closeConnection(connection)
-      return refusal(SUBAGENT_TOOL_START, refused)
+      return refusal(SUBAGENT_TOOL_START, configured.refused)
     }
+    const { modelSwitch } = configured
     // Pi gives the dialog up on an abort without telling the adapter.
     if (start.cancelled || main.ended || this.stopped || main.connection.announcedToolCall(toolCallId) === undefined) {
       await this.closeConnection(connection)
@@ -843,12 +864,13 @@ export class SubagentRuntime implements SubagentHost {
     const subagent = this.adopt(main, established, params.title, recorder, holder)
     const steps = request.environment.planTool ? params.steps : []
     // Announces it before the answer reaches Pi, whose tool call end then names it.
-    this.run(subagent, seededTask(params.task, steps))
-    if (steps.length === 0) return { subagentId: subagent.id, title: subagent.title }
+    this.run(subagent, seededTask(params.task, steps), modelSwitch === undefined ? models.fallback : null)
+    const answer = { subagentId: subagent.id, title: subagent.title, ...(modelSwitch === undefined ? {} : { modelSwitch }) }
+    if (steps.length === 0) return answer
     // The seeded steps open its plan, which its first plan tool call replaces whole,
     // and the result records them for its replay.
     this.send(subagent.id, planUpdate(pendingSteps(steps)), subagent)
-    return { subagentId: subagent.id, title: subagent.title, steps }
+    return { ...answer, steps }
   }
 
   /** A subagent's session deps: its own sink, and every launch filed in the main
@@ -900,6 +922,7 @@ export class SubagentRuntime implements SubagentHost {
       lastOutcome: undefined,
       lastIdleState: undefined,
       lastSteer: Promise.resolve(),
+      modelSwitch: undefined,
     }
     holder.subagent = subagent
     main.subagents.add(subagent)
@@ -1083,8 +1106,9 @@ export class SubagentRuntime implements SubagentHost {
 
   /** Runs `prompt` as the subagent's next turn in the background, waking its Pi
    * if an idle teardown stopped it; the title names the subagent's Pi session,
-   * as a prompt's first line names a nameless one. */
-  private run(subagent: Subagent, prompt: string): void {
+   * as a prompt's first line names a nameless one. A start passes the `fallback`
+   * its first turn may move to. */
+  private run(subagent: Subagent, prompt: string, fallback: SubagentModel | null = null): void {
     const main = subagent.main
     // The first report announces the subagent; it precedes every frame bearing its id.
     // A relaunch of one the client was shown keeps its id, so it is only patched.
@@ -1094,7 +1118,32 @@ export class SubagentRuntime implements SubagentHost {
     subagent.announced = true
     this.reportTask(subagent, prompt)
     const message = { message: prompt, images: [], firstText: subagent.title, turnStartedAt: main.connection.turnStartedAt }
-    this.awaitTurn(subagent, subagent.connection.runPrompt(message, new AbortController().signal))
+    const attempt = (): Promise<PromptOutcome> => subagent.connection.runPrompt(message, new AbortController().signal)
+    this.awaitTurn(subagent, fallback === null ? attempt() : this.attemptWithFallback(subagent, attempt, fallback))
+  }
+
+  /** Attempts a turn once more on `fallback` when its provider failed it before any output. */
+  private async attemptWithFallback(subagent: Subagent, attempt: () => Promise<PromptOutcome>, fallback: SubagentModel): Promise<PromptOutcome> {
+    const { connection } = subagent
+    try {
+      return await attempt()
+    } catch (error) {
+      const requested = currentValue(connection.configOptions, CONFIG_ID_MODEL)
+      const canMove = requested !== undefined && requested !== fallback.model && offersModel(connection, fallback.model)
+      if (!(error instanceof PiTurnError) || !canMove || subagent.recorder.hasOutput || subagent.stoppedByUser) throw error
+      const reason = `${PROVIDER_FAILED_REASON}: ${error.message}`
+      console.error(subagentLogLine(subagent.id, `moving from "${requested}" to the fallback "${fallback.model}": ${reason}`))
+      try {
+        await applyPreset(connection, fallback)
+      } catch (moveError) {
+        console.error(subagentLogLine(subagent.id, `moving to the fallback model failed: ${asMessage(moveError)}`))
+        throw error
+      }
+      subagent.modelSwitch = { requested, used: fallback.model, reason }
+      // A stop between the two attempts finds no turn to abort.
+      if (subagent.stoppedByUser) return { stopReason: 'cancelled', usage: undefined }
+      return await attempt()
+    }
   }
 
   /** A turn the subagent's Pi starts on its own, as a background exit message does,
@@ -1140,6 +1189,7 @@ export class SubagentRuntime implements SubagentHost {
     if (this.live.has(subagent) && !main.ended) {
       if ('error' in ending) console.error(subagentLogLine(subagent.id, `the subagent's turn failed: ${asMessage(ending.error)}`))
       const event = finishEvent(subagent, ending)
+      subagent.modelSwitch = undefined
       subagent.lastOutcome = event.outcome
       if (!subagent.running) {
         subagent.lastIdleState = idleState(ending)
@@ -1409,31 +1459,67 @@ function listingState(listing: SubagentListing): string {
   return `idle, its last turn ended with ${listing.outcome}`
 }
 
-/** Model first, since a model set re-resolves the level; each is the given value
- * or the main session's. Returns why the subagent cannot take them. */
+/** Settles the subagent on the model the call names, else the default, else the
+ * main session's. The fallback takes the place of one its session does not offer;
+ * without it a named model is refused and a default gives way to the main session's. */
 async function configure(
   connection: SessionConnection,
   params: StartParams,
   inherited: { readonly model: string | undefined; readonly level: string | undefined },
-): Promise<string | undefined> {
-  const model = params.model ?? inherited.model
+  models: SubagentModels,
+): Promise<Configured> {
+  const { fallback } = models
+  const requested = params.model ?? models.default?.model ?? inherited.model
+  const switchedTo = (used: string | undefined): Configured => ({
+    modelSwitch: requested === undefined || used === undefined || used === requested ? undefined : { requested, used, reason: NOT_OFFERED_REASON },
+  })
+  const offered = requested !== undefined && offersModel(connection, requested)
+  if (requested !== undefined && !offered) {
+    if (fallback !== null && offersModel(connection, fallback.model)) {
+      await applyPreset(connection, fallback)
+      return switchedTo(fallback.model)
+    }
+    if (params.model !== undefined) {
+      return { refused: `no model "${params.model}" in this session; valid models: ${listOf(selectValues(connection.configOptions, CONFIG_ID_MODEL))}` }
+    }
+  }
+  if (offered && params.model === undefined && models.default !== null && params.thinkingLevel === undefined) {
+    await applyPreset(connection, models.default)
+    return switchedTo(requested)
+  }
+  const model = offered ? requested : inherited.model
+  const levelApplied = await applyModel(connection, model, params.thinkingLevel ?? inherited.level)
+  if (!levelApplied && params.thinkingLevel !== undefined) {
+    const levels = listOf(selectValues(connection.configOptions, CONFIG_ID_THOUGHT_LEVEL))
+    return { refused: `model "${currentValue(connection.configOptions, CONFIG_ID_MODEL) ?? NO_VALUES}" has no thinking level "${params.thinkingLevel}"; valid levels: ${levels}` }
+  }
+  return switchedTo(model)
+}
+
+/** Applies the default or the fallback. A level the model lacks is logged and leaves
+ * the one Pi resolved, so an outdated setting does not keep a subagent from starting. */
+async function applyPreset(connection: SessionConnection, { model, thinkingLevel }: SubagentModel): Promise<void> {
+  if (await applyModel(connection, model, thinkingLevel ?? undefined)) return
+  const kept = currentValue(connection.configOptions, CONFIG_ID_THOUGHT_LEVEL) ?? NO_VALUES
+  console.error(subagentLogLine(connection.id, `model "${model}" has no thinking level "${thinkingLevel}", which ${ENV_SUBAGENT_MODELS} sets for it; keeping "${kept}"`))
+}
+
+/** Model first, since a model set re-resolves the level. False when the model has
+ * no such level, which keeps the one Pi resolved for it. */
+async function applyModel(connection: SessionConnection, model: string | undefined, level: string | undefined): Promise<boolean> {
   if (model !== undefined && currentValue(connection.configOptions, CONFIG_ID_MODEL) !== model) {
     await connection.applyConfigOption(CONFIG_ID_MODEL, model)
   }
-  const level = params.thinkingLevel ?? inherited.level
-  if (level === undefined) return undefined
-  const levels = selectValues(connection.configOptions, CONFIG_ID_THOUGHT_LEVEL)
-  if (!levels.includes(level)) {
-    // Nobody asked for the main session's level: a given model that lacks it
-    // keeps the one Pi resolved for it.
-    if (params.thinkingLevel === undefined) return undefined
-    const modelValue = currentValue(connection.configOptions, CONFIG_ID_MODEL) ?? NO_VALUES
-    return `model "${modelValue}" has no thinking level "${level}"; valid levels: ${listOf(levels)}`
-  }
+  if (level === undefined) return true
+  if (!selectValues(connection.configOptions, CONFIG_ID_THOUGHT_LEVEL).includes(level)) return false
   if (currentValue(connection.configOptions, CONFIG_ID_THOUGHT_LEVEL) !== level) {
     await connection.applyConfigOption(CONFIG_ID_THOUGHT_LEVEL, level)
   }
-  return undefined
+  return true
+}
+
+function offersModel(connection: SessionConnection, model: string): boolean {
+  return selectValues(connection.configOptions, CONFIG_ID_MODEL).includes(model)
 }
 
 function finishEvent(subagent: Subagent, ending: TurnEnding): SubagentFinish {
@@ -1444,6 +1530,7 @@ function finishEvent(subagent: Subagent, ending: TurnEnding): SubagentFinish {
     text: subagent.recorder.finalText,
     provider: model?.provider ?? null,
     model: model?.id ?? null,
+    ...(subagent.modelSwitch === undefined ? {} : { modelSwitch: subagent.modelSwitch }),
   }
   const cost = subagent.recorder.takeTurnCost()
   if ('error' in ending) return { ...base, outcome: SUBAGENT_OUTCOME_ERROR, error: asMessage(ending.error), usage: null }

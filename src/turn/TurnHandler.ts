@@ -4,7 +4,7 @@ import type { SessionUpdate, StopReason } from '@agentclientprotocol/sdk/unstabl
 import { AGENT_NAME, AGENT_START_GRACE_MS, JSONRPC_INTERNAL_ERROR, PLAN_TOOL } from '../constants.js'
 import type { JsonAgentSessionEvent, PromptDisposition } from '../pi/types.js'
 import type { ClientSink } from '../server/clientSink.js'
-import { asMessage, toRequestError } from '../server/errors.js'
+import { asMessage, PiTurnError, toRequestError } from '../server/errors.js'
 import { ChunkMessageIds } from './cursors.js'
 import {
   isShellTool,
@@ -433,9 +433,7 @@ export class TurnHandler implements TurnEventSink {
     }
     switch (this.lastStopReason) {
       case 'error':
-        this.finish(() =>
-          this.reject(new acp.RequestError(JSONRPC_INTERNAL_ERROR, this.lastErrorMessage ?? 'the turn failed')),
-        )
+        this.finish(() => this.reject(new PiTurnError(this.lastErrorMessage ?? 'the turn failed')))
         return
       case 'aborted':
         this.finish(() => this.resolve('cancelled'))

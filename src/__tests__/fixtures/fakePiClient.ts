@@ -147,6 +147,8 @@ export interface FakePiSpec {
   /** The level a `set_model` moves the session to, which the fake stores and then
    * announces before it answers, the way Pi applies the new model's level. */
   setModelLevel?: string
+  /** Awaited before `set_model` answers, so a test can hold the change open. */
+  onSetModel?: () => Promise<void>
   /** Reports the id in the header of the file a spawn opens with `--session`, the
    * way Pi adopts the id of the session it opened. Off by default, so a spawn
    * keeps reporting `state.sessionId` and an id mismatch stays exercisable. */
@@ -276,6 +278,7 @@ export function makeFakePiClient(spec: FakePiSpec): FakePiClient {
         return { type: 'response', command: 'get_entries', success: true, data: readTree() }
       }
       case 'set_model': {
+        await spec.onSetModel?.()
         const model = spec.models.find((m) => m.provider === command['provider'] && m.id === command['modelId'])
         state = { ...state, model: model ?? state.model }
         if (spec.setModelLevel !== undefined) {

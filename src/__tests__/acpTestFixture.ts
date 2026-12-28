@@ -127,7 +127,7 @@ export interface AcpTestFixtureOptions {
   readonly idleTimeoutMs?: number
   readonly logStartupTiming?: boolean
   readonly backgroundBashExtensionPath?: string
-  readonly subagents?: Pick<PiAcpServerOptions, 'subagentRuntime' | 'subagents' | 'subagentLimit'>
+  readonly subagents?: Pick<PiAcpServerOptions, 'subagentRuntime' | 'subagents' | 'subagentLimit' | 'subagentModels'>
   readonly planTool?: Pick<PiAcpServerOptions, 'planTool' | 'planExtensionPath'>
 }
 

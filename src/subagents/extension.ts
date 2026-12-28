@@ -29,16 +29,24 @@ const START_TOOL_DESCRIPTION =
   "Start a subagent on a task. It runs in the background with its own context and the same tools, and returns its id at once; the subagent's result arrives later as a message."
 const START_TOOL_SNIPPET = 'Delegate independent work to a subagent that runs in the background'
 const START_TOOL_TITLE_EXAMPLE = 'Map billing call sites'
+const REMEMBER_MODEL_GUIDELINE =
+  'Once the user has said which subagent model and thinking level to use, ask whether to add them to AGENTS.md so you need not ask again. If they agree, add them at the end of the AGENTS.md that applies to every session. Do not ask when AGENTS.md already names them or the user has declined in this session. A model and thinking level AGENTS.md names for subagents count as named by the user.'
+const REMEMBERED_MODEL_GONE_GUIDELINE =
+  'If the model or thinking level AGENTS.md names for subagents is no longer offered, tell the user, ask which model and thinking level to use instead, and replace the entry in AGENTS.md with their answer. A usage limit or a provider outage is temporary: leave the entry as it is.'
 const startToolGuidelines = (modelGuideline: string): readonly string[] => [
   `Delegate independent work to a subagent with ${SUBAGENT_TOOL_START} and keep working; its result arrives as a message when it finishes.`,
   'Give the subagent the whole task and the context it needs: it starts with its own empty context.',
   `Title each subagent in 3 to 5 words naming its purpose, such as "${START_TOOL_TITLE_EXAMPLE}".`,
   modelGuideline,
+  REMEMBER_MODEL_GUIDELINE,
+  REMEMBERED_MODEL_GONE_GUIDELINE,
   `Delegate through ${SUBAGENT_TOOL_START}, never by running pi from the shell.`,
 ]
-const START_TOOL_GUIDELINES = startToolGuidelines('Leave model and thinking_level unset unless the user named them.')
+const START_TOOL_GUIDELINES = startToolGuidelines(
+  'Leave model and thinking_level unset unless the user named them. If the user gave only a brand, company or model family, ask which exact model they mean before you start the subagent; do not choose one for them.',
+)
 const START_TOOL_GUIDELINES_MODEL_REQUIRED = startToolGuidelines(
-  'Always set model and thinking_level; if the user has not said which to use, ask them.',
+  'Always set model and thinking_level; if the user has not said which to use, or gave only a brand, company or model family, ask which exact model they mean before you start the subagent; do not choose one for them.',
 )
 const START_TOOL_BASE_PROPERTIES = {
   task: { type: 'string', minLength: 1, description: 'The task, with the context the subagent needs' },
@@ -48,8 +56,8 @@ const START_TOOL_PARAMETERS = {
   type: 'object',
   properties: {
     ...START_TOOL_BASE_PROPERTIES,
-    model: { type: 'string', description: "The subagent's model as provider/id; unset takes this session's model" },
-    thinking_level: { type: 'string', description: "The subagent's thinking level; unset takes this session's level" },
+    model: { type: 'string', description: "The subagent's model as provider/id; unset takes the default subagent model, or this session's model when none is set" },
+    thinking_level: { type: 'string', description: "The subagent's thinking level; unset takes the one set with the default subagent model, or this session's level" },
   },
   required: ['task', 'title'],
 }
@@ -145,10 +153,17 @@ export type SubagentSentinel =
       readonly toolCallId: string
     }
 
+/** Why a subagent runs on another model than the one chosen for it, both as `provider/id`. */
+export interface ModelSwitch {
+  readonly requested: string
+  readonly used: string
+  readonly reason: string
+}
+
 /** The adapter's answer to a start: the subagent it started, with the steps it opened
  * on when they seeded its plan, or why it refused. The tool's result details carry it. */
 export type StartAnswer =
-  | { readonly subagentId: string; readonly title: string; readonly steps?: readonly string[] }
+  | { readonly subagentId: string; readonly title: string; readonly steps?: readonly string[]; readonly modelSwitch?: ModelSwitch }
   | { readonly error: string }
 
 export function encodeSubagentTitle(sentinel: SubagentSentinel): string {
@@ -312,12 +327,13 @@ export const SUBAGENT_EXTENSION_SOURCE = [
   '  const tool = process.env[MODEL_REQUIRED_ENV] === MODEL_REQUIRED_ON ? START_TOOL_MODEL_REQUIRED : START_TOOL',
   '  return process.env[PLAN_TOOL_ENV] === PLAN_TOOL_ON ? withSteps(tool) : tool',
   '}',
+  'const switchText = (change) => (change === undefined ? "" : ` It runs on "${change.used}" instead of "${change.requested}": ${change.reason}.`)',
   'const resultText = (event) => {',
   '  const name = `Subagent "${event.title}" (id ${event.subagentId})`',
   '  if (event.outcome === USER_STOPPED) {',
-  '    return `${name} ${USER_STOPPED_TEXT}` + (event.text === "" ? "" : `\\n\\n${USER_STOPPED_OUTPUT_TEXT}\\n\\n${event.text}`)',
+  '    return `${name} ${USER_STOPPED_TEXT}${switchText(event.modelSwitch)}` + (event.text === "" ? "" : `\\n\\n${USER_STOPPED_OUTPUT_TEXT}\\n\\n${event.text}`)',
   '  }',
-  '  return `${name} ended with ${event.outcome}${event.error === undefined ? "" : `: ${event.error}`}.` + (event.text === "" ? "" : `\\n\\n${event.text}`)',
+  '  return `${name} ended with ${event.outcome}${event.error === undefined ? "" : `: ${event.error}`}.${switchText(event.modelSwitch)}` + (event.text === "" ? "" : `\\n\\n${event.text}`)',
   '}',
   'const ask = async (ctx, signal, fields) => {',
   '  if (!ctx.hasUI) return { failed: failure(NO_DIALOG) }',
@@ -338,7 +354,7 @@ export const SUBAGENT_EXTENSION_SOURCE = [
   '    async execute(toolCallId, _params, signal, _onUpdate, ctx) {',
   '      const { failed, reply } = await ask(ctx, signal, { operation: START, toolCallId })',
   '      if (failed) return failed',
-  '      return replied(`Started subagent "${reply.title}" (id ${reply.subagentId}). Its result arrives as a message when it finishes.`, reply)',
+  '      return replied(`Started subagent "${reply.title}" (id ${reply.subagentId}).${switchText(reply.modelSwitch)} Its result arrives as a message when it finishes.`, reply)',
   '    },',
   '  })',
   '  pi.registerTool({',

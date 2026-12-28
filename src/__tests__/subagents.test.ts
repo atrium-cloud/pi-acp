@@ -12,6 +12,7 @@ import {
   CONFIG_ID_THOUGHT_LEVEL,
   ENV_SUBAGENT_LIMIT,
   ENV_SUBAGENT_MODEL_REQUIRED,
+  ENV_SUBAGENT_MODELS,
   ENV_SUBAGENTS,
   JSONRPC_INVALID_PARAMS,
   LAUNCH_ENV_METHOD,
@@ -34,6 +35,7 @@ import {
   SUBAGENT_TOOL_START,
   SUBAGENT_TOOL_WAIT,
   SUBAGENT_WAIT_INTERVAL_FLOOR_SECONDS,
+  type SubagentModels,
   TURN_START_COMMAND,
   USAGE_COST_CURRENCY,
 } from '../constants.js'
@@ -66,6 +68,11 @@ const AGENT_DIR = '/pi-acp-fixture/agent'
 const SUBAGENT_DIR = join(AGENT_DIR, ...SUBAGENT_SESSION_DIR_SEGMENTS, TEST_SESSION_ID)
 const OTHER_MODEL = { provider: 'openai', id: 'gpt-6', name: 'GPT 6' }
 const OTHER_MODEL_VALUE = 'openai/gpt-6'
+const TEST_MODEL_VALUE = 'anthropic/claude-sonnet-5'
+const FALLBACK_MODEL = { provider: 'roam', id: 'glm', name: 'GLM' }
+const FALLBACK_MODEL_VALUE = 'roam/glm'
+const GONE_MODEL_VALUE = 'roam/retired'
+const PROVIDER_ERROR = '429 usage limit reached'
 const HIGH_LEVEL = 'high'
 const TASK = 'Find every call site of parseConfig'
 const TITLE = 'Call sites'
@@ -105,6 +112,7 @@ interface ScenarioOptions {
   readonly subagentSpec?: Partial<FakePiSpec>
   readonly subagents?: boolean
   readonly subagentLimit?: number
+  readonly subagentModels?: SubagentModels
   readonly idleTimeoutMs?: number
   /** Whether the client advertises `subagents`. */
   readonly exposed?: boolean
@@ -159,6 +167,7 @@ async function startScenario(options: ScenarioOptions = {}): Promise<Scenario> {
       subagentRuntime: { extensionPath: EXTENSION_PATH, agentDir: options.agentDir ?? AGENT_DIR },
       subagents: options.subagents,
       subagentLimit: options.subagentLimit,
+      subagentModels: options.subagentModels,
     },
     planTool: { planTool: options.planTool, planExtensionPath: PLAN_EXTENSION_PATH },
   })
@@ -251,6 +260,14 @@ function runTurn(fake: FakePiClient, text: string): void {
   fake.emit({ type: 'message_start', message: { role: 'assistant' } } as never)
   fake.emit({ type: 'message_update', usage: {}, assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: text } } as never)
   fake.emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop' } } as never)
+  fake.emit({ type: 'agent_settled', aborted: false } as never)
+}
+
+/** A turn whose request the provider refused, once Pi's own retries are spent. */
+function failTurn(fake: FakePiClient): void {
+  fake.emit({ type: 'agent_start' } as never)
+  fake.emit({ type: 'message_start', message: { role: 'assistant' } } as never)
+  fake.emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: PROVIDER_ERROR } } as never)
   fake.emit({ type: 'agent_settled', aborted: false } as never)
 }
 
@@ -352,13 +369,12 @@ describe('start_subagent', () => {
     expect(valueOf(await start(main, 'tc-1'))).toEqual({
       error: `${SUBAGENT_TOOL_START}: no model "acme/rocket" in this session; valid models: anthropic/claude-sonnet-5, ${OTHER_MODEL_VALUE}`,
     })
-    expect(subagents).toHaveLength(0)
 
     expect(valueOf(await start(main, 'tc-2'))).toEqual({
       error: `${SUBAGENT_TOOL_START}: model "anthropic/claude-sonnet-5" has no thinking level "${HIGH_LEVEL}"; valid levels: ${TEST_THINKING_LEVEL}`,
     })
-    expect(subagents[0]?.wasStopped()).toBe(true)
-    expect(subagents[0]?.calls.map((call) => call['type'])).not.toContain('prompt')
+    expect(subagents.map((subagent) => subagent.wasStopped())).toEqual([true, true])
+    expect(subagents.flatMap(prompts)).toEqual([])
   })
 
   it('refuses a start missing its model or level before any spawn once a launch env requires them, naming the valid values', async () => {
@@ -420,6 +436,158 @@ describe('start_subagent', () => {
 
     expect(valueOf(await dialog(main, `${SUBAGENT_SENTINEL_PREFIX}${JSON.stringify(forged)}`))).toEqual({ subagentId: 'sub-1', title: TITLE })
     expect(prompts(await promptSent(subagents[0]))).toEqual([TASK])
+  })
+})
+
+describe('PI_ACP_SUBAGENT_MODELS', () => {
+  const subagentSpec: Partial<FakePiSpec> = { models: [TEST_MODEL, OTHER_MODEL, FALLBACK_MODEL], levels: [TEST_THINKING_LEVEL, HIGH_LEVEL] }
+  const fallback = { model: FALLBACK_MODEL_VALUE, thinkingLevel: HIGH_LEVEL }
+  const setFallback = [
+    { type: 'set_model', provider: FALLBACK_MODEL.provider, modelId: FALLBACK_MODEL.id },
+    { type: 'set_thinking_level', level: HIGH_LEVEL },
+  ]
+  const providerSwitch = { requested: TEST_MODEL_VALUE, used: FALLBACK_MODEL_VALUE, reason: `that model's provider failed: ${PROVIDER_ERROR}` }
+
+  function configSets(fake: FakePiClient | undefined): unknown[] {
+    return fake?.calls.filter((call) => call['type'] === 'set_model' || call['type'] === 'set_thinking_level') ?? []
+  }
+
+  it('from a launch env request gives a subagent the default model, a null level keeping the one Pi resolves, unless the call names one', async () => {
+    const { fixture, main, subagents } = await startScenario({ subagentSpec: { ...subagentSpec, setModelLevel: HIGH_LEVEL } })
+    announceStarts(main, ['tc-1'])
+    announce(main, 'tc-2', SUBAGENT_TOOL_START, startArgs({ model: FALLBACK_MODEL_VALUE, thinking_level: TEST_THINKING_LEVEL }))
+    const models = { default: { model: OTHER_MODEL_VALUE, thinkingLevel: null }, fallback: null }
+    await fixture.client.request(LAUNCH_ENV_METHOD, { env: { [ENV_SUBAGENT_MODELS]: JSON.stringify(models) }, unset: [], hideProviders: [] })
+
+    expect(valueOf(await start(main, 'tc-1'))).toEqual({ subagentId: 'sub-1', title: TITLE })
+    expect(valueOf(await start(main, 'tc-2'))).toEqual({ subagentId: 'sub-2', title: TITLE })
+    expect(configSets(subagents[0])).toEqual([{ type: 'set_model', provider: OTHER_MODEL.provider, modelId: OTHER_MODEL.id }])
+    expect(configSets(subagents[1])).toEqual([
+      { type: 'set_model', provider: FALLBACK_MODEL.provider, modelId: FALLBACK_MODEL.id },
+      { type: 'set_thinking_level', level: TEST_THINKING_LEVEL },
+    ])
+  })
+
+  it('puts the fallback in place of a named or default model no longer offered, and says so in the answer', async () => {
+    const { main, subagents } = await startScenario({ subagentSpec, subagentModels: { default: { model: GONE_MODEL_VALUE, thinkingLevel: null }, fallback } })
+    announceStarts(main, ['tc-1'], startArgs({ model: 'acme/rocket', thinking_level: TEST_THINKING_LEVEL }))
+    announce(main, 'tc-2', SUBAGENT_TOOL_START, startArgs())
+
+    const reason = 'that model is no longer offered'
+    expect(valueOf(await start(main, 'tc-1'))).toEqual({ subagentId: 'sub-1', title: TITLE, modelSwitch: { requested: 'acme/rocket', used: FALLBACK_MODEL_VALUE, reason } })
+    expect(valueOf(await start(main, 'tc-2'))).toEqual({ subagentId: 'sub-2', title: TITLE, modelSwitch: { requested: GONE_MODEL_VALUE, used: FALLBACK_MODEL_VALUE, reason } })
+    expect(subagents.map(configSets)).toEqual([setFallback, setFallback])
+  })
+
+  it('starts on a default or fallback whose level its model lacks, and logs the level kept', async () => {
+    const outdated = (model: string): SubagentModels['default'] => ({ model, thinkingLevel: 'retired' })
+    const { main, subagents } = await startScenario({
+      subagentSpec,
+      subagentModels: { default: outdated(OTHER_MODEL_VALUE), fallback: outdated(FALLBACK_MODEL_VALUE) },
+    })
+    announceStarts(main, ['tc-1'])
+    announce(main, 'tc-2', SUBAGENT_TOOL_START, startArgs({ model: GONE_MODEL_VALUE }))
+
+    expect(valueOf(await start(main, 'tc-1'))).toEqual({ subagentId: 'sub-1', title: TITLE })
+    expect(valueOf(await start(main, 'tc-2'))).toMatchObject({ subagentId: 'sub-2', modelSwitch: { used: FALLBACK_MODEL_VALUE } })
+    for (const [index, model] of [OTHER_MODEL_VALUE, FALLBACK_MODEL_VALUE].entries()) {
+      expect(prompts(await promptSent(subagents[index]))).toEqual([TASK])
+      expect(console.error).toHaveBeenCalledWith(expect.stringContaining(`model "${model}" has no thinking level "retired"`))
+    }
+  })
+
+  it("gives a default no longer offered way to the main session's model when the fallback is gone too", async () => {
+    const gone = { model: GONE_MODEL_VALUE, thinkingLevel: null }
+    const { main, subagents } = await startScenario({ subagentSpec, subagentModels: { default: gone, fallback: gone } })
+    announceStarts(main, ['tc-1'])
+
+    expect(valueOf(await start(main, 'tc-1'))).toMatchObject({ subagentId: 'sub-1', modelSwitch: { requested: GONE_MODEL_VALUE, used: TEST_MODEL_VALUE } })
+    expect(prompts(await promptSent(subagents[0]))).toEqual([TASK])
+  })
+
+  it('runs a start its provider refused once more on the fallback, the client seeing one running turn and the result naming the switch', async () => {
+    const { fixture, main, subagents } = await startScenario({ exposed: true, subagentSpec, subagentModels: { default: null, fallback } })
+    const channel = dialog(main, EVENTS_TITLE)
+    announceStarts(main, ['tc-1'])
+    expect(valueOf(await start(main, 'tc-1'))).toEqual({ subagentId: 'sub-1', title: TITLE })
+    settleMainTurn(main, ['tc-1'])
+    const subagent = await promptSent(subagents[0])
+
+    failTurn(subagent)
+    await vi.waitFor(() => expect(prompts(subagent)).toEqual([TASK, TASK]))
+    expect(configSets(subagent)).toEqual(setFallback)
+    runTurn(subagent, FINAL_TEXT)
+
+    expect(valueOf(await channel)).toMatchObject({
+      ...finishOf('sub-1', FINAL_TEXT),
+      provider: FALLBACK_MODEL.provider,
+      model: FALLBACK_MODEL.id,
+      modelSwitch: providerSwitch,
+    })
+    await vi.waitFor(() =>
+      expect(stateUpdates(fixture)).toEqual([
+        { sessionUpdate: 'subagent_update', sessionId: 'sub-1', title: TITLE, state: RUNNING, capabilities: { cancel: {} } },
+        { sessionUpdate: 'subagent_update', sessionId: 'sub-1', state: { state: 'idle', stopReason: 'end_turn' }, capabilities: { cancel: null } },
+      ]),
+    )
+  })
+
+  it('moves a start once at most, and never a later message', async () => {
+    const { main, subagents } = await startScenario({ subagentSpec, subagentModels: { default: null, fallback } })
+    announceStarts(main, ['tc-1'])
+    await start(main, 'tc-1')
+    const subagent = await promptSent(subagents[0])
+    failTurn(subagent)
+    await vi.waitFor(() => expect(prompts(subagent)).toHaveLength(2))
+    failTurn(subagent)
+
+    announce(main, 'tc-w1', SUBAGENT_TOOL_WAIT)
+    expect(valueOf(await wait(main, 'tc-w1'))).toMatchObject({ finish: { outcome: 'error', error: PROVIDER_ERROR, model: FALLBACK_MODEL.id, modelSwitch: providerSwitch } })
+
+    announceMessage(main, 'tc-m', 'sub-1')
+    await message(main, 'tc-m')
+    await vi.waitFor(() => expect(prompts(subagent)).toHaveLength(3))
+    failTurn(subagent)
+    announce(main, 'tc-w2', SUBAGENT_TOOL_WAIT)
+    const { finish } = valueOf(await wait(main, 'tc-w2')) as { finish: object }
+    expect(finish).toMatchObject({ outcome: 'error', error: PROVIDER_ERROR })
+    expect(finish).not.toHaveProperty('modelSwitch')
+    expect(prompts(subagent)).toEqual([TASK, TASK, FOLLOW_UP])
+  })
+
+  it('keeps the model of a start that failed after output', async () => {
+    const { main, subagents } = await startScenario({ subagentSpec, subagentModels: { default: null, fallback } })
+    announceStarts(main, ['tc-1'])
+    await start(main, 'tc-1')
+    const subagent = await promptSent(subagents[0])
+    subagent.emit({ type: 'agent_start' } as never)
+    subagent.emit({ type: 'tool_execution_start', toolCallId: 'tc-read', toolName: 'read', args: { path: READ_PATH } } as never)
+    subagent.emit({ type: 'tool_execution_end', toolCallId: 'tc-read', toolName: 'read', result: READ_RESULT, isError: false } as never)
+    failTurn(subagent)
+
+    announce(main, 'tc-w', SUBAGENT_TOOL_WAIT)
+    expect(valueOf(await wait(main, 'tc-w'))).toMatchObject({ finish: { outcome: 'error', model: TEST_MODEL.id } })
+    expect(prompts(subagent)).toEqual([TASK])
+  })
+
+  it('runs nothing more for a user who stops the subagent while it moves to the fallback', async () => {
+    let finishSet = (): void => {}
+    const held = new Promise<void>((resolve) => {
+      finishSet = resolve
+    })
+    const { fixture, main, subagents } = await startScenario({ exposed: true, subagentSpec: { ...subagentSpec, onSetModel: () => held }, subagentModels: { default: null, fallback } })
+    announceStarts(main, ['tc-1'])
+    await start(main, 'tc-1')
+    const subagent = await promptSent(subagents[0])
+    failTurn(subagent)
+    await vi.waitFor(() => expect(commandTypes(subagent)).toContain('set_model'))
+    await fixture.client.notify(acp.methods.agent.session.cancel, { sessionId: 'sub-1' })
+    await vi.waitFor(() => expect(commandTypes(subagent)).toContain('clear_queue'))
+    finishSet()
+
+    announce(main, 'tc-w', SUBAGENT_TOOL_WAIT)
+    expect(valueOf(await wait(main, 'tc-w'))).toMatchObject({ finish: { outcome: SUBAGENT_OUTCOME_USER_STOPPED } })
+    expect(prompts(subagent)).toEqual([TASK])
   })
 })
 

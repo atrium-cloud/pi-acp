@@ -107,6 +107,12 @@ function ctxAnswering(answers: (string | undefined)[]): FakeCtx & { titles: stri
 
 const PARAMS = { task: 'Find the call sites', title: 'Call sites' }
 const STEPS = ['Search for parseConfig', 'Read each caller']
+const EXACT_MODEL_GUIDANCE =
+  'a brand, company or model family, ask which exact model they mean before you start the subagent; do not choose one for them.'
+const REMEMBERED_MODEL_GUIDELINES = [
+  expect.stringContaining('ask whether to add them to AGENTS.md so you need not ask again.'),
+  expect.stringContaining('replace the entry in AGENTS.md with their answer.'),
+]
 const FINISH = {
   subagentId: 'sub-1',
   title: 'Call sites',
@@ -174,7 +180,10 @@ describe('start_subagent tool', () => {
     expect(Object.keys(tool?.parameters.properties ?? {})).toEqual(['task', 'title', 'model', 'thinking_level'])
     expect(tool?.parameters.properties['title']).toMatchObject({ description: expect.stringContaining('3 to 5 words naming the subagent by its purpose') })
     expect(tool?.promptGuidelines.join(' ')).toContain('Title each subagent in 3 to 5 words naming its purpose')
-    expect(tool?.promptGuidelines.join(' ')).toContain('Leave model and thinking_level unset unless the user named them.')
+    expect(tool?.promptGuidelines.join(' ')).toContain(
+      `Leave model and thinking_level unset unless the user named them. If the user gave only ${EXACT_MODEL_GUIDANCE}`,
+    )
+    expect(tool?.promptGuidelines).toEqual(expect.arrayContaining(REMEMBERED_MODEL_GUIDELINES))
   })
 
   it('requires model and thinking_level when the env Pi inherits says so', () => {
@@ -183,7 +192,8 @@ describe('start_subagent tool', () => {
       const tool = loadExtension().tools.get(SUBAGENT_TOOL_START)
       expect(tool?.parameters.required).toEqual(['task', 'title', 'model', 'thinking_level'])
       const guidelines = tool?.promptGuidelines.join(' ')
-      expect(guidelines).toContain('Always set model and thinking_level; if the user has not said which to use, ask them.')
+      expect(guidelines).toContain(`Always set model and thinking_level; if the user has not said which to use, or gave only ${EXACT_MODEL_GUIDANCE}`)
+      expect(tool?.promptGuidelines).toEqual(expect.arrayContaining(REMEMBERED_MODEL_GUIDELINES))
       expect(guidelines).not.toContain('Leave model and thinking_level unset')
     } finally {
       vi.unstubAllEnvs()
@@ -215,6 +225,25 @@ describe('start_subagent tool', () => {
     expect(ctx.signals).toEqual([signal])
     expect(result?.isError).toBeUndefined()
     expect(result?.content[0]?.text).toBe('Started subagent "Call sites" (id sub-1). Its result arrives as a message when it finishes.')
+  })
+
+  it('names a switch to another model and its reason in the start answer and in a finish', async () => {
+    const { tools } = loadExtension()
+    const gone = { requested: 'acme/rocket', used: 'roam/glm', reason: 'that model is no longer offered' }
+    const failed = { ...gone, reason: "that model's provider failed: 429 usage limit reached" }
+    const started = await tools
+      .get(SUBAGENT_TOOL_START)
+      ?.execute('tc-1', PARAMS, undefined, undefined, ctxAnswering([JSON.stringify({ subagentId: 'sub-1', title: 'Call sites', modelSwitch: gone })]))
+    const finished = await tools
+      .get(SUBAGENT_TOOL_WAIT)
+      ?.execute('tc-2', {}, undefined, undefined, ctxAnswering([JSON.stringify({ finish: { ...FINISH, modelSwitch: failed } })]))
+
+    expect(started?.content[0]?.text).toBe(
+      'Started subagent "Call sites" (id sub-1). It runs on "roam/glm" instead of "acme/rocket": that model is no longer offered. Its result arrives as a message when it finishes.',
+    )
+    expect(finished?.content[0]?.text).toBe(
+      'Subagent "Call sites" (id sub-1) ended with end_turn. It runs on "roam/glm" instead of "acme/rocket": that model\'s provider failed: 429 usage limit reached.\n\nFound two',
+    )
   })
 
   it('returns an error result on a refusal, a cancelled dialog, and a session without dialogs', async () => {

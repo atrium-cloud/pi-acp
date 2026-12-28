@@ -44,6 +44,7 @@ import {
   ENV_PROVIDERS,
   ENV_SUBAGENT_LIMIT,
   ENV_SUBAGENT_MODEL_REQUIRED,
+  ENV_SUBAGENT_MODELS,
   ENV_SUBAGENTS,
   ENV_TERMINAL_REPLAY,
   ENV_TERMINAL_REPLAY_BYTES,
@@ -67,12 +68,14 @@ import {
   META_KEY_FORK_TRIM,
   META_KEY_LAUNCH_ENV,
   META_KEY_PROMPT_CURSOR_ID,
+  NO_SUBAGENT_MODELS,
   parseDeclaresProviders,
   parseManualSessionTitles,
   parsePlanTool,
   parseProviderModels,
   parseSubagentLimit,
   parseSubagentModelRequired,
+  parseSubagentModels,
   parseSubagents,
   parseTerminalReplayBytes,
   parseTerminalReplayLines,
@@ -83,6 +86,7 @@ import {
   SESSION_LIST_CURSOR_PATTERN,
   SESSION_LIST_PAGE_SIZE,
   subagentLogLine,
+  type SubagentModels,
   type TerminalReplay,
 } from '../constants.js'
 import type { PiLaunch } from '../pi/errors.js'
@@ -187,6 +191,8 @@ export interface PiAcpServerOptions {
   readonly subagentLimit?: number | undefined
   /** The start-time `PI_ACP_SUBAGENT_MODEL_REQUIRED`, kept likewise; absent leaves it off. */
   readonly subagentModelRequired?: boolean | undefined
+  /** The start-time `PI_ACP_SUBAGENT_MODELS`, kept likewise; absent sets neither model. */
+  readonly subagentModels?: SubagentModels | undefined
   /** Absolute path to the plan extension (`-e`); absent leaves the plan tool off. */
   readonly planExtensionPath?: string | undefined
   /** The start-time `PI_ACP_PLAN_TOOL`, kept likewise; absent leaves it off. */
@@ -253,6 +259,7 @@ export class PiAcpServer {
       subagents: options.subagents !== false,
       subagentLimit: options.subagentLimit ?? DEFAULT_SUBAGENT_LIMIT,
       subagentModelRequired: options.subagentModelRequired === true,
+      subagentModels: options.subagentModels ?? NO_SUBAGENT_MODELS,
       planTool: options.planTool === true,
       declaresProviders: options.declaresProviders === true,
       terminalReplay: options.terminalReplay ?? DEFAULT_TERMINAL_REPLAY,
@@ -853,13 +860,21 @@ export class PiAcpServer {
  * The params carry key material, so a refusal names the key and never a value.
  * A setting the adapter reads (`PI_ACP_PROVIDER_MODELS`, `PI_ACP_MANUAL_SESSION_TITLES`,
  * `PI_ACP_SUBAGENTS`, `PI_ACP_SUBAGENT_LIMIT`, `PI_ACP_SUBAGENT_MODEL_REQUIRED`,
- * `PI_ACP_PLAN_TOOL`, `PI_ACP_PROVIDERS`, `PI_ACP_TERMINAL_REPLAY` and its caps) in neither `env` nor
+ * `PI_ACP_SUBAGENT_MODELS`, `PI_ACP_PLAN_TOOL`, `PI_ACP_PROVIDERS`, `PI_ACP_TERMINAL_REPLAY` and its caps) in neither `env` nor
  * `unset` keeps its start-time value; one in `unset` takes its default. */
 function parseLaunchEnvRequest(
   params: unknown,
   inherited: Pick<
     PiAcpServerOptions,
-    'providerModels' | 'manualSessionTitles' | 'subagents' | 'subagentLimit' | 'subagentModelRequired' | 'planTool' | 'declaresProviders' | 'terminalReplay'
+    | 'providerModels'
+    | 'manualSessionTitles'
+    | 'subagents'
+    | 'subagentLimit'
+    | 'subagentModelRequired'
+    | 'subagentModels'
+    | 'planTool'
+    | 'declaresProviders'
+    | 'terminalReplay'
   >,
 ): LaunchEnvironment {
   const record: Record<string, unknown> = isRecord(params) ? params : {}
@@ -885,6 +900,7 @@ function parseLaunchEnvRequest(
     subagents: setting(ENV_SUBAGENTS, parseSubagents, inherited.subagents !== false),
     subagentLimit: setting(ENV_SUBAGENT_LIMIT, parseSubagentLimit, inherited.subagentLimit ?? DEFAULT_SUBAGENT_LIMIT),
     subagentModelRequired: setting(ENV_SUBAGENT_MODEL_REQUIRED, parseSubagentModelRequired, inherited.subagentModelRequired === true),
+    subagentModels: setting(ENV_SUBAGENT_MODELS, parseSubagentModels, inherited.subagentModels ?? NO_SUBAGENT_MODELS),
     planTool: setting(ENV_PLAN_TOOL, parsePlanTool, inherited.planTool === true),
     declaresProviders: setting(ENV_PROVIDERS, parseDeclaresProviders, inherited.declaresProviders === true),
     terminalReplay: {
