@@ -1,12 +1,13 @@
 import * as acp from '@agentclientprotocol/sdk/unstable'
 import type { SessionUpdate, StopReason } from '@agentclientprotocol/sdk/unstable'
 
-import { AGENT_NAME, AGENT_START_GRACE_MS, JSONRPC_INTERNAL_ERROR, PLAN_TOOL } from '../constants.js'
+import { AGENT_NAME, AGENT_START_GRACE_MS, JSONRPC_INTERNAL_ERROR, MODEL_VALUE_SEPARATOR, PLAN_TOOL, ROAM_PROVIDER_ID } from '../constants.js'
 import type { JsonAgentSessionEvent, PromptDisposition } from '../pi/types.js'
 import type { ClientSink } from '../server/clientSink.js'
 import { asMessage, PiTurnError, toRequestError } from '../server/errors.js'
 import { ChunkMessageIds } from './cursors.js'
 import {
+  answeredByUpdate,
   isShellTool,
   planOfToolResult,
   readableThinking,
@@ -114,6 +115,7 @@ export class TurnHandler implements TurnEventSink {
   private cancelled = false
   private lastStopReason: string | null = null
   private lastErrorMessage: string | undefined
+  private answeredBy: string | undefined
   /** Content indices already streamed via deltas, so `*_end` doesn't re-emit;
    * cleared on each `message_start` because `contentIndex` restarts at 0 per
    * message (a tool loop emits several assistant messages in one turn). */
@@ -301,6 +303,7 @@ export class TurnHandler implements TurnEventSink {
         if ('role' in event.message && event.message.role === 'custom') this.customMessageSeen = true
         if ('role' in event.message && event.message.role === 'assistant') {
           this.captureStop(event.message.stopReason, event.message.errorMessage)
+          if (event.message.provider === ROAM_PROVIDER_ID) this.reportAnsweredBy(event.message.responseModel)
         }
         return
       case 'auto_retry_end':
@@ -315,6 +318,12 @@ export class TurnHandler implements TurnEventSink {
       default:
         return
     }
+  }
+
+  private reportAnsweredBy(responseModel: string | undefined): void {
+    if (responseModel === undefined || responseModel === this.answeredBy) return
+    this.answeredBy = responseModel
+    this.emitUpdate(answeredByUpdate(`${ROAM_PROVIDER_ID}${MODEL_VALUE_SEPARATOR}${responseModel}`))
   }
 
   fail(error: Error): void {

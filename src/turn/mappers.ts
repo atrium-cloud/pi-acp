@@ -9,6 +9,7 @@ import {
   FILE_URL_PATTERN,
   META_KEY_ACP_STACK_NAMESPACE,
   META_KEY_AGENT_TURN,
+  META_KEY_ANSWERED_BY,
   META_KEY_BACKGROUNDED,
   META_KEY_TURN_COST,
   PI_PATH_MENTION_PREFIX,
@@ -270,6 +271,11 @@ export function planOfToolResult(result: unknown, isError: boolean): SessionUpda
 /** No title or timestamp: in v1 a null one clears it. */
 export function agentTurnUpdate(state: AgentTurnState): SessionUpdate {
   return { sessionUpdate: 'session_info_update', _meta: { [META_KEY_ACP_STACK_NAMESPACE]: { [META_KEY_AGENT_TURN]: { state } } } }
+}
+
+/** No title or timestamp, as in `agentTurnUpdate`. */
+export function answeredByUpdate(modelValue: string): SessionUpdate {
+  return { sessionUpdate: 'session_info_update', _meta: { [META_KEY_ACP_STACK_NAMESPACE]: { [META_KEY_ANSWERED_BY]: modelValue } } }
 }
 
 export function configOptionUpdate(configOptions: SessionConfigOption[]): SessionUpdate {

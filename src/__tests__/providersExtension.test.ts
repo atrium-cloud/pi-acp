@@ -7,10 +7,20 @@ import { materializeProvidersExtension } from '../session/providersExtension.js'
 
 type Headers = Record<string, string | null>
 type Context = { sessionManager: { getSessionId: () => string } }
-type Handler = (event: { reason?: string; headers?: Headers }, ctx?: Context) => void
+type Handler = (event: Record<string, unknown>, ctx?: Context) => unknown
 
 const OTHER_PROVIDER_ID = 'gateway'
-const PROVIDER_CONFIG = { baseUrl: 'https://models.example.com/v1', headers: { 'X-Client': 'test' } }
+const VIRTUAL_MODEL = 'flash'
+const PICKED_MODEL = 'glm-5.3-flash'
+const PROVIDER_CONFIG = {
+  baseUrl: 'https://models.example.com/v1',
+  headers: { 'X-Client': 'test' },
+  models: [
+    { id: VIRTUAL_MODEL, cost: { input: 1, output: 2, cacheRead: 0.5, cacheWrite: 0 } },
+    { id: PICKED_MODEL, cost: { input: 2, output: 8, cacheRead: 1, cacheWrite: 0 } },
+  ],
+}
+const USAGE = { input: 1_000_000, output: 500_000, cacheRead: 2_000_000, cacheWrite: 0, cost: { input: 1, output: 1, cacheRead: 1, cacheWrite: 0, total: 3 } }
 const TURN_START = 1_766_700_000_000
 const MAIN_TURN_START = TURN_START - 60_000
 const SESSION_ID = 'sess-1'
@@ -38,6 +48,15 @@ async function load() {
   })
   return {
     fire: (event: string, reason?: string) => handlers.get(event)?.({ ...(reason === undefined ? {} : { reason }) }),
+    /** A response that names a model and never becomes a message, as one that warms the cache. */
+    answered: (named: string) =>
+      handlers.get('provider_stream_event')?.({ provider: ROAM_PROVIDER_ID, model: VIRTUAL_MODEL, data: { type: 'response.created', response: { model: named } } }),
+    /** What becomes of a message whose response named `named`, or nothing, undefined when it stays as it was. */
+    ended: (provider: string, named: string | null, model = VIRTUAL_MODEL) => {
+      if (named !== null) handlers.get('provider_stream_event')?.({ provider, model, data: { type: 'response.created', response: { model: named } } })
+      handlers.get('provider_stream_event')?.({ provider, model, data: { type: 'response.output_text.delta', delta: 'hi' } })
+      return handlers.get('message_end')?.({ message: { role: 'assistant', provider, model, usage: USAGE } })
+    },
     inherit: (startedAt: number) => commands.get(TURN_START_COMMAND)?.(String(startedAt)),
     /** The headers a request to the provider goes out with. */
     sent: (id: string, sessionId = SESSION_ID): Headers => {
@@ -72,6 +91,31 @@ describe('the providers extension source', () => {
     const pi = await load()
     expect(pi.sent(ROAM_PROVIDER_ID)[ROAM_SESSION_HEADER]).toBe(SESSION_ID)
     expect(pi.sent(ROAM_PROVIDER_ID, FORK_ID)[ROAM_SESSION_HEADER]).toBe(FORK_ID)
+  })
+
+  it('gives a message the Roam model that answered and its prices, and leaves every other message alone', async () => {
+    const pi = await load()
+    expect(pi.ended(ROAM_PROVIDER_ID, PICKED_MODEL)).toEqual({
+      message: {
+        role: 'assistant',
+        provider: ROAM_PROVIDER_ID,
+        model: VIRTUAL_MODEL,
+        responseModel: PICKED_MODEL,
+        usage: { ...USAGE, cost: { input: 2, output: 4, cacheRead: 2, cacheWrite: 0, total: 8 } },
+      },
+    })
+    expect(pi.ended(ROAM_PROVIDER_ID, 'vendor/unlisted-name')).toBeUndefined()
+    expect(pi.ended(ROAM_PROVIDER_ID, PICKED_MODEL, PICKED_MODEL)).toBeUndefined()
+    expect(pi.ended(OTHER_PROVIDER_ID, PICKED_MODEL)).toBeUndefined()
+  })
+
+  it('leaves the name of a response without a message out of the next message', async () => {
+    const pi = await load()
+    for (const [named, model] of [['vendor/unlisted-name', PICKED_MODEL], [null, VIRTUAL_MODEL]] as const) {
+      pi.answered(PICKED_MODEL)
+      pi.sent(ROAM_PROVIDER_ID)
+      expect(pi.ended(ROAM_PROVIDER_ID, named, model)).toBeUndefined()
+    }
   })
 
   it('dates a subagent by the start it was given, a run its own background process starts included', async () => {

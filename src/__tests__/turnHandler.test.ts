@@ -37,6 +37,18 @@ describe('TurnHandler', () => {
     expect(notify).toHaveBeenCalledWith(...chunkCall('agent_message_chunk', 'Hello'))
   })
 
+  it('names the Roam model that answers once a turn, and none for another provider', () => {
+    const { turn, notify } = makeTurn()
+    turn.handleEvent(evt({ type: 'agent_start' }))
+    for (const provider of ['openrouter', 'roam', 'roam']) {
+      turn.handleEvent(evt({ type: 'message_end', message: { role: 'assistant', provider, model: 'flash', responseModel: 'glm-5.3-flash', stopReason: 'toolUse' } }))
+    }
+    turn.handleEvent(evt({ type: 'message_end', message: { role: 'assistant', provider: 'roam', model: 'glm-5.4', stopReason: 'stop' } }))
+
+    const update = { sessionUpdate: 'session_info_update', _meta: { acpStack: { answeredBy: 'roam/glm-5.3-flash' } } }
+    expect(notify.mock.calls).toEqual([[acp.methods.client.session.update, { sessionId: SESSION_ID, update }]])
+  })
+
   it('routes thinking deltas to thought chunks and text deltas to message chunks', async () => {
     const { turn, notify } = makeTurn()
     turn.handleEvent(evt({ type: 'agent_start' }))

@@ -329,6 +329,9 @@ export const USAGE_COST_CURRENCY = 'USD'
 /** The cost spent since the previous `usage_update`, sent as
  * `_meta.acpStack.turnCost` when the session total rose. */
 export const META_KEY_TURN_COST = 'turnCost'
+/** The model value of the Roam model that answers for the session's own, sent in a
+ * `session_info_update` as `_meta.acpStack.answeredBy` once a turn. */
+export const META_KEY_ANSWERED_BY = 'answeredBy'
 
 // ── Permissions (pi-acp-owned Pi extension loaded with `-e`) ───────────────────
 //
