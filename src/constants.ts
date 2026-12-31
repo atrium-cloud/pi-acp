@@ -509,6 +509,24 @@ export const PLAN_ENTRY_PRIORITY = 'medium'
 /** v2 names each plan; a session keeps one. */
 export const V2_PLAN_ID = 'plan'
 
+// ── Decide tool (pi-acp-owned Pi extension loaded with `-e`) ──────────────────
+//
+// Every session loads it, and it registers its tool while Pi has a decision model
+// with working credentials. Bundled like background bash, with the same limit on
+// what this file may import for it.
+
+export const DECIDE_TOOL = 'decide'
+export const DECIDE_EXTENSION_FILENAME = 'decide.js'
+/** The `kind` of the usage record a decision adds to its session, which names the model that answered. */
+export const DECIDE_USAGE_KIND = 'decide'
+export const DECIDE_DEFAULT_MODEL = `${ROAM_PROVIDER_ID}${MODEL_VALUE_SEPARATOR}decide`
+/** Decision models give a bool as the probability of true. */
+export const DECIDE_TRUE_PROBABILITY = 0.5
+/** What every decision model takes; an image in another format is sent as PNG. */
+export const DECIDE_IMAGE_TYPES: readonly string[] = ['image/png', 'image/jpeg']
+/** Roam's limit on one image, in the base64 it is sent as. */
+export const DECIDE_IMAGE_MAX_BASE64_BYTES = Math.floor(1_048_576 / 3) * 4
+
 // ── Background bash (pi-acp-owned Pi extension loaded with `-e`) ──────────────
 //
 // The extension replaces Pi's `bash`, logs every process's raw output to a file

@@ -27,7 +27,7 @@ import {
   resolveTerminalReplay,
   resolveWarmSpareMaxAgeMs,
 } from './constants.js'
-import { materializeBackgroundBashExtension } from './extensions/backgroundBashFile.js'
+import { materializeBackgroundBashExtension, materializeDecideExtension } from './extensions/bundledExtensions.js'
 import { materializeMcpExtension } from './mcp/extension.js'
 import { materializeGate } from './permissions/gate.js'
 import { materializePlanExtension } from './plan/extension.js'
@@ -119,6 +119,7 @@ async function main(): Promise<void> {
     promptKeyExtensionPath: protocol === 'v1' ? undefined : materializePromptKeyExtension(),
     // Loaded by every session, subagents included.
     backgroundBashExtensionPath: materializeBackgroundBashExtension(),
+    decideExtensionPath: materializeDecideExtension(),
     // Written alongside the gate; loaded only by a session that asked for MCP.
     mcpExtensionPath: materializeMcpExtension(),
     // Loaded only by the catalog refresher's own Pi, never by a session.

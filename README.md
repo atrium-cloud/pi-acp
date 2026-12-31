@@ -44,6 +44,8 @@ A turn Pi starts with no prompt, such as the one a subagent's result or a backgr
 
 With `PI_ACP_PLAN_TOOL` on, the agent keeps a plan of multi-step work with `update_plan`, sending every step with its status (`pending`, `in_progress` or `completed`) on each call. The client sees each plan as a `plan` update in place of the tool call, live and on `session/load`, and a call Pi refuses as a failed tool call; a v2 client sees a `plan_update` with plan id `plan`. A subagent started with `steps` opens on them as a pending plan, and its task lists them.
 
+While Pi has a decision model with working credentials, such as `roam/decide` or TypeSafe's Jev, every session's agent, subagents included, gets the `decide` tool. It answers `bool` and `choice` questions about a JSON state and image files on `roam/decide`, else on Pi's first decision model, unless the agent names another, and its cost counts in the session's total. The decision models of a hidden provider are left out.
+
 A parent process can change provider credentials without restarting the adapter: the `_acpStack/launch_env` request, advertised as `agentCapabilities._meta.acpStack.launchEnv`, sets the env and hidden providers of every later Pi launch. Each session's Pi is stopped once no request is in flight and no background shell process runs, and the session's next prompt, config change or load relaunches it on the new env.
 
 Audio prompts, session modes, and Pi interactions that need its own terminal UI are not exposed. See [docs/caveats.md](docs/caveats.md) for the gaps that stay open by design and [docs/todos.md](docs/todos.md) for the roadmap.

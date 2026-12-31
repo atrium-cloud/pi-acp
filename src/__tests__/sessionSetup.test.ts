@@ -13,6 +13,7 @@ import {
   CONFIG_ID_THOUGHT_LEVEL,
   DEFAULT_SUBAGENT_LIMIT,
   DEFAULT_TERMINAL_REPLAY,
+  ENV_HIDE_PROVIDERS,
   ENV_MCP_SERVERS,
   extensionNotifyLogLine,
   JSONRPC_INVALID_PARAMS,
@@ -142,6 +143,7 @@ const GATE_PATH = '/tmp/gate.ts'
 const MCP_EXTENSION_PATH = '/tmp/mcp-extension.mjs'
 const PROMPT_KEY_EXTENSION_PATH = '/tmp/prompt-key.mjs'
 const BACKGROUND_BASH_EXTENSION_PATH = '/tmp/background-bash.js'
+const DECIDE_EXTENSION_PATH = '/tmp/decide.js'
 const STDIO_SERVER: McpServer = {
   name: 'probe',
   command: '/usr/bin/probe',
@@ -272,6 +274,18 @@ describe('establishSession', () => {
       { ...makeDeps(fake), gateExtensionPath: GATE_PATH, backgroundBashExtensionPath: BACKGROUND_BASH_EXTENSION_PATH },
     )
     expect(fake.spawns).toEqual([{ cwd: ABS_CWD, args: ['-e', GATE_PATH, '-e', BACKGROUND_BASH_EXTENSION_PATH] }])
+  })
+
+  it('loads the decide extension in every session, telling Pi which providers are hidden', async () => {
+    const fake = makeFakePiClient(makeSpec())
+    const environment = { ...LAUNCH_ENVIRONMENT, hiddenProviders: new Set(['opencode', 'typesafe']) }
+    await establishSession(
+      { cwd: ABS_CWD, mcpServers: [] },
+      { ...makeDeps(fake), decideExtensionPath: DECIDE_EXTENSION_PATH, launchEnvironment: () => environment },
+    )
+    expect(fake.spawns).toEqual([
+      expect.objectContaining({ args: ['-e', DECIDE_EXTENSION_PATH], env: expect.objectContaining({ [ENV_HIDE_PROVIDERS]: 'opencode,typesafe' }) }),
+    ])
   })
 
   it('loads the plan extension only while the launch env turns the plan tool on', async () => {

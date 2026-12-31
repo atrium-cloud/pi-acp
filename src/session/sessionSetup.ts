@@ -15,6 +15,7 @@ import {
   COMMAND_SOURCE_PROMPT,
   DEFAULT_SUBAGENT_LIMIT,
   DEFAULT_TERMINAL_REPLAY,
+  ENV_HIDE_PROVIDERS,
   ENV_MCP_SERVERS,
   FRONTMATTER_DELIMITER,
   FRONTMATTER_KEY_ARGUMENT_HINT,
@@ -66,23 +67,26 @@ const INHERITED_LAUNCH_ENVIRONMENT: LaunchEnvironment = {
 
 export const defaultCreatePiClient: CreatePiClient = (options) => new PiRpcClient(options)
 
-/** `options` with the launch env laid under the spawn's own env. An undefined
- * value removes the inherited variable, since Node's spawn leaves it out. */
+/** `options` with the launch env laid under the spawn's own env, the hidden
+ * providers included for the decide tool. An undefined value removes the inherited
+ * variable, since Node's spawn leaves it out. */
 export function withLaunchEnv(options: PiRpcClientOptions, environment: LaunchEnvironment): PiRpcClientOptions {
   const unset = Object.fromEntries(environment.unset.map((name) => [name, undefined]))
-  const env = { ...unset, ...environment.env, ...options.env }
+  const hidden = environment.hiddenProviders === undefined ? {} : { [ENV_HIDE_PROVIDERS]: [...environment.hiddenProviders].join() }
+  const env = { ...unset, ...environment.env, ...hidden, ...options.env }
   return Object.keys(env).length > 0 ? { ...options, env } : options
 }
 
 /** The `-e` args every session's Pi loads: the gate, the prompt key extension
- * when the adapter serves v2, and background bash. The user's own extensions
- * load alongside them (no --no-extensions). */
+ * when the adapter serves v2, background bash and the decide tool. The user's own
+ * extensions load alongside them (no --no-extensions). */
 export function piExtensionArgs(paths: {
   readonly gateExtensionPath?: string | undefined
   readonly promptKeyExtensionPath?: string | undefined
   readonly backgroundBashExtensionPath?: string | undefined
+  readonly decideExtensionPath?: string | undefined
 }): string[] {
-  return [paths.gateExtensionPath, paths.promptKeyExtensionPath, paths.backgroundBashExtensionPath].flatMap((path) =>
+  return [paths.gateExtensionPath, paths.promptKeyExtensionPath, paths.backgroundBashExtensionPath, paths.decideExtensionPath].flatMap((path) =>
     path === undefined ? [] : ['-e', path],
   )
 }
@@ -109,6 +113,7 @@ export interface SessionSetupDeps {
   readonly promptKeyExtensionPath?: string | undefined
   /** Absolute path to the materialized background bash extension; absent in tests. */
   readonly backgroundBashExtensionPath?: string | undefined
+  readonly decideExtensionPath?: string | undefined
   /** Absolute path to the materialized MCP extension, loaded with a second `-e`
    * only by a session whose request carries servers. */
   readonly mcpExtensionPath: string

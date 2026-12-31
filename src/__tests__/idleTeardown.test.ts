@@ -63,7 +63,7 @@ const FAKE_KEY = 'sk-example-not-a-real-key'
 const DEEPSEEK = { provider: 'deepseek', id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' }
 /** The parent removed the deepseek credential and added an openrouter one. */
 const LAUNCH_ENV = { env: { OPENROUTER_API_KEY: FAKE_KEY }, unset: ['DEEPSEEK_API_KEY'], hideProviders: ['deepseek'] }
-const LAUNCH_ENV_SPAWN = { DEEPSEEK_API_KEY: undefined, OPENROUTER_API_KEY: FAKE_KEY }
+const LAUNCH_ENV_SPAWN = { DEEPSEEK_API_KEY: undefined, OPENROUTER_API_KEY: FAKE_KEY, PI_ACP_HIDE_PROVIDERS: 'deepseek' }
 /** The parent's probe of the anthropic endpoint listed one model. */
 const PROBED_LAUNCH_ENV = { env: { PI_ACP_PROVIDER_MODELS: JSON.stringify({ anthropic: [OPUS.id] }) }, unset: [], hideProviders: [] }
 
