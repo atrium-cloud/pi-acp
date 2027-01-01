@@ -19,6 +19,7 @@ import type { RpcExtensionUIRequest } from '../pi/types.js'
 import { v1ClientSink } from '../server/clientSink.js'
 import type { CreatePiClient, PiClientLike, SelfStartedTurn } from '../session/SessionConnection.js'
 import { establishSession } from '../session/sessionSetup.js'
+import { extensionMeta } from '../turn/mappers.js'
 import { type AcpTestFixture, createAcpTestFixture, defaultFakePiSpec, TEST_SESSION_ID } from './acpTestFixture.js'
 import { type FakePiClient, type FakePiSpec, makeFakePiClient } from './fixtures/fakePiClient.js'
 
@@ -44,12 +45,12 @@ const PI_EXIT_ERROR = 'Pi exited with code 1'
 const PI_BUSY_REFUSAL = "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."
 const EDIT_CALL = { toolCallId: 'tc-edit', toolName: 'edit', args: { path: '/workspace/project/app.ts', edits: [] } }
 /** The literal a parent process sends; unsetting a credential makes the running Pi stale. */
-const LAUNCH_ENV_METHOD = '_acpStack/launch_env'
+const LAUNCH_ENV_METHOD = '_runtime/launch_env'
 const STALE_LAUNCH_ENV = { env: {}, unset: ['DEEPSEEK_API_KEY'], hideProviders: [] }
 
 const USAGE_UPDATE = { sessionUpdate: 'usage_update', used: 1234, size: 200_000, cost: { amount: 0.05, currency: USAGE_COST_CURRENCY } }
-const TURN_RUNNING = { sessionUpdate: 'session_info_update', _meta: { acpStack: { agentTurn: { state: 'running' } } } }
-const TURN_ENDED = { sessionUpdate: 'session_info_update', _meta: { acpStack: { agentTurn: { state: 'ended' } } } }
+const TURN_RUNNING = { sessionUpdate: 'session_info_update', _meta: extensionMeta({ agentTurn: { state: 'running' } }) }
+const TURN_ENDED = { sessionUpdate: 'session_info_update', _meta: extensionMeta({ agentTurn: { state: 'ended' } }) }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 

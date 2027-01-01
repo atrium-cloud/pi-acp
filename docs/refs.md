@@ -8,20 +8,21 @@
 - TypeScript SDK: `@agentclientprotocol/sdk` 2.15.0 (schema v1.38.0, v2 draft 2.0.0-beta.7), imported from `@agentclientprotocol/sdk/unstable` everywhere
     - The default entrypoint carries stable v1 only (since 2.0.0); `/unstable` is the full v1 surface and still speaks protocol version 1
     - Unstable v1 surface the adapter uses: `session/fork`, `cursor_update`, `PromptResponse.usage`, `configOptions` on the `session/new`, `session/load` and `session/resume` responses
-    - The SDK refuses every request that precedes a successful `initialize` with `invalid_request`, `_acpStack/launch_env` included (`dist/v1/bindings.js` `agentInitializationGate`)
+    - The SDK refuses every request that precedes a successful `initialize` with `invalid_request`, `_runtime/launch_env` included (`dist/v1/bindings.js` `agentInitializationGate`)
     - The SDK client reports a `resource_not_found` answer to `session/close` and `session/delete` as success (`dist/core/jsonrpc.js` `treatSessionNotFoundAsSuccess`, applied to the outgoing request); the adapter answers `{}` to `session/delete` on an unknown session itself
     - Migration guide: `node_modules/@agentclientprotocol/sdk/MIGRATION_STABLE_UNSTABLE.md`
     - Generated types: `node_modules/@agentclientprotocol/sdk/dist/v1/unstable/schema/types.gen.d.ts`
     - Authoritative method list: `dist/v1/methods.d.ts` `methods`, which `dist/v1/acp.d.ts` and `dist/v1/unstable/acp.d.ts` re-export
     - The connection reads one incoming message per event-loop task, so a message takes effect before the next is dispatched (`dist/core/jsonrpc.js` `nextTask`)
-    - `session/fork` (unstable): the whole session by default, or cut at a `cursorId` from a `cursor_update` (unstable, `clientCapabilities.session.cursors`) or from the `_meta.acpStack.promptCursorId` extension field of a `session/prompt` response (docs/todos.md, the Fork entry under Delivered)
-        - `_meta.acpStack.forkInstructions` on the request, advertised as `agentCapabilities._meta.acpStack.forkInstructions`, is stored as a hidden Pi `custom_message` entry ending the fork (same entry)
-        - `_meta.acpStack.forkTrim` on the request, advertised as `agentCapabilities._meta.acpStack.forkTrim`, writes the fork with tool output, reasoning and images removed (same entry)
-        - `_meta.acpStack.forkThroughCursorId` on the request, advertised as `agentCapabilities._meta.acpStack.forkThroughCursor`, keeps a head fork through the turn of the prompt that cursor lies before (same entry)
-    - `_acpStack/launch_env`: an extension request, registered with the SDK's custom-method `onRequest` and advertised as `agentCapabilities._meta.acpStack.launchEnv` (docs/todos.md, the Launch env entry under Delivered)
-    - `session_info_update` with only `_meta.acpStack.agentTurn: { state }` (`running`, then `ended`) brackets each turn Pi starts with no prompt, advertised as `agentCapabilities._meta.acpStack.agentTurns`; it carries no `title` or `updatedAt`, since a null one clears it (docs/todos.md, the Subagents entry under Planned)
-    - `session_info_update` with only `_meta.acpStack.answeredBy`, a `roam/<id>` model value, names the Roam model that answers for the session's own, once a turn after its first answer
-    - `usage_update`: the cost spent since the previous update rides the `_meta.acpStack.turnCost` extension field as an amount and currency (docs/todos.md, the Usage entry under Delivered)
+    - `session/fork` (unstable): the whole session by default, or cut at a `cursorId` from a `cursor_update` (unstable, `clientCapabilities.session.cursors`) or from the `_meta.runtime.promptCursorId` extension field of a `session/prompt` response (docs/todos.md, the Fork entry under Delivered)
+        - `_meta.runtime.forkInstructions` on the request, advertised as `agentCapabilities._meta.runtime.forkInstructions`, is stored as a hidden Pi `custom_message` entry ending the fork (same entry)
+        - `_meta.runtime.forkTrim` on the request, advertised as `agentCapabilities._meta.runtime.forkTrim`, writes the fork with tool output, reasoning and images removed (same entry)
+        - `_meta.runtime.forkThroughCursorId` on the request, advertised as `agentCapabilities._meta.runtime.forkThroughCursor`, keeps a head fork through the turn of the prompt that cursor lies before (same entry)
+    - Every `_meta.runtime` extension field is also sent, advertised and read under `_meta.acpStack`, `runtime` first
+    - `_runtime/launch_env` (also `_acpStack/launch_env`): an extension request, registered with the SDK's custom-method `onRequest` and advertised as `agentCapabilities._meta.runtime.launchEnv` (docs/todos.md, the Launch env entry under Delivered)
+    - `session_info_update` with only `_meta.runtime.agentTurn: { state }` (`running`, then `ended`) brackets each turn Pi starts with no prompt, advertised as `agentCapabilities._meta.runtime.agentTurns`; it carries no `title` or `updatedAt`, since a null one clears it (docs/todos.md, the Subagents entry under Planned)
+    - `session_info_update` with only `_meta.runtime.answeredBy`, a `roam/<id>` model value, names the Roam model that answers for the session's own, once a turn after its first answer
+    - `usage_update`: the cost spent since the previous update rides the `_meta.runtime.turnCost` extension field as an amount and currency (docs/todos.md, the Usage entry under Delivered)
     - `SessionConfigOptionCategory` includes `thought_level` (docs/todos.md, the Config options entry under Delivered)
     - `notice` session update (stable since schema v1.25.0): sent only to a client that advertises `clientCapabilities.session.notices` (docs/todos.md, the Other extension UI requests entry)
     - Session notices RFD: https://agentclientprotocol.com/rfds/session-notices
@@ -46,7 +47,7 @@ Shell tools (`bash`, `powershell`) render as terminal entries via the Zed `_meta
     - While running: the adapter tails the file and sends its new bytes as `_meta.terminal_output_delta { terminal_id, data }` (append), ANSI intact, in UTF-8-safe chunks of at most 1 MiB. Pi's snapshots for the call are ignored.
     - At the end: the rest of the log as deltas, then `_meta.terminal_exit` with no `terminal_output`.
     - A log that cannot be read ends the call as a call without a log does.
-- A backgrounded call (the extension moved its process to the background) ends `completed` with `_meta.acpStack.backgrounded: true` and no `terminal_exit`.
+- A backgrounded call (the extension moved its process to the background) ends `completed` with `_meta.runtime.backgrounded: true` and no `terminal_exit`.
     - Its terminal stays open: deltas from the log keep arriving outside any turn.
     - The process's exit entry (a Pi `custom` entry, `customType` `pi-acp.bash-exit`) sends the rest of the log, then a `tool_call_update` carrying only `_meta.terminal_exit`.
     - A process that exits before its call's end update gets that `terminal_exit` right after the end update.

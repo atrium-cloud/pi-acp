@@ -18,6 +18,7 @@ import {
 } from '../constants.js'
 import { encodeSentinelTitle } from '../permissions/gate.js'
 import type { RpcExtensionUIRequest } from '../pi/types.js'
+import { extensionMeta } from '../turn/mappers.js'
 import { type AcpTestFixture, createAcpTestFixture, TEST_SESSION_ID } from './acpTestFixture.js'
 import { DEFAULT_TURN_USAGE, type FakePiSpec } from './fixtures/fakePiClient.js'
 
@@ -343,7 +344,7 @@ describe('a shell call that names its output log', () => {
   const exited = (exitCode: number | null) =>
     notification({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-bash', _meta: { terminal_exit: { terminal_id: 'tc-bash', exit_code: exitCode, signal: null } } })
   const backgroundedEnd = (result: unknown, meta: Record<string, unknown> = {}) =>
-    notification({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-bash', status: 'completed', rawOutput: result, _meta: { ...meta, acpStack: { backgrounded: true } } })
+    notification({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-bash', status: 'completed', rawOutput: result, _meta: { ...meta, ...extensionMeta({ backgrounded: true }) } })
 
   it('keeps streaming a backgrounded call after it completes, until its exit entry ends the terminal', async () => {
     const logPath = join(logDir, 'sh-1.log')

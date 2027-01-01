@@ -7,6 +7,7 @@ import { v1ClientSink } from '../server/clientSink.js'
 import { PiAcpServer } from '../server/PiAcpServer.js'
 import { establishSession } from '../session/sessionSetup.js'
 import type { SessionConnection, UserMessageHook } from '../session/SessionConnection.js'
+import { extensionMeta } from '../turn/mappers.js'
 import type { FlattenedPrompt } from '../turn/promptContent.js'
 import { DEFAULT_TURN_USAGE, type FakePiSpec, makeFakePiClient, UNREAD_SOURCE_INFO } from './fixtures/fakePiClient.js'
 
@@ -94,7 +95,7 @@ describe('SessionConnection.runPrompt', () => {
       update: {
         ...USAGE_UPDATE,
         cost: { amount: 0.75, currency: 'USD' },
-        _meta: { acpStack: { turnCost: { amount: 0.25, currency: 'USD' } } },
+        _meta: extensionMeta({ turnCost: { amount: 0.25, currency: 'USD' } }),
       },
     })
   })
@@ -171,7 +172,7 @@ describe('SessionConnection.runPrompt', () => {
       update: {
         ...USAGE_UPDATE,
         cost: { amount: 1, currency: 'USD' },
-        _meta: { acpStack: { turnCost: { amount: 0.5, currency: 'USD' } } },
+        _meta: extensionMeta({ turnCost: { amount: 0.5, currency: 'USD' } }),
       },
     })
   })
@@ -193,7 +194,7 @@ describe('SessionConnection.runPrompt', () => {
       update: {
         ...USAGE_UPDATE,
         cost: { amount: 1, currency: 'USD' },
-        _meta: { acpStack: { turnCost: { amount: 0.5, currency: 'USD' } } },
+        _meta: extensionMeta({ turnCost: { amount: 0.5, currency: 'USD' } }),
       },
     })
   })

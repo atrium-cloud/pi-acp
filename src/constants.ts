@@ -279,7 +279,7 @@ export const DEFAULT_TERMINAL_REPLAY: TerminalReplay = {
   lines: TERMINAL_REPLAY_LINES_DEFAULT,
   bytes: TERMINAL_REPLAY_BYTES_DEFAULT,
 }
-/** `_meta.acpStack.backgrounded` on the end of a call whose process moved to the background. */
+/** `_meta.runtime.backgrounded` on the end of a call whose process moved to the background. */
 export const META_KEY_BACKGROUNDED = 'backgrounded'
 export const terminalLogLine = (sessionId: string, message: string): string =>
   `[${AGENT_NAME}] [${sessionId}] terminal log: ${message}`
@@ -330,10 +330,10 @@ export const DEFAULT_PROTOCOL_SETTING: ProtocolSetting = 'v1'
 // an amount + ISO-4217 currency; Pi reports a bare number, taken as USD.
 export const USAGE_COST_CURRENCY = 'USD'
 /** The cost spent since the previous `usage_update`, sent as
- * `_meta.acpStack.turnCost` when the session total rose. */
+ * `_meta.runtime.turnCost` when the session total rose. */
 export const META_KEY_TURN_COST = 'turnCost'
 /** The model value of the Roam model that answers for the session's own, sent in a
- * `session_info_update` as `_meta.acpStack.answeredBy` once a turn. */
+ * `session_info_update` as `_meta.runtime.answeredBy` once a turn. */
 export const META_KEY_ANSWERED_BY = 'answeredBy'
 
 // ── Permissions (pi-acp-owned Pi extension loaded with `-e`) ───────────────────
@@ -408,8 +408,8 @@ export const extensionNotifyLogLine = (message: string): string => `[${AGENT_NAM
 
 export const SELF_STARTED_TURN_NOTICE_SEVERITY: NoticeSeverity = 'error'
 /** A v1 client is told each one's span by `session_info_update`s carrying
- * `_meta.acpStack.agentTurn: { state }`, `running` at its start and `ended` once
- * it settles, fails or Pi exits. Advertised as `agentCapabilities._meta.acpStack.agentTurns`. */
+ * `_meta.runtime.agentTurn: { state }`, `running` at its start and `ended` once
+ * it settles, fails or Pi exits. Advertised as `agentCapabilities._meta.runtime.agentTurns`. */
 export const META_KEY_AGENT_TURN = 'agentTurn'
 export const META_KEY_AGENT_TURNS = 'agentTurns'
 export type AgentTurnState = 'running' | 'ended'
@@ -669,18 +669,23 @@ export const SESSION_INFO_LOAD_CONCURRENCY = 10
 /** A cursor id is this prefix plus the Pi entry id of the user message it lies before. */
 export const CURSOR_ID_PREFIX = 'before:'
 /** The cursor id before the prompt a `session/prompt` ran, returned as
- * `_meta.acpStack.promptCursorId` on its response. */
+ * `_meta.runtime.promptCursorId` on its response. */
 export const META_KEY_PROMPT_CURSOR_ID = 'promptCursorId'
 
 // ── Launch env (extension request) ────────────────────────────────────────────
 //
 // A parent process replaces the provider env every later Pi launch takes, without
-// restarting the adapter. Advertised as `agentCapabilities._meta.acpStack.launchEnv`.
+// restarting the adapter. Advertised as `agentCapabilities._meta.runtime.launchEnv`.
 
-/** The `_meta` namespace of every acp-stack extension field. */
+export const META_KEY_RUNTIME_NAMESPACE = 'runtime'
 export const META_KEY_ACP_STACK_NAMESPACE = 'acpStack'
+/** The `_meta` namespaces of every extension field, in the order they are read.
+ * Each outgoing field is sent under both. */
+export const EXTENSION_META_NAMESPACES = [META_KEY_RUNTIME_NAMESPACE, META_KEY_ACP_STACK_NAMESPACE] as const
 export const META_KEY_LAUNCH_ENV = 'launchEnv'
-export const LAUNCH_ENV_METHOD = '_acpStack/launch_env'
+export const LAUNCH_ENV_METHOD = '_runtime/launch_env'
+/** The same request under the `acpStack` namespace. */
+export const ACP_STACK_LAUNCH_ENV_METHOD = '_acpStack/launch_env'
 // Node's spawn refuses a NUL byte with an error that quotes the value, so a name
 // or value holding one is refused before it gets there.
 export const LAUNCH_ENV_NAME_PATTERN = /^[^=\0]+$/
@@ -688,9 +693,9 @@ export const LAUNCH_ENV_VALUE_PATTERN = /^[^\0]*$/
 
 // ── Fork instructions (`session/fork` extension field) ────────────────────────
 //
-// `_meta.acpStack.forkInstructions` on a `session/fork` request becomes a hidden
+// `_meta.runtime.forkInstructions` on a `session/fork` request becomes a hidden
 // Pi `custom_message` entry at the end of the fork's file, which the model reads
-// and no client sees. Advertised as `agentCapabilities._meta.acpStack.forkInstructions`.
+// and no client sees. Advertised as `agentCapabilities._meta.runtime.forkInstructions`.
 
 export const META_KEY_FORK_INSTRUCTIONS = 'forkInstructions'
 export const FORK_INSTRUCTIONS_ENTRY_TYPE = 'pi-acp-fork-instructions'
@@ -709,9 +714,9 @@ export const forkCwdNotice = (from: string, to: string): string =>
 
 // ── Fork trim (`session/fork` extension field) ────────────────────────────────
 //
-// `_meta.acpStack.forkTrim: true` writes the fork's copied entries with tool and
+// `_meta.runtime.forkTrim: true` writes the fork's copied entries with tool and
 // shell output, reasoning and images removed and long tool call arguments cut,
-// prompts and replies kept word for word. Advertised as `agentCapabilities._meta.acpStack.forkTrim`.
+// prompts and replies kept word for word. Advertised as `agentCapabilities._meta.runtime.forkTrim`.
 
 export const META_KEY_FORK_TRIM = 'forkTrim'
 /** A hidden `custom_message` ahead of the instructions, saying what was removed and where the full transcript is. */
@@ -730,10 +735,10 @@ export const FORK_TRIM_USAGE_KIND = 'pi-acp-fork-trim'
 
 // ── Fork through a cursor (`session/fork` extension field) ────────────────────
 //
-// `_meta.acpStack.forkThroughCursorId` names the cursor before the last prompt the
+// `_meta.runtime.forkThroughCursorId` names the cursor before the last prompt the
 // client holds, and a head fork keeps that prompt's whole turn and nothing after,
 // so the client and the adapter cut at the same turn. Advertised as
-// `agentCapabilities._meta.acpStack.forkThroughCursor`.
+// `agentCapabilities._meta.runtime.forkThroughCursor`.
 
 export const META_KEY_FORK_THROUGH_CURSOR_ID = 'forkThroughCursorId'
 export const META_KEY_FORK_THROUGH_CURSOR = 'forkThroughCursor'

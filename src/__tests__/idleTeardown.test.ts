@@ -25,6 +25,7 @@ import { v1ClientSink } from '../server/clientSink.js'
 import type { CreatePiClient, PiClientLike, SessionConnection } from '../session/SessionConnection.js'
 import { establishSession } from '../session/sessionSetup.js'
 import { buildConfigOptions, encodeModelValue } from '../turn/configOptions.js'
+import { extensionMeta } from '../turn/mappers.js'
 import type { FlattenedPrompt } from '../turn/promptContent.js'
 import { type AcpTestFixture, createAcpTestFixture } from './acpTestFixture.js'
 import { type FakePiClient, type FakePiSpec, type FakeState, makeFakePiClient, UNREAD_SOURCE_INFO } from './fixtures/fakePiClient.js'
@@ -58,7 +59,7 @@ const IDLE_LOG_PREFIX = idleTeardownLogLine(SESSION_ID, '')
 const WAKE_EXIT_MESSAGE = 'Pi exited during the wake'
 const START_FAILURE_MESSAGE = 'Pi failed to start'
 /** The literal a parent process sends, deliberately not the adapter's constant. */
-const LAUNCH_ENV_METHOD = '_acpStack/launch_env'
+const LAUNCH_ENV_METHOD = '_runtime/launch_env'
 const FAKE_KEY = 'sk-example-not-a-real-key'
 const DEEPSEEK = { provider: 'deepseek', id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' }
 /** The parent removed the deepseek credential and added an openrouter one. */
@@ -395,7 +396,7 @@ describe('idle teardown', () => {
     const terminalId = BASH_CALL.toolCallId
     expect(updates(notifier, 'tool_call_update')).toEqual([
       { sessionUpdate: 'tool_call_update', toolCallId: terminalId, _meta: { terminal_output_delta: { terminal_id: terminalId, data: 'done\n' } } },
-      { sessionUpdate: 'tool_call_update', toolCallId: terminalId, status: 'completed', rawOutput: result, _meta: { acpStack: { backgrounded: true } } },
+      { sessionUpdate: 'tool_call_update', toolCallId: terminalId, status: 'completed', rawOutput: result, _meta: extensionMeta({ backgrounded: true }) },
       { sessionUpdate: 'tool_call_update', toolCallId: terminalId, _meta: { terminal_exit: { terminal_id: terminalId, exit_code: 0, signal: null } } },
     ])
     await idleOut()
@@ -1040,6 +1041,20 @@ describe('idle teardown through the server', () => {
     expect(resumed.configOptions).toEqual(
       buildConfigOptions({ models: [SONNET], currentModel: SONNET, levels: LEVELS, currentLevel: DEFAULT_LEVEL }),
     )
+  })
+
+  it('takes the same launch env under _acpStack/launch_env', async () => {
+    const spawner = makeSpawner([{}, {}])
+    const scenario = await open(spawner, {})
+    const created = await newSession(scenario)
+
+    await expect(scenario.client.request('_acpStack/launch_env', LAUNCH_ENV)).resolves.toStrictEqual({})
+    expect(spawner.fake(0).wasStopped()).toBe(true)
+    // The same state under the other name stops nothing.
+    await promptOver(scenario, created.sessionId)
+    expect(spawner.fake(1).spawns).toStrictEqual([{ cwd: CWD, args: [PI_SESSION_ID_ARG, SESSION_ID], env: LAUNCH_ENV_SPAWN }])
+    await expect(scenario.client.request(LAUNCH_ENV_METHOD, LAUNCH_ENV)).resolves.toStrictEqual({})
+    expect(spawner.fake(1).wasStopped()).toBe(false)
   })
 
   it('advertises only the probed models a launch env request sets, from the relaunch on, without refusing others', async () => {

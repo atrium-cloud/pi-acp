@@ -6,6 +6,7 @@ import { PI_REDACTED_THINKING_PLACEHOLDER } from '../constants.js'
 import type { JsonAgentSessionEvent } from '../pi/types.js'
 import { v1ClientSink } from '../server/clientSink.js'
 import { TurnHandler } from '../turn/TurnHandler.js'
+import { extensionMeta } from '../turn/mappers.js'
 
 const SESSION_ID = 'sess-1'
 const CWD = '/repo'
@@ -45,7 +46,7 @@ describe('TurnHandler', () => {
     }
     turn.handleEvent(evt({ type: 'message_end', message: { role: 'assistant', provider: 'roam', model: 'glm-5.4', stopReason: 'stop' } }))
 
-    const update = { sessionUpdate: 'session_info_update', _meta: { acpStack: { answeredBy: 'roam/glm-5.3-flash' } } }
+    const update = { sessionUpdate: 'session_info_update', _meta: extensionMeta({ answeredBy: 'roam/glm-5.3-flash' }) }
     expect(notify.mock.calls).toEqual([[acp.methods.client.session.update, { sessionId: SESSION_ID, update }]])
   })
 
@@ -362,13 +363,13 @@ describe('TurnHandler', () => {
 
       expect(finish.mock.calls).toEqual([['bg', true], ['bg-lost', true], ['lost', false]])
       expect(updates()).toEqual([
-        { sessionUpdate: 'tool_call_update', toolCallId: 'bg', status: 'completed', rawOutput: backgrounded, _meta: { acpStack: { backgrounded: true } } },
+        { sessionUpdate: 'tool_call_update', toolCallId: 'bg', status: 'completed', rawOutput: backgrounded, _meta: extensionMeta({ backgrounded: true }) },
         {
           sessionUpdate: 'tool_call_update',
           toolCallId: 'bg-lost',
           status: 'completed',
           rawOutput: backgrounded,
-          _meta: { terminal_output: { terminal_id: 'bg-lost', data: 'Running in the background as sh-1' }, acpStack: { backgrounded: true } },
+          _meta: { terminal_output: { terminal_id: 'bg-lost', data: 'Running in the background as sh-1' }, ...extensionMeta({ backgrounded: true }) },
         },
         {
           sessionUpdate: 'tool_call_update',

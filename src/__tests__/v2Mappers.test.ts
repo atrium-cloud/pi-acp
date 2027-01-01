@@ -8,6 +8,7 @@ import { type ReplayMessage, replayUpdates } from '../session/replay.js'
 import { buildConfigOptions } from '../turn/configOptions.js'
 import { forkCursorUpdate } from '../turn/cursors.js'
 import {
+  extensionMeta,
   configOptionUpdate,
   sessionInfoUpdate,
   shellProgress,
@@ -162,7 +163,7 @@ describe('toV2Updates tool calls', () => {
   it('makes a backgrounded terminal cancellable until its exit, keeping the flag on the tool call', () => {
     const result = { content: [{ type: 'text', text: 'Running in the background as sh-1' }], details: { logPath: '/l', processId: 'sh-1', background: true } }
     expect(translateAll(toolCallEnded({ toolCallId: 's2', toolName: 'bash', result, isError: false, args: {}, cwd: CWD, logStreamed: true }))).toEqual([
-      { sessionUpdate: 'tool_call_update', toolCallId: 's2', status: 'completed', rawOutput: result, _meta: { acpStack: { backgrounded: true } } },
+      { sessionUpdate: 'tool_call_update', toolCallId: 's2', status: 'completed', rawOutput: result, _meta: extensionMeta({ backgrounded: true }) },
       { sessionUpdate: 'terminal_update', terminalId: 's2', capabilities: { cancel: {} } },
     ])
     expect(translateAll(terminalChunk('s2', 'late\n'))).toEqual([{ sessionUpdate: 'terminal_output_chunk', terminalId: 's2', data: base64('late\n') }])
@@ -230,9 +231,7 @@ describe('toV2Updates session state', () => {
       size: 200000,
       cost: { amount: 0.25, currency: 'USD' },
     })
-    expect(translate(usageUpdate(1200, 200000, 0.25, 0.1))).toHaveProperty('_meta', {
-      acpStack: { turnCost: { amount: 0.1, currency: 'USD' } },
-    })
+    expect(translate(usageUpdate(1200, 200000, 0.25, 0.1))).toHaveProperty('_meta', extensionMeta({ turnCost: { amount: 0.1, currency: 'USD' } }))
     expect(translate({ sessionUpdate: 'notice', severity: 'warning', title: 'MCP server failed' })).toEqual({
       sessionUpdate: 'notice',
       severity: 'warning',

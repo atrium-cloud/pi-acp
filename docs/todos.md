@@ -89,7 +89,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - [ ] Unstable v2: `session/fork`, cursors; `session/set_title`, now stable.
         - [ ] A v2 live tier, docs, and `auto` as the `PI_ACP_PROTOCOL` default.
             - [ ] Validate every v2 frame in tests against the SDK's v2 JSON schema.
-            - [ ] Settle when a parent process sends `_acpStack/launch_env`: through the router, a request ahead of `initialize` is answered `-32600`.
+            - [ ] Settle when a parent process sends `_runtime/launch_env`: through the router, a request ahead of `initialize` is answered `-32600`.
             - [ ] Under `v2` and `auto`, report a transport error that arrives before `initialize`.
     - Release gate
         - v2 is served only when `PI_ACP_PROTOCOL` is `v2` or `auto`; the default is `v1`.
@@ -137,7 +137,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - It includes the subagents' usage, which the subagent extension records with `pi.appendUsage`.
         - A fork's total starts from its parent's history, which the fork trim's usage entries keep.
         - No `models` split, since the RPC stats have none.
-    - `cost` and `_meta.acpStack.turnCost` stay as they are.
+    - `cost` and `_meta.runtime.turnCost` stay as they are.
     - Today's `PromptResponse.usage.inputTokens` excludes cached input, which the Usage field docs count; the rework corrects it.
     - Verify live: per-call usage on `message_end` for a tool loop, a subagent's calls on its own id, and the totals after a `/compact`.
 - [ ] Subagents: a main session delegates work to subagents, each its own Pi subprocess, exposed as ACP subagent sessions.
@@ -189,7 +189,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - `PI_ACP_SUBAGENT_MODEL_REQUIRED`: `1` makes `model` and `thinking_level` required; unset or `0` leaves them optional.
             - The extension reads it from the env Pi inherits, so a session's Pi relaunched on a new launch env takes the new schema and guidance.
         - `PI_ACP_SUBAGENT_MODELS`: the default and fallback subagent models, each null or a `provider/id` with a thinking level; a null level keeps the one Pi resolves for the model.
-        - `_acpStack/launch_env` sets each: `PI_ACP_SUBAGENTS` for sessions launched afterward, the limit, the model requirement and the two models for subagents started afterward.
+        - `_runtime/launch_env` sets each: `PI_ACP_SUBAGENTS` for sessions launched afterward, the limit, the model requirement and the two models for subagents started afterward.
     - ACP surface
         - `subagent_update` on the main session announces a subagent before any of its traffic.
         - A subagent's updates and permission requests carry its own `sessionId`, which is its Pi session id.
@@ -205,7 +205,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
             - It streams, asks permission and ends with a `usage_update` like a prompted turn; it sets no title and announces no cursor.
             - It holds the session against idle teardown, and `session/cancel` aborts it.
             - v1: a `session/prompt` during one waits for it, then runs; a failed one is a stderr line and an `error` notice.
-            - v1: it is bracketed by `session_info_update`s carrying `_meta.acpStack.agentTurn`, `running` at its start and `ended` once it settles, fails or Pi exits, advertised as `agentCapabilities._meta.acpStack.agentTurns`; a subagent's own runs report through its `subagent_update` state instead.
+            - v1: it is bracketed by `session_info_update`s carrying `_meta.runtime.agentTurn`, `running` at its start and `ended` once it settles, fails or Pi exits, advertised as `agentCapabilities._meta.runtime.agentTurns`; a subagent's own runs report through its `subagent_update` state instead.
             - v2: it is a foreground run reported `running` then `idle`, and a `session/prompt` during it is steered or held.
             - A fork during one cuts at the message that triggered it.
             - Accepted limits
@@ -299,7 +299,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
     - Its results carry `details.piAcpPlan: true`: replay shows a plan only for a marked result, and live only for a Pi launched with the plan extension, so another extension's `update_plan` stays an ordinary tool call.
     - A v2 client gets a `plan_update` with plan id `plan`.
     - `start_subagent` takes optional `steps`: they open the subagent's plan as pending entries, and its task lists them with how to keep them current; the start's result details record them only when they seeded the plan, and replay reads them there.
-    - `_acpStack/launch_env` sets it for each Pi launched afterward.
+    - `_runtime/launch_env` sets it for each Pi launched afterward.
     - [x] Live: a subagent started with steps calls `update_plan` through to every step completed against a model in the e2e tier.
 
 ## Delivered
@@ -386,7 +386,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
 - [x] Usage
     - `usage_update` from `get_session_stats.contextUsage` at turn end; `contextWindow` is the gauge size; `null` tokens right after compaction are skipped.
         - `cost` is Pi's running session total.
-        - `_meta.acpStack.turnCost` carries the cost spent since the last `usage_update`: the session cost at turn end minus the total that update reported, or minus the pre-turn read before any update; sent when that baseline exists and the total rose.
+        - `_meta.runtime.turnCost` carries the cost spent since the last `usage_update`: the session cost at turn end minus the total that update reported, or minus the pre-turn read before any update; sent when that baseline exists and the total rose.
         - A skipped update's cost rides the next update's `turnCost`.
     - `PromptResponse.usage` is the turn's share of Pi's session totals: `get_session_stats.tokens` read just before the turn's command, subtracted from the end-of-turn read.
         - Per turn, as the `usage` field's own doc says ("Token usage for this turn"); the `Usage` type's field docs say session-wide, which the schema contradicts.
@@ -527,7 +527,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
             - Every cursor carries `capabilities.fork`.
         - A `session/load` replay sends each user message with its Pi entry id as `messageId`, then that message's cursor anchored `before` it.
             - A replayed user message is matched to the branch entry that stores exactly it; one Pi's context rewrote, or one stored twice alike, goes out with no id and no cursor.
-        - For that client, a live prompt's `session/prompt` response carries its cursor id as `_meta.acpStack.promptCursorId` once the turn settles, a private extension the acp-stack client reads, whatever entities the client holds.
+        - For that client, a live prompt's `session/prompt` response carries its cursor id as `_meta.runtime.promptCursorId` once the turn settles, a private extension the runtime reads, whatever entities the client holds.
         - A live prompt is never reported to the client that sent it, so its `cursor_update` is anchored `after` the last message or tool call the client holds, announced once the turn settles.
             - A session's first live prompt, and the first prompt after a `session/resume`, follow nothing the client holds, so the announcement has no anchor there and the prompt response carries the cursor id.
             - A prompt cancelled after Pi reported its user message still gets its cursor; one cancelled before that report gets none.
@@ -539,11 +539,11 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - A `cursorId` that names no user entry on the parent's current branch (the one ending at the file's last entry) is `invalid_params`, never a whole-session fork.
         - The fork announces its own cursors; the parent's ids happen to name the same copied entries.
         - Verified live against Pi 1.10.0.
-    - Fork instructions: `_meta.acpStack.forkInstructions` on `session/fork`, advertised as `agentCapabilities._meta.acpStack.forkInstructions` on v1.
+    - Fork instructions: `_meta.runtime.forkInstructions` on `session/fork`, advertised as `agentCapabilities._meta.runtime.forkInstructions` on v1.
         - The text ends the fork's file as one Pi `custom_message` entry (`customType` `pi-acp-fork-instructions`, `display: false`), parented on the fork's leaf, so the model reads it before the fork's first prompt.
         - A replay leaves it out: Pi returns it as a `custom` message, which has no ACP update, and it carries no cursor.
         - `null` or an empty string adds no entry; a non-string or one over 8 KiB of UTF-8 is `invalid_params`, refused before any file is written.
-    - Fork trim: `_meta.acpStack.forkTrim: true` on `session/fork`, advertised as `agentCapabilities._meta.acpStack.forkTrim` on v1 (`src/session/forkTrim.ts`).
+    - Fork trim: `_meta.runtime.forkTrim: true` on `session/fork`, advertised as `agentCapabilities._meta.runtime.forkTrim` on v1 (`src/session/forkTrim.ts`).
         - The kept entries are written as the history Pi sends after a model switch (pi-ai `transformMessages`), with tool output stubbed on top; the fork runs the parent's model, so the removal is made in the file rather than left to the converters.
         - User prompts and assistant reply text are kept word for word.
         - A tool result's content becomes one stub text block and its `details` go; `toolCallId`, `toolName` and `isError` stay, since a provider refuses a call without its result.
@@ -567,7 +567,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - A replay of the fork shows the stub as each tool call's output.
         - A non-boolean is `invalid_params`; `false` or absent writes the same bytes as an untrimmed fork.
         - The entries themselves are rewritten, rather than followed by Pi's `context_edit` entries: an edit replaces content only, so it leaves a tool result's `toolCallId` as it was, and `get_messages` answers the edited message, which then matches no stored user entry and costs that prompt its cursor in a replay.
-    - Fork through a cursor: `_meta.acpStack.forkThroughCursorId` on `session/fork`, advertised as `agentCapabilities._meta.acpStack.forkThroughCursor` on v1.
+    - Fork through a cursor: `_meta.runtime.forkThroughCursorId` on `session/fork`, advertised as `agentCapabilities._meta.runtime.forkThroughCursor` on v1.
         - It names the cursor before the last prompt the client holds, so a head fork cuts at the turn the client copied rather than at the adapter's own reading of the parent's turn state.
         - The fork keeps the parent's current branch through that prompt's whole turn: up to the next user entry on the branch, exclusive, or the whole branch when none follows.
         - The cut is taken from the parent's settled entries, as a head fork's is, so a turn still in flight after the prompt stays out whole, prompted or started by Pi on its own.
@@ -651,14 +651,14 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - `PI_ACP_TERMINAL_REPLAY_BYTES`: the most bytes `tail` replays from the end of each log; default 50 KiB, Pi's byte limit of that block.
             - The smaller cap applies, as in Pi's `truncateTail`: whole last lines while they fit, or the tail of a last line over the byte cap, from a character boundary.
         - A malformed value of any of the four fails startup.
-        - `_acpStack/launch_env` sets or unsets the replay mode and caps for every `session/load` afterward, open sessions included; a malformed one is refused with `-32602`.
+        - `_runtime/launch_env` sets or unsets the replay mode and caps for every `session/load` afterward, open sessions included; a malformed one is refused with `-32602`.
         - The live stream is complete under either replay value.
     - ACP surface on v1 (contract in docs/refs.md, Terminal entries)
         - A shell call whose first partial result names a log streams from that log.
             - The adapter tails the file every 250 ms and sends `terminal_output_delta`s of at most 1 MiB.
             - The end update carries no `terminal_output` replace.
         - A shell call without a log, such as one from another extension's `bash`, keeps the snapshot path, and so does a call whose log cannot be read.
-        - A backgrounded call ends `completed` with `_meta.acpStack.backgrounded: true` and no `terminal_exit`.
+        - A backgrounded call ends `completed` with `_meta.runtime.backgrounded: true` and no `terminal_exit`.
             - Its terminal keeps receiving deltas outside any turn.
             - The exit entry sends the rest of the log and `terminal_exit`; a killed process reports a null `exit_code`.
             - A process that exits before its call's end update gets its `terminal_exit` right after that update.
@@ -719,8 +719,8 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
         - Pi tracks every shell its local bash operations spawn and stops them on SIGTERM.
         - A tool's partial results reach RPC as `tool_execution_update.partialResult`, `details` included.
         - Pi's bash output accumulator writes the full output to its temp file once it passes the line or byte limit.
-- [x] Launch env (`_acpStack/launch_env`, `src/server/PiAcpServer.ts`)
-    - `initialize` advertises `agentCapabilities._meta.acpStack.launchEnv`, an empty object. A parent process sends `env`, `unset` and `hideProviders`, all required; each request replaces the whole state and is answered `{}`.
+- [x] Launch env (`_runtime/launch_env`, `src/server/PiAcpServer.ts`)
+    - `initialize` advertises `agentCapabilities._meta.runtime.launchEnv`, an empty object. A parent process sends `env`, `unset` and `hideProviders`, all required; each request replaces the whole state and is answered `{}`.
     - Every later Pi launch (new, open, fork, wake, warm spare, catalog refresh) starts from the adapter's own env with each `unset` name removed and each `env` variable set. `hideProviders` replaces the `PI_ACP_HIDE_PROVIDERS` list for every later model option, and `PI_ACP_PROVIDER_MODELS` set in `env` or named in `unset` replaces the probed ids for every model option built after it; a malformed value refuses the whole request.
     - On receipt the warm spare is dropped, and each session's Pi started on the previous launch env is stopped once no request is in flight; its next request wakes it as an idle teardown does. A request matching the current state, `unset` and `hideProviders` compared as sets, changes nothing.
     - A malformed request is refused with `invalid_params` naming the key. The params carry credentials, so no error or log line holds a value.
@@ -808,7 +808,7 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
     - docs/refs.md carries the range.
 - [x] ACP SDK 1.5.1 → 2.6.0 on 2026-11-15 (typecheck, 524 unit, 31/31 live against Pi 1.5.0), still ACP protocol version 1.
     - Every import moved to `@agentclientprotocol/sdk/unstable`: fork, turn usage and `configOptions` on session responses are in the unstable v1 profile.
-    - The SDK refuses a request that precedes `initialize`, `_acpStack/launch_env` included; the wire tests initialize first.
+    - The SDK refuses a request that precedes `initialize`, `_runtime/launch_env` included; the wire tests initialize first.
     - The SDK client reports `resource_not_found` on `session/delete` and `session/close` as success; the adapter's answer is unchanged.
     - Draft ACP v2 carries the steering surface (`session/prompt` acked on insertion, held prompts, `state_update`); a dual-stack phase is under Planned.
 - [x] ACP SDK 2.6.0 → 2.12.0 on 2026-11-27 (schema v1.35.0; typecheck, 529 unit, 31/31 live against Pi 1.6.1), still ACP protocol version 1.
@@ -820,6 +820,6 @@ Pi upstream ships an ACP agent on current schemas with session resume, thought-l
     - Unstable v1 and v2 gain `session/rewind` with the `session_rewound` update, and `quota/status` with `quota/status_update`; the adapter advertises neither.
     - The update switches name `session_rewound`, which the adapter never sends.
     - A v2 `usage_update` patches: an omitted `used`, `size` or `cost` keeps the last value. The adapter sends `used` and `size` every time.
-        - `_meta` patches by top-level key too, so a v2 client that stores it keeps the last `acpStack.turnCost` through an update that carries none.
+        - `_meta` patches by top-level key too, so a v2 client that stores it keeps the last `runtime.turnCost` through an update that carries none.
     - Alongside: `@modelcontextprotocol/server` 2.4.0 → 2.5.0, `@types/node` 26.6.12, pnpm 12.29.0.
 - [x] docs/caveats.md holds the gaps that stay open by design (MCP startup status, Pi's own `mcp.json` servers, MCP OAuth, the MCP server environment, unforwarded extension notifications, advertised built-in commands, project trust, session-replacing commands, nested tool calls, background exit messages cleared from Pi's queue, warm spare sessions starting early, idle sessions stopping their subprocess), each with the reason.

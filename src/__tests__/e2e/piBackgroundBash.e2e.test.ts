@@ -16,8 +16,8 @@ import {
   BASH_TOOL,
   BASH_TOOL_KILL,
   ENV_BASH_AUTO_BACKGROUND_SECONDS,
-  META_KEY_ACP_STACK_NAMESPACE,
   META_KEY_BACKGROUNDED,
+  META_KEY_RUNTIME_NAMESPACE,
   PERMISSION_OPTION_ALLOW_ONCE,
   TERMINAL_REPLAY_LINES_DEFAULT,
 } from '../../constants.js'
@@ -99,7 +99,7 @@ describeE2E('pi live background bash', () => {
       const callId = shellCallId(agent.sessionUpdates(sessionId), TICKER_FRAGMENT)
       const end = endOf(agent.sessionUpdates(sessionId), callId)
       expect(end.update.status).toBe('completed')
-      expect(recordOf(meta(end.update)[META_KEY_ACP_STACK_NAMESPACE])?.[META_KEY_BACKGROUNDED]).toBe(true)
+      expect(recordOf(meta(end.update)[META_KEY_RUNTIME_NAMESPACE])?.[META_KEY_BACKGROUNDED]).toBe(true)
       expect(meta(end.update)['terminal_exit']).toBeUndefined()
       const processId = processIdOf(end.update)
 
@@ -177,7 +177,7 @@ describeE2E('pi live background bash', () => {
       expect((await promptText(agent, sessionId, WAKE_PROMPT)).stopReason).toBe('end_turn')
       const settled = agent.sessionUpdates(sessionId).length
       const callId = shellCallId(agent.sessionUpdates(sessionId), WAKE_FRAGMENT)
-      expect(recordOf(meta(endOf(agent.sessionUpdates(sessionId), callId).update)[META_KEY_ACP_STACK_NAMESPACE])?.[META_KEY_BACKGROUNDED]).toBe(true)
+      expect(recordOf(meta(endOf(agent.sessionUpdates(sessionId), callId).update)[META_KEY_RUNTIME_NAMESPACE])?.[META_KEY_BACKGROUNDED]).toBe(true)
 
       const exit = await waitForCall(agent, sessionId, callId, isExit, E2E_TURN_TIMEOUT_MS)
       // An exit inside the prompted turn would be steered into it and start nothing.

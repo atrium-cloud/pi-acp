@@ -1,6 +1,7 @@
 import * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable'
 
 import {
+  ACP_STACK_LAUNCH_ENV_METHOD,
   AGENT_NAME,
   AGENT_TITLE,
   AGENT_VERSION,
@@ -8,7 +9,6 @@ import {
   JSONRPC_INVALID_PARAMS,
   JSONRPC_RESOURCE_NOT_FOUND,
   LAUNCH_ENV_METHOD,
-  META_KEY_ACP_STACK_NAMESPACE,
   META_KEY_LAUNCH_ENV,
 } from '../constants.js'
 import { PiRpcError } from '../pi/errors.js'
@@ -22,6 +22,7 @@ import type {
   UserMessageHook,
 } from '../session/SessionConnection.js'
 import { uuidv7 } from '../session/uuidv7.js'
+import { extensionMeta } from '../turn/mappers.js'
 import { type FlattenedPrompt, flattenPromptContent } from '../turn/promptContent.js'
 import {
   toV1ContentBlocks,
@@ -168,6 +169,11 @@ export class PiAcpV2Agent {
           { parse: (params) => this.server.parseLaunchEnvironment(params) },
           (context) => this.server.setLaunchEnvironment(context.params),
         )
+        .onRequest(
+          ACP_STACK_LAUNCH_ENV_METHOD,
+          { parse: (params) => this.server.parseLaunchEnvironment(params) },
+          (context) => this.server.setLaunchEnvironment(context.params),
+        )
     )
   }
 
@@ -191,7 +197,7 @@ export class PiAcpV2Agent {
       capabilities: {
         // Text and resource links are baseline; audio is not supported.
         session: { prompt: { image: {}, embeddedContext: {} }, mcp: MCP_CAPABILITIES, delete: {} },
-        _meta: { [META_KEY_ACP_STACK_NAMESPACE]: { [META_KEY_LAUNCH_ENV]: {} } },
+        _meta: extensionMeta({ [META_KEY_LAUNCH_ENV]: {} }),
       },
     }
   }

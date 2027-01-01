@@ -52,6 +52,7 @@ import { type ClientSink, v1ClientSink } from '../server/clientSink.js'
 import { PiAcpServer } from '../server/PiAcpServer.js'
 import { SessionConnection } from '../session/SessionConnection.js'
 import { type SessionDirs, sessionDirForCwd } from '../session/sessionDirectory.js'
+import { extensionMeta } from '../turn/mappers.js'
 import {
   DEFAULT_TURN_USAGE,
   type FakePiSpec,
@@ -557,7 +558,7 @@ describe('session/load', () => {
       expect(terminalUpdates(notify)).toEqual([
         expect.objectContaining({ sessionUpdate: 'tool_call' }),
         meta('terminal_output', { terminal_id: CALL.toolCallId, data: 'one\n' }),
-        { sessionUpdate: 'tool_call_update', toolCallId: CALL.toolCallId, status: 'completed', rawOutput: result, _meta: { acpStack: { backgrounded: true } } },
+        { sessionUpdate: 'tool_call_update', toolCallId: CALL.toolCallId, status: 'completed', rawOutput: result, _meta: extensionMeta({ backgrounded: true }) },
         meta('terminal_output_delta', { terminal_id: CALL.toolCallId, data: 'two\n' }),
         meta('terminal_exit', { terminal_id: CALL.toolCallId, exit_code: 0, signal: null }),
       ])
@@ -936,7 +937,7 @@ describe('session/fork', () => {
     await startSession(server, sink)
 
     const response = await server.prompt({ params: { sessionId: SESSION_ID, prompt: HELLO_PROMPT }, signal: new AbortController().signal, sink })
-    expect(response._meta).toEqual({ acpStack: { promptCursorId: `${CURSOR_ID_PREFIX}u2` } })
+    expect(response._meta).toEqual(extensionMeta({ promptCursorId: `${CURSOR_ID_PREFIX}u2` }))
 
     await forkAt(server, sink, `${CURSOR_ID_PREFIX}u2`)
     expect(readEntries(forkSpawn(fake, 1).path).slice(1)).toEqual([FIRST_PROMPT, FIRST_ANSWER])
@@ -986,7 +987,7 @@ describe('session/fork', () => {
   const INSTRUCTIONS = 'This is a side session. Read, search and answer by default.'
 
   function forkWithInstructions(server: PiAcpServer, sink: ClientSink, forkInstructions: unknown) {
-    return server.forkSession({ params: { sessionId: SESSION_ID, cwd: CWD, _meta: { acpStack: { forkInstructions } } }, sink })
+    return server.forkSession({ params: { sessionId: SESSION_ID, cwd: CWD, _meta: { runtime: { forkInstructions } } }, sink })
   }
 
   it('ends the fork with the instructions as a hidden entry under its leaf, which a replay leaves out', async () => {
@@ -1036,6 +1037,18 @@ describe('session/fork', () => {
       `${CURSOR_ID_PREFIX}u1`,
       `${CURSOR_ID_PREFIX}u3`,
     ])
+  })
+
+  it.each([
+    ['acpStack alone', { acpStack: { forkInstructions: INSTRUCTIONS } }],
+    ['runtime over acpStack', { runtime: { forkInstructions: INSTRUCTIONS }, acpStack: { forkInstructions: 'Other instructions.' } }],
+  ])('reads the instructions from %s', async (_case, meta) => {
+    writeSession(CWD, SESSION_ID, PARENT_TREE)
+    const { fake, server, sink } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
+
+    await server.forkSession({ params: { sessionId: SESSION_ID, cwd: CWD, _meta: meta }, sink })
+
+    expect(readEntries(forkSpawn(fake, 0).path).at(-1)).toMatchObject({ customType: FORK_INSTRUCTIONS_ENTRY_TYPE, content: INSTRUCTIONS })
   })
 
   it.each([
@@ -1214,8 +1227,8 @@ describe('session/fork', () => {
     return totals
   }
 
-  function forkWithMeta(server: PiAcpServer, sink: ClientSink, acpStack: Record<string, unknown> | undefined) {
-    return server.forkSession({ params: { sessionId: SESSION_ID, cwd: CWD, ...(acpStack === undefined ? {} : { _meta: { acpStack } }) }, sink })
+  function forkWithMeta(server: PiAcpServer, sink: ClientSink, fields: Record<string, unknown> | undefined) {
+    return server.forkSession({ params: { sessionId: SESSION_ID, cwd: CWD, ...(fields === undefined ? {} : { _meta: { runtime: fields } }) }, sink })
   }
 
   it('writes the kept entries trimmed, then the moved usage, the trim notice and the instructions, which Pi reads as the fork context', async () => {
@@ -1299,11 +1312,11 @@ describe('session/fork', () => {
   it.each([
     ['false', { forkTrim: false }],
     ['absent', undefined],
-  ])('copies the parent entries byte for byte when trim is %s', async (_case, acpStack) => {
+  ])('copies the parent entries byte for byte when trim is %s', async (_case, fields) => {
     const parentPath = writeSession(CWD, SESSION_ID, TRIM_TREE)
     const { fake, server, sink } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
 
-    await forkWithMeta(server, sink, acpStack)
+    await forkWithMeta(server, sink, fields)
 
     const body = (path: string) => readFileSync(path, 'utf8').split('\n').slice(1)
     expect(body(forkSpawn(fake, 0).path)).toEqual(body(parentPath))
@@ -1512,11 +1525,11 @@ describe('session/fork', () => {
     ['names no entry', { forkThroughCursorId: `${CURSOR_ID_PREFIX}absent` }, `${CURSOR_ID_PREFIX}absent`],
     ['names a prompt on an abandoned branch', { forkThroughCursorId: `${CURSOR_ID_PREFIX}u2` }, `${CURSOR_ID_PREFIX}u2`],
     ['is not a string', { forkThroughCursorId: 3 }, 'forkThroughCursorId'],
-  ])('rejects a through cursor that %s, writing no fork file and spawning nothing', async (_case, acpStack, named) => {
+  ])('rejects a through cursor that %s, writing no fork file and spawning nothing', async (_case, fields, named) => {
     const parentPath = writeSession(CWD, SESSION_ID, PARENT_TREE)
     const { fake, server, sink } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
 
-    await expect(forkWithMeta(server, sink, acpStack)).rejects.toMatchObject({
+    await expect(forkWithMeta(server, sink, fields)).rejects.toMatchObject({
       code: JSONRPC_INVALID_PARAMS,
       message: expect.stringContaining(named),
     })
@@ -1529,7 +1542,7 @@ describe('session/fork', () => {
     const { fake, server, sink } = makeServer(makeSpec({ sessionIdFromSessionFile: true }))
 
     const both = server.forkSession({
-      params: { sessionId: SESSION_ID, cwd: CWD, cursorId: `${CURSOR_ID_PREFIX}u3`, _meta: { acpStack: { forkThroughCursorId: `${CURSOR_ID_PREFIX}u3` } } },
+      params: { sessionId: SESSION_ID, cwd: CWD, cursorId: `${CURSOR_ID_PREFIX}u3`, _meta: { runtime: { forkThroughCursorId: `${CURSOR_ID_PREFIX}u3` } } },
       sink,
     })
 

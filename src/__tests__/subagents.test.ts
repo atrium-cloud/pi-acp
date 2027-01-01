@@ -46,6 +46,7 @@ import { v1ClientSink } from '../server/clientSink.js'
 import type { CreatePiClient } from '../session/SessionConnection.js'
 import { sessionDirForCwd } from '../session/sessionDirectory.js'
 import { encodeSubagentTitle } from '../subagents/extension.js'
+import { extensionMeta } from '../turn/mappers.js'
 import {
   type AcpRecord,
   type AcpTestFixture,
@@ -1098,7 +1099,7 @@ describe('a client that advertises subagents', () => {
     await finished(subagent)
 
     expect(fixture.transcript(MESSAGE_IDS)).toEqual([
-      frame(TEST_SESSION_ID, { sessionUpdate: 'session_info_update', _meta: { acpStack: { agentTurn: RUNNING } } }),
+      frame(TEST_SESSION_ID, { sessionUpdate: 'session_info_update', _meta: extensionMeta({ agentTurn: RUNNING }) }),
       frame(TEST_SESSION_ID, { sessionUpdate: 'tool_call', toolCallId: 'tc-1', title: SUBAGENT_TOOL_START, name: SUBAGENT_TOOL_START, kind: 'other', status: 'in_progress', rawInput: startArgs() }),
       frame(TEST_SESSION_ID, { sessionUpdate: 'subagent_update', sessionId: 'sub-1', title: TITLE, state: RUNNING, capabilities: { cancel: {} } }),
       frame(TEST_SESSION_ID, {
@@ -1659,7 +1660,7 @@ describe('stored subagents', () => {
     const terminalFrames = () => updatesOf(fixture).filter(({ update }) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === call.toolCallId)
     expect(terminalFrames()).toEqual([
       { sessionId: 'sub-1', update: { sessionUpdate: 'tool_call_update', toolCallId: call.toolCallId, _meta: { terminal_output: { terminal_id: call.toolCallId, data: 'listening\n' } } } },
-      { sessionId: 'sub-1', update: expect.objectContaining({ status: 'completed', _meta: { acpStack: { backgrounded: true } } }) },
+      { sessionId: 'sub-1', update: expect.objectContaining({ status: 'completed', _meta: extensionMeta({ backgrounded: true }) }) },
     ])
 
     const exit = { processId: 'sh-1', toolCallId: call.toolCallId, exitCode: 0, killed: false, durationMs: 1_000, logLines: 1, logCapped: false }

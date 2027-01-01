@@ -30,6 +30,7 @@ import type {
 } from '@agentclientprotocol/sdk/unstable'
 
 import {
+  ACP_STACK_LAUNCH_ENV_METHOD,
   AGENT_NAME,
   AGENT_TITLE,
   AGENT_VERSION,
@@ -60,7 +61,6 @@ import {
   LAUNCH_ENV_METHOD,
   LAUNCH_ENV_NAME_PATTERN,
   LAUNCH_ENV_VALUE_PATTERN,
-  META_KEY_ACP_STACK_NAMESPACE,
   META_KEY_AGENT_TURNS,
   META_KEY_FORK_INSTRUCTIONS,
   META_KEY_FORK_THROUGH_CURSOR,
@@ -68,6 +68,7 @@ import {
   META_KEY_FORK_TRIM,
   META_KEY_LAUNCH_ENV,
   META_KEY_PROMPT_CURSOR_ID,
+  META_KEY_RUNTIME_NAMESPACE,
   NO_SUBAGENT_MODELS,
   parseDeclaresProviders,
   parseManualSessionTitles,
@@ -133,7 +134,7 @@ import { WarmSpare } from '../session/warmSpare.js'
 import type { ReplayMessage, SubagentReplay } from '../session/replay.js'
 import { type SubagentAnnouncement, SubagentRuntime } from '../subagents/SubagentRuntime.js'
 import { entryIdOfCursor } from '../turn/cursors.js'
-import { addUsage } from '../turn/mappers.js'
+import { addUsage, extensionField, extensionMeta } from '../turn/mappers.js'
 import { type FlattenedPrompt, flattenPromptContent } from '../turn/promptContent.js'
 import { type ClientSink, v1ClientSink } from './clientSink.js'
 import { asMessage, toRequestError } from './errors.js'
@@ -331,6 +332,11 @@ export class PiAcpServer {
         (params) => this.parseLaunchEnvironment(params),
         (context) => this.setLaunchEnvironment(context.params),
       )
+      .onRequest(
+        ACP_STACK_LAUNCH_ENV_METHOD,
+        (params) => this.parseLaunchEnvironment(params),
+        (context) => this.setLaunchEnvironment(context.params),
+      )
   }
 
   /** What the connected client receives in the session and turn layers; read at
@@ -392,15 +398,13 @@ export class PiAcpServer {
           close: {},
           delete: {},
         },
-        _meta: {
-          [META_KEY_ACP_STACK_NAMESPACE]: {
-            [META_KEY_LAUNCH_ENV]: {},
-            [META_KEY_FORK_INSTRUCTIONS]: {},
-            [META_KEY_FORK_TRIM]: {},
-            [META_KEY_FORK_THROUGH_CURSOR]: {},
-            [META_KEY_AGENT_TURNS]: {},
-          },
-        },
+        _meta: extensionMeta({
+          [META_KEY_LAUNCH_ENV]: {},
+          [META_KEY_FORK_INSTRUCTIONS]: {},
+          [META_KEY_FORK_TRIM]: {},
+          [META_KEY_FORK_THROUGH_CURSOR]: {},
+          [META_KEY_AGENT_TURNS]: {},
+        }),
       },
     }
   }
@@ -517,7 +521,7 @@ export class PiAcpServer {
     const cursorId = request.cursorId ?? undefined
     const throughCursorId = forkThroughCursorId(request._meta)
     if (cursorId !== undefined && throughCursorId !== undefined) {
-      throw invalidParams(`cursorId and _meta.${META_KEY_ACP_STACK_NAMESPACE}.${META_KEY_FORK_THROUGH_CURSOR_ID} are mutually exclusive`)
+      throw invalidParams(`cursorId and _meta.${META_KEY_RUNTIME_NAMESPACE}.${META_KEY_FORK_THROUGH_CURSOR_ID} are mutually exclusive`)
     }
 
     // Same lookup as an open; no header-cwd equality, since forking a session
@@ -920,7 +924,7 @@ function toPromptResponse({ stopReason, usage, promptCursorId }: PromptOutcome):
     ...(usage === undefined ? {} : { usage }),
     ...(promptCursorId === undefined
       ? {}
-      : { _meta: { [META_KEY_ACP_STACK_NAMESPACE]: { [META_KEY_PROMPT_CURSOR_ID]: promptCursorId } } }),
+      : { _meta: extensionMeta({ [META_KEY_PROMPT_CURSOR_ID]: promptCursorId }) }),
   }
 }
 
@@ -1000,36 +1004,33 @@ function announcedCursor(
   return { entryId, leafId }
 }
 
-/** `_meta.acpStack.forkInstructions`, `null` and an empty string being none. The
+/** `_meta.runtime.forkInstructions`, `null` and an empty string being none. The
  * text is prompt-like, so a refusal never echoes it. */
 function forkInstructions(meta: unknown): string | undefined {
-  const namespace = isRecord(meta) ? meta[META_KEY_ACP_STACK_NAMESPACE] : undefined
-  const value = isRecord(namespace) ? namespace[META_KEY_FORK_INSTRUCTIONS] : undefined
+  const value = extensionField(meta, META_KEY_FORK_INSTRUCTIONS)
   if (value === undefined || value === null) return undefined
   if (typeof value !== 'string' || Buffer.byteLength(value) > FORK_INSTRUCTIONS_MAX_BYTES) {
     throw invalidParams(
-      `_meta.${META_KEY_ACP_STACK_NAMESPACE}.${META_KEY_FORK_INSTRUCTIONS} must be a string of at most ${FORK_INSTRUCTIONS_MAX_BYTES} UTF-8 bytes`,
+      `_meta.${META_KEY_RUNTIME_NAMESPACE}.${META_KEY_FORK_INSTRUCTIONS} must be a string of at most ${FORK_INSTRUCTIONS_MAX_BYTES} UTF-8 bytes`,
     )
   }
   return value === '' ? undefined : value
 }
 
-/** `_meta.acpStack.forkTrim`, absent being false. */
+/** `_meta.runtime.forkTrim`, absent being false. */
 function forkTrim(meta: unknown): boolean {
-  const namespace = isRecord(meta) ? meta[META_KEY_ACP_STACK_NAMESPACE] : undefined
-  const value = isRecord(namespace) ? namespace[META_KEY_FORK_TRIM] : undefined
+  const value = extensionField(meta, META_KEY_FORK_TRIM)
   if (value === undefined) return false
-  if (typeof value !== 'boolean') throw invalidParams(`_meta.${META_KEY_ACP_STACK_NAMESPACE}.${META_KEY_FORK_TRIM} must be a boolean`)
+  if (typeof value !== 'boolean') throw invalidParams(`_meta.${META_KEY_RUNTIME_NAMESPACE}.${META_KEY_FORK_TRIM} must be a boolean`)
   return value
 }
 
-/** `_meta.acpStack.forkThroughCursorId`, `null` being none, as for `cursorId`. */
+/** `_meta.runtime.forkThroughCursorId`, `null` being none, as for `cursorId`. */
 function forkThroughCursorId(meta: unknown): string | undefined {
-  const namespace = isRecord(meta) ? meta[META_KEY_ACP_STACK_NAMESPACE] : undefined
-  const value = isRecord(namespace) ? namespace[META_KEY_FORK_THROUGH_CURSOR_ID] : undefined
+  const value = extensionField(meta, META_KEY_FORK_THROUGH_CURSOR_ID)
   if (value === undefined || value === null) return undefined
   if (typeof value !== 'string') {
-    throw invalidParams(`_meta.${META_KEY_ACP_STACK_NAMESPACE}.${META_KEY_FORK_THROUGH_CURSOR_ID} must be a string`)
+    throw invalidParams(`_meta.${META_KEY_RUNTIME_NAMESPACE}.${META_KEY_FORK_THROUGH_CURSOR_ID} must be a string`)
   }
   return value
 }

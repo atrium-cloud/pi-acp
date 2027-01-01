@@ -6,8 +6,8 @@ import type { SessionConfigOption, SessionUpdate, ToolCallContent, ToolCallLocat
 
 import {
   type AgentTurnState,
+  EXTENSION_META_NAMESPACES,
   FILE_URL_PATTERN,
-  META_KEY_ACP_STACK_NAMESPACE,
   META_KEY_AGENT_TURN,
   META_KEY_ANSWERED_BY,
   META_KEY_BACKGROUNDED,
@@ -194,6 +194,16 @@ export function readBashExit(data: unknown): BashExit | undefined {
   return undefined
 }
 
+/** `_meta` entries carrying the extension `fields`. */
+export function extensionMeta(fields: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(EXTENSION_META_NAMESPACES.map((namespace) => [namespace, fields]))
+}
+
+/** The extension field under `key`, from the first namespace that has it. */
+export function extensionField(meta: unknown, key: string): unknown {
+  return EXTENSION_META_NAMESPACES.map((namespace) => fieldOf(fieldOf(meta, namespace), key)).find((value) => value !== undefined)
+}
+
 /** `cost` is the session's running total; `turnCost`, when given, is the turn's
  * own share of it. */
 export function usageUpdate(used: number, size: number, cost: number, turnCost?: number): SessionUpdate {
@@ -204,7 +214,7 @@ export function usageUpdate(used: number, size: number, cost: number, turnCost?:
     cost: { amount: cost, currency: USAGE_COST_CURRENCY },
     ...(turnCost === undefined
       ? {}
-      : { _meta: { [META_KEY_ACP_STACK_NAMESPACE]: { [META_KEY_TURN_COST]: { amount: turnCost, currency: USAGE_COST_CURRENCY } } } }),
+      : { _meta: extensionMeta({ [META_KEY_TURN_COST]: { amount: turnCost, currency: USAGE_COST_CURRENCY } }) }),
   }
 }
 
@@ -270,12 +280,12 @@ export function planOfToolResult(result: unknown, isError: boolean): SessionUpda
 
 /** No title or timestamp: in v1 a null one clears it. */
 export function agentTurnUpdate(state: AgentTurnState): SessionUpdate {
-  return { sessionUpdate: 'session_info_update', _meta: { [META_KEY_ACP_STACK_NAMESPACE]: { [META_KEY_AGENT_TURN]: { state } } } }
+  return { sessionUpdate: 'session_info_update', _meta: extensionMeta({ [META_KEY_AGENT_TURN]: { state } }) }
 }
 
 /** No title or timestamp, as in `agentTurnUpdate`. */
 export function answeredByUpdate(modelValue: string): SessionUpdate {
-  return { sessionUpdate: 'session_info_update', _meta: { [META_KEY_ACP_STACK_NAMESPACE]: { [META_KEY_ANSWERED_BY]: modelValue } } }
+  return { sessionUpdate: 'session_info_update', _meta: extensionMeta({ [META_KEY_ANSWERED_BY]: modelValue }) }
 }
 
 export function configOptionUpdate(configOptions: SessionConfigOption[]): SessionUpdate {
@@ -306,7 +316,7 @@ function shellEnded(end: ToolEnd): SessionUpdate {
   const { data, exitCode } = shellOutcome(resultText(end.result) ?? '', end.isError)
   const output = end.logStreamed === true ? {} : { terminal_output: { terminal_id: end.toolCallId, data } }
   if (shellLog(end.result)?.background === true) {
-    return { ...base, status: 'completed', _meta: { ...output, [META_KEY_ACP_STACK_NAMESPACE]: { [META_KEY_BACKGROUNDED]: true } } }
+    return { ...base, status: 'completed', _meta: { ...output, ...extensionMeta({ [META_KEY_BACKGROUNDED]: true }) } }
   }
   return {
     ...base,

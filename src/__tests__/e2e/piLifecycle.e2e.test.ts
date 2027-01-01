@@ -31,6 +31,7 @@ import {
 } from '../../constants.js'
 import { deriveTitle } from '../../session/title.js'
 import { cursorIdForEntry } from '../../turn/cursors.js'
+import { extensionMeta } from '../../turn/mappers.js'
 import { describeE2E, E2E_SETUP_TIMEOUT_MS, E2E_TURN_TIMEOUT_MS, pinnedModelValue } from './e2eGate.js'
 import type { SpawnedAgent } from './spawnedAgentFixture.js'
 import { createSpawnedAgent, openPinnedSession } from './spawnedAgentFixture.js'
@@ -350,7 +351,7 @@ describeE2E('pi live session lifecycle', () => {
       expect(cursorUpdates(agent, parentId)).toEqual([])
       const parentPath = sessionFilePath(agent.sessionDir, parentId)
       const firstCursorId = cursorIdForEntry(entryId(storedEntries(parentPath).find(isUserMessageEntry), parentPath))
-      expect(first._meta).toEqual({ acpStack: { promptCursorId: firstCursorId } })
+      expect(first._meta).toEqual(extensionMeta({ promptCursorId: firstCursorId }))
 
       // The second is announced after the first turn's last entity.
       const second = await promptOn(parentId, CUT_PROMPT_SECOND)
@@ -361,7 +362,7 @@ describeE2E('pi live session lifecycle', () => {
       expect(cursor?.capabilities).toEqual({ fork: {} })
       expect(cursor?.anchor).toMatchObject({ position: 'after' })
       if (cursor === undefined) throw new Error('e2e: the second prompt announced no cursor')
-      expect(second._meta).toEqual({ acpStack: { promptCursorId: cursor.cursorId } })
+      expect(second._meta).toEqual(extensionMeta({ promptCursorId: cursor.cursorId }))
 
       const forked = await agent.agent.request(acp.methods.agent.session.fork, {
         sessionId: parentId,

@@ -25,7 +25,6 @@ import {
   GIT_QUOTE_PRINTABLE_FIRST,
   GIT_QUOTE_PRINTABLE_LAST,
   JSONRPC_INVALID_PARAMS,
-  META_KEY_ACP_STACK_NAMESPACE,
   META_KEY_BACKGROUNDED,
   PERMISSION_TITLE_FALLBACK,
   PI_PATCH_FIRST_HUNK,
@@ -33,6 +32,7 @@ import {
   V2_PLAN_ID,
   ZED_TERMINAL_META_KEYS,
 } from '../constants.js'
+import { extensionField } from './mappers.js'
 
 // Every v2 object is built field by field, so no v1-only key (`tool_call`, `id`,
 // `group`) reaches the wire. v1 reads a null field as unset, while v2 reads it as
@@ -452,7 +452,7 @@ function toV2ToolCallUpdates(toolCall: ToolCall | ToolCallUpdate): acpV2.Session
 function terminalPatch(meta: Record<string, unknown>): Omit<acpV2.TerminalUpdate, 'terminalId'> | undefined {
   const output = zedTerminalMeta(meta, 'terminal_output')
   const exit = zedTerminalMeta(meta, 'terminal_exit')
-  const backgrounded = recordOf(meta[META_KEY_ACP_STACK_NAMESPACE])?.[META_KEY_BACKGROUNDED] === true
+  const backgrounded = extensionField(meta, META_KEY_BACKGROUNDED) === true
   if (output === undefined && exit === undefined && !backgrounded) return undefined
   return {
     ...(output === undefined ? {} : { output: { data: toBase64(zedString(output, 'data')) } }),

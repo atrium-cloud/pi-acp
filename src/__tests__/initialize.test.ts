@@ -47,7 +47,10 @@ describe('initialize (over an ACP connection)', () => {
           close: {},
           delete: {},
         },
-        _meta: { acpStack: { launchEnv: {}, forkInstructions: {}, forkTrim: {}, forkThroughCursor: {}, agentTurns: {} } },
+        _meta: {
+          runtime: { launchEnv: {}, forkInstructions: {}, forkTrim: {}, forkThroughCursor: {}, agentTurns: {} },
+          acpStack: { launchEnv: {}, forkInstructions: {}, forkTrim: {}, forkThroughCursor: {}, agentTurns: {} },
+        },
       },
     })
   })

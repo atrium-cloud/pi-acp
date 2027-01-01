@@ -4,7 +4,7 @@ import { BASH_EXIT_CUSTOM_TYPE, CURSOR_ID_PREFIX, FORK_CWD_ENTRY_TYPE, PI_REDACT
 import { pendingSteps, seededTask } from '../plan/extension.js'
 import type { ReplayMessage, SubagentReplay } from '../session/replay.js'
 import { replayFrames, replayUpdates as replayUpdatesIn, startedSubagentIds } from '../session/replay.js'
-import { planUpdate, toolCallEnded } from '../turn/mappers.js'
+import { extensionMeta, planUpdate, toolCallEnded } from '../turn/mappers.js'
 
 const CWD = '/repo'
 const replayUpdates = (messages: readonly ReplayMessage[]) => replayUpdatesIn(messages, CWD)
@@ -168,7 +168,7 @@ describe('replayUpdates', () => {
       rawOutput: { content: [{ type: 'text', text: 'tail only\n' }], details: resultDetails },
     })
     const backgrounded = { ...details, background: true }
-    const backgroundedEnd = { ...end(backgrounded), status: 'completed', _meta: { acpStack: { backgrounded: true } } }
+    const backgroundedEnd = { ...end(backgrounded), status: 'completed', _meta: extensionMeta({ backgrounded: true }) }
     const snapshot = (data: string) => ({ sessionUpdate: 'tool_call_update', toolCallId: 'sh', _meta: { terminal_output: { terminal_id: 'sh', data } } })
     const exited = (exitCode: number | null) => ({
       sessionUpdate: 'tool_call_update',
@@ -468,7 +468,7 @@ describe('subagent replay', () => {
       terminal('tc-bash', { terminal_output: { terminal_id: 'tc-bash', data: 'built\n' } }),
       { sessionId: 'sub-1', update: expect.objectContaining({ status: 'completed', _meta: { terminal_exit: { terminal_id: 'tc-bash', exit_code: 0, signal: null } } }) },
       terminal('tc-serve', { terminal_output: { terminal_id: 'tc-serve', data: 'up\n' } }),
-      { sessionId: 'sub-1', update: expect.objectContaining({ status: 'completed', _meta: { acpStack: { backgrounded: true } } }) },
+      { sessionId: 'sub-1', update: expect.objectContaining({ status: 'completed', _meta: extensionMeta({ backgrounded: true }) }) },
       terminal('tc-serve', { terminal_exit: { terminal_id: 'tc-serve', exit_code: 2, signal: null } }),
     ])
   })

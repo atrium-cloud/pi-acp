@@ -27,6 +27,7 @@ import { encodeSentinelTitle } from '../permissions/gate.js'
 import type { RpcExtensionUIRequest, RpcExtensionUIResponse } from '../pi/types.js'
 import { V2ClientSink } from '../server/V2ClientSink.js'
 import { encodeSubagentTitle } from '../subagents/extension.js'
+import { extensionMeta } from '../turn/mappers.js'
 import { toV2Commands, toV2ConfigOptions } from '../turn/v2Mappers.js'
 import { defaultFakePiSpec, TEST_SESSION_ID } from './acpTestFixture.js'
 import {
@@ -173,7 +174,7 @@ function terminalAnnounced(cwd: string, toolCallId: string): unknown[] {
 
 function terminalBackgrounded(call: ShellCall): unknown[] {
   return [
-    { sessionUpdate: 'tool_call_update', toolCallId: call.toolCallId, status: 'completed', rawOutput: call.result, _meta: { acpStack: { backgrounded: true } } },
+    { sessionUpdate: 'tool_call_update', toolCallId: call.toolCallId, status: 'completed', rawOutput: call.result, _meta: extensionMeta({ backgrounded: true }) },
     { sessionUpdate: 'terminal_update', terminalId: call.toolCallId, capabilities: { cancel: {} } },
   ]
 }
@@ -197,7 +198,7 @@ describe('ACP v2 agent', () => {
       info: { name: AGENT_NAME, title: AGENT_TITLE, version: AGENT_VERSION },
       capabilities: {
         session: { prompt: { image: {}, embeddedContext: {} }, mcp: { stdio: {}, http: {} }, delete: {} },
-        _meta: { acpStack: { launchEnv: {} } },
+        _meta: extensionMeta({ launchEnv: {} }),
       },
     })
 

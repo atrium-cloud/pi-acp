@@ -12,7 +12,6 @@ import {
   ENV_SUBAGENT_MODELS,
   JSONRPC_INTERNAL_ERROR,
   MAX_TIMER_MS,
-  META_KEY_ACP_STACK_NAMESPACE,
   META_KEY_TURN_COST,
   MS_PER_SECOND,
   SUBAGENT_ACTIVITY_MAX_CHARS,
@@ -51,7 +50,7 @@ import { type OwnedSubagent, type ReplayMessage, startedSubagentIds, type Subage
 import { branchMessages, listSessions, readSessionEntries, resolveAgentDir, type SessionFileEntry } from '../session/sessionDirectory.js'
 import { type EstablishedSession, establishSession, type SessionSetupDeps, type SessionSetupRequest } from '../session/sessionSetup.js'
 import { uuidv7 } from '../session/uuidv7.js'
-import { planUpdate } from '../turn/mappers.js'
+import { extensionField, planUpdate } from '../turn/mappers.js'
 import {
   type MessageParams,
   type ModelSwitch,
@@ -1550,10 +1549,9 @@ function piUsage(usage: Usage, cost: number): PiUsage {
   }
 }
 
-/** The `_meta.acpStack.turnCost.amount` a `usage_update` carries when the session cost rose. */
+/** The `_meta.runtime.turnCost.amount` a `usage_update` carries when the session cost rose. */
 function turnCostOf(meta: unknown): number {
-  const namespace = field(meta, META_KEY_ACP_STACK_NAMESPACE)
-  const amount = field(field(namespace, META_KEY_TURN_COST), 'amount')
+  const amount = field(extensionField(meta, META_KEY_TURN_COST), 'amount')
   return typeof amount === 'number' ? amount : ZERO_COST
 }
 

@@ -317,10 +317,10 @@ describe('usage and session mappers', () => {
     expect(usageUpdate(1200, 200_000, 0.42)).not.toHaveProperty('_meta')
   })
 
-  it("carries the turn's own cost under _meta.acpStack.turnCost", () => {
+  it("carries the turn's own cost under both extension namespaces", () => {
     expect(usageUpdate(1200, 200_000, 0.42, 0.07)).toMatchObject({
       cost: { amount: 0.42, currency: 'USD' },
-      _meta: { acpStack: { turnCost: { amount: 0.07, currency: 'USD' } } },
+      _meta: { runtime: { turnCost: { amount: 0.07, currency: 'USD' } }, acpStack: { turnCost: { amount: 0.07, currency: 'USD' } } },
     })
   })
 
